@@ -589,8 +589,10 @@ Tunables (all fresh-read per invocation):
 | `IRONMEM_PROMPT_HOOK_DIARY_MAX` | `1` | Diary excerpts injected, counting only entries that match the prompt; clamped to `1`–`3`. |
 | `IRONMEM_PROMPT_HOOK_DIARY_LINE_BYTES` | `120` | Byte cap per diary line. |
 
-The hook also supports `IRONMEM_CONTEXT_WARN_PCT` (default `0.60`) and
-`IRONMEM_CONTEXT_HANDOFF_PCT` (default `0.80`) for occupancy notices. Each must
+The hook also supports `IRONMEM_CONTEXT_NOTICE` (default on; `0`, `false`, `no`,
+or `off` disables context occupancy notices while keeping per-prompt recall and
+occupancy metric sampling active), `IRONMEM_CONTEXT_WARN_PCT` (default `0.60`),
+and `IRONMEM_CONTEXT_HANDOFF_PCT` (default `0.80`) for occupancy notices. Each must
 be finite and in `0.0..=1.0`; if either is invalid, or resolved `warn >=
 handoff`, the invalid value or both values respectively revert to defaults.
 `IRONMEM_CONTEXT_WINDOW` (default `200000`) is the positive token denominator;

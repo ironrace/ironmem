@@ -1351,26 +1351,30 @@ fn run_user_prompt_submit(config: &Config, harness: &str, payload: &HookPayload)
     }
 
     // Occupancy notice: NOT gated by IRONMEM_METRICS (R12). This is operator
-    // guidance, not telemetry — it must fire even when metrics writes are disabled.
+    // guidance, not telemetry — it must fire even when metrics writes are disabled,
+    // unless explicitly turned off via IRONMEM_CONTEXT_NOTICE=0|false|no|off.
     // Fail-closed: any missing/unparseable transcript -> no notice, no error.
-    if let Some(u) = usage {
-        let window = crate::search::tunables::context_window();
-        if let Some(pct) =
-            crate::metrics::occupancy_pct(u.input_tokens, u.cache_read_input_tokens, window)
-        {
-            // One env-pair parse (validates the warn < handoff invariant once),
-            // not two — both thresholds are needed here.
-            let thresholds = crate::search::tunables::context_threshold_pair();
-            let tier = occupancy_tier(pct, thresholds.warn, thresholds.handoff);
-            if let Some(notice) = occupancy_notice(pct, tier, session_id) {
-                match &mut response.hook_specific_output {
-                    Some(out) => {
-                        // Prepend notice to existing additionalContext.
-                        out.additional_context = format!("{}\n{}", notice, out.additional_context);
-                    }
-                    None => {
-                        response.hook_specific_output =
-                            Some(HookSpecificOutput::user_prompt_submit(notice));
+    if crate::search::tunables::context_notice_enabled() {
+        if let Some(u) = usage {
+            let window = crate::search::tunables::context_window();
+            if let Some(pct) =
+                crate::metrics::occupancy_pct(u.input_tokens, u.cache_read_input_tokens, window)
+            {
+                // One env-pair parse (validates the warn < handoff invariant once),
+                // not two — both thresholds are needed here.
+                let thresholds = crate::search::tunables::context_threshold_pair();
+                let tier = occupancy_tier(pct, thresholds.warn, thresholds.handoff);
+                if let Some(notice) = occupancy_notice(pct, tier, session_id) {
+                    match &mut response.hook_specific_output {
+                        Some(out) => {
+                            // Prepend notice to existing additionalContext.
+                            out.additional_context =
+                                format!("{}\n{}", notice, out.additional_context);
+                        }
+                        None => {
+                            response.hook_specific_output =
+                                Some(HookSpecificOutput::user_prompt_submit(notice));
+                        }
                     }
                 }
             }
@@ -7974,6 +7978,70 @@ mod tests {
         std::env::remove_var("IRONMEM_CONTEXT_WARN_PCT");
         std::env::remove_var("IRONMEM_CONTEXT_HANDOFF_PCT");
         std::env::remove_var("IRONMEM_CONTEXT_WINDOW");
+    }
+
+    #[test]
+    fn prompt_hook_context_notice_disabled_keeps_recall() {
+        let _env = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _metrics = crate::metrics::METRICS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "0");
+        let _warn = ScopedEnvVar::set("IRONMEM_CONTEXT_WARN_PCT", "0.60");
+        let _handoff = ScopedEnvVar::set("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
+        let _window = ScopedEnvVar::set("IRONMEM_CONTEXT_WINDOW", "200000");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("m.sqlite3");
+        seed_db_file(&db_path, &[("postgres pgbouncer pooling", "i", "d")]);
+        let transcript = make_transcript_at_pct(dir.path(), 210_000); // >100% -> Handoff tier
+        let cfg = prompt_hook_config(db_path, dir.path().join("state"));
+
+        // Matching prompt: recall still injects, occupancy notice does not.
+        let matched = run_hook_with_input(
+            "user-prompt-submit",
+            "claude-code",
+            cfg.clone(),
+            serde_json::json!({
+                "prompt": "postgres pgbouncer pooling",
+                "session_id": "notice-off-recall",
+                "transcript_path": transcript.to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let v = stdout_json(&matched).unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ctx.contains("pgbouncer"),
+            "memory recall must remain active when notice is disabled: {ctx:?}"
+        );
+        assert!(
+            !ctx.contains("[ironmem] context") && !ctx.contains("hand off now"),
+            "occupancy notice must be suppressed when IRONMEM_CONTEXT_NOTICE=0: {ctx:?}"
+        );
+
+        // Non-matching prompt: no hookSpecificOutput at all.
+        let unmatched = run_hook_with_input(
+            "user-prompt-submit",
+            "claude-code",
+            cfg,
+            serde_json::json!({
+                "prompt": "completely unrelated query xyzzy",
+                "session_id": "notice-off-empty",
+                "transcript_path": transcript.to_string_lossy(),
+            }),
+        )
+        .unwrap();
+        let v = stdout_json(&unmatched).unwrap();
+        assert!(
+            v.get("hookSpecificOutput").is_none(),
+            "no notice should be emitted when IRONMEM_CONTEXT_NOTICE=0: {v:?}"
+        );
     }
 
     // ── Tasks 6-8: transcript token persistence integration tests ────────────

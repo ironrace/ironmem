@@ -1272,6 +1272,7 @@ all recall injection.
 | `IRONMEM_PROMPT_HOOK_DIARY` | on | Set to `0`, `false`, or `no` to disable diary recall. Other values use the default (enabled). |
 | `IRONMEM_PROMPT_HOOK_DIARY_MAX` | `1` | Maximum diary excerpts injected per prompt, counting only entries that match the prompt (it used to cap the newest entries, matching or not). Clamped to `1`–`3`. |
 | `IRONMEM_PROMPT_HOOK_DIARY_LINE_BYTES` | `120` | Byte cap for each injected diary line. |
+| `IRONMEM_CONTEXT_NOTICE` | on | Set to `0`, `false`, `no`, or `off` to disable prompt-hook context occupancy notices while keeping per-prompt memory recall and occupancy metric sampling active. Any other value leaves notices enabled. |
 | `IRONMEM_CONTEXT_WARN_PCT` | `0.60` | Context-occupancy fraction at which the hook injects a soft warning line (`>= warn`, `< handoff`). Unparseable or outside `0.0..=1.0` falls back to the default. If the resolved warn value `>=` handoff value, both revert to defaults to preserve the `warn < handoff` invariant. Occupancy uses `IRONMEM_CONTEXT_WINDOW` as the denominator. |
 | `IRONMEM_CONTEXT_HANDOFF_PCT` | `0.80` | Context-occupancy fraction at which the hook injects the handoff instruction (`>= handoff`). Same parsing/clamping and `warn < handoff` invariant as above. |
 
