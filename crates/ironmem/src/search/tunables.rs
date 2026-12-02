@@ -473,6 +473,16 @@ pub fn prompt_hook_diary_line_bytes() -> usize {
     env_usize("IRONMEM_PROMPT_HOOK_DIARY_LINE_BYTES", 120)
 }
 
+/// Prompt-hook context occupancy notice (`[ironmem] context ~N% ...`).
+/// Default enabled; `0`, `false`, `no`, `off` disable while keeping
+/// per-prompt memory recall and occupancy metric sampling active.
+pub fn context_notice_enabled() -> bool {
+    !matches!(
+        std::env::var("IRONMEM_CONTEXT_NOTICE").as_deref(),
+        Ok("0" | "false" | "no" | "off")
+    )
+}
+
 /// The pair of occupancy thresholds that gate the prompt-hook context notice.
 /// Both are fractions in `0.0..=1.0` with the invariant `warn < handoff`.
 ///
@@ -541,7 +551,8 @@ pub(crate) static KG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(crate) static RRF_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Serializes tests that mutate the `IRONMEM_PROMPT_HOOK_*`,
-/// `IRONMEM_PROMPT_RECALL_HYBRID`, and `IRONMEM_CONTEXT_*_PCT` env vars. These
+/// `IRONMEM_PROMPT_RECALL_HYBRID`, `IRONMEM_CONTEXT_NOTICE`, and
+/// `IRONMEM_CONTEXT_*_PCT` env vars. These
 /// env vars are process-global and are read fresh by hook/tunable tests across
 /// modules.
 #[cfg(test)]
@@ -873,5 +884,19 @@ mod tests {
         assert_eq!(t.handoff, 0.80);
         std::env::remove_var("IRONMEM_CONTEXT_WARN_PCT");
         std::env::remove_var("IRONMEM_CONTEXT_HANDOFF_PCT");
+    }
+
+    #[test]
+    fn context_notice_toggle() {
+        let _g = PROMPT_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("IRONMEM_CONTEXT_NOTICE");
+        assert!(context_notice_enabled());
+        for off in ["0", "false", "no", "off"] {
+            std::env::set_var("IRONMEM_CONTEXT_NOTICE", off);
+            assert!(!context_notice_enabled(), "{off} should disable");
+        }
+        std::env::set_var("IRONMEM_CONTEXT_NOTICE", "1");
+        assert!(context_notice_enabled());
+        std::env::remove_var("IRONMEM_CONTEXT_NOTICE");
     }
 }
