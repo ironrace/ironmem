@@ -125,11 +125,12 @@ pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, R
         Ok(bin) => bin,
         Err(_) => return failure(None),
     };
-    poll(
+    poll_with_host(
         repo,
         pr,
         head_sha,
         REVIEW_TIMEOUT,
+        std::env::var("GH_HOST").ok().as_deref(),
         |args, timeout| {
             let mut command = std::process::Command::new(&bin);
             command
@@ -159,16 +160,33 @@ fn fail_with(head: Option<String>, reason: &str) -> (Option<String>, ReviewOutco
     (head, outcome)
 }
 
-fn valid_repo(repo: &str) -> bool {
-    let parts: Vec<_> = repo.split('/').collect();
-    parts.len() == 2
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && *p != "."
-                && *p != ".."
-                && p.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
+}
+#[cfg(test)]
+fn poll<C, S>(
+    repo: &str,
+    pr: u64,
+    expected: Option<&str>,
+    timeout: Duration,
+    call: C,
+    sleep: S,
+) -> (Option<String>, ReviewOutcome)
+where
+    C: FnMut(&[String], Duration) -> Result<Value, ()>,
+    S: FnMut(Duration),
+{
+    poll_with_host(repo, pr, expected, timeout, None, call, sleep)
 }
 fn valid_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit())
@@ -183,11 +201,12 @@ fn pages(value: Value) -> Result<Vec<Value>, ()> {
             Ok(out)
         })
 }
-fn poll<C, S>(
+fn poll_with_host<C, S>(
     repo: &str,
     pr: u64,
     expected: Option<&str>,
     timeout: Duration,
+    default_host: Option<&str>,
     mut call: C,
     mut sleep: S,
 ) -> (Option<String>, ReviewOutcome)
@@ -199,9 +218,27 @@ where
     if timeout.is_zero() {
         return fail_with(None, "Hosted review timed out");
     }
-    if !valid_repo(repo) || pr == 0 {
+    if crate::autopilot::status::RepoName::parse(repo).is_err() || pr == 0 {
         return failure(None);
     }
+    let parts: Vec<_> = repo.split('/').collect();
+    let (explicit_host, owner, name) = match parts.as_slice() {
+        [owner, name] => (None, *owner, *name),
+        [host, owner, name] if valid_host(host) => (Some(*host), *owner, *name),
+        _ => return failure(None),
+    };
+    let link_host = explicit_host.or(default_host).unwrap_or("github.com");
+    if !valid_host(link_host) {
+        return failure(None);
+    }
+    let repo = format!("{owner}/{name}");
+    let mut call = |args: &[String], timeout| {
+        let mut args = args.to_vec();
+        if let Some(host) = explicit_host {
+            args.extend(["--hostname".into(), host.into()]);
+        }
+        call(&args, timeout)
+    };
     let remaining = || {
         timeout
             .checked_sub(start.elapsed())
@@ -348,7 +385,7 @@ where
                         .collect::<Vec<_>>();
                     if bodies.is_empty() {
                         reason
-                            .push_str(&format!("; findings: https://github.com/{repo}/pull/{pr}"));
+                            .push_str(&format!("; findings: https://{link_host}/{repo}/pull/{pr}"));
                     } else {
                         reason.push_str("; findings: ");
                         reason.push_str(&bodies.join("\n"));
@@ -389,6 +426,96 @@ mod github_poll_tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn github_poll_explicit_host_applies_to_every_call_and_link() {
+        let mut responses: VecDeque<_> = vec![
+            Ok(head('a')),
+            Ok(json!([[]])),
+            Ok(json!({})),
+            Ok(json!([[receipt('a', true)]])),
+            Err(()),
+            Ok(head('a')),
+        ]
+        .into();
+        let mut calls = Vec::new();
+        let (_, result) = poll(
+            "git.example.com/owner/repo",
+            3,
+            None,
+            Duration::from_secs(60),
+            |args, _| {
+                calls.push(args.to_vec());
+                responses.pop_front().unwrap()
+            },
+            |_| {},
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::NeedsChanges));
+        assert!(result
+            .reason
+            .unwrap()
+            .contains("https://git.example.com/owner/repo/pull/3"));
+        assert!(calls
+            .iter()
+            .all(|a| a.windows(2).any(|w| w == ["--hostname", "git.example.com"])));
+        assert!(calls
+            .iter()
+            .any(|a| a.iter().any(|v| v == "repos/owner/repo/issues/3/comments")));
+    }
+    #[test]
+    fn github_poll_uses_default_host_for_fallback_link() {
+        let mut responses: VecDeque<_> = vec![
+            Ok(head('a')),
+            Ok(json!([[receipt('a', true)]])),
+            Err(()),
+            Ok(head('a')),
+        ]
+        .into();
+        let mut calls = Vec::new();
+        let (_, result) = poll_with_host(
+            "owner/repo",
+            3,
+            None,
+            Duration::from_secs(60),
+            Some("git.example.com"),
+            |args, _| {
+                calls.push(args.to_vec());
+                responses.pop_front().unwrap()
+            },
+            |_| {},
+        );
+        assert!(result
+            .reason
+            .unwrap()
+            .contains("https://git.example.com/owner/repo/pull/3"));
+        assert!(calls
+            .iter()
+            .all(|args| !args.iter().any(|arg| arg == "--hostname")));
+    }
+    #[test]
+    fn github_poll_rejects_malformed_hosts() {
+        for repo in [
+            "-bad/owner/repo",
+            "bad..host/owner/repo",
+            "bad:443/owner/repo",
+            "https:/owner/repo",
+            ".host/owner/repo",
+        ] {
+            let mut calls = 0;
+            let (_, result) = poll(
+                repo,
+                3,
+                None,
+                Duration::from_secs(1),
+                |_, _| {
+                    calls += 1;
+                    Err(())
+                },
+                |_| {},
+            );
+            assert!(!result.process_success);
+            assert_eq!(calls, 0);
+        }
+    }
     #[test]
     fn github_poll_zero_timeout_makes_no_calls() {
         let mut calls = 0;
