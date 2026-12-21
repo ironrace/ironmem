@@ -243,7 +243,7 @@ where
         format!("{issue_path}?per_page=100"),
     ];
     let mut requested = false;
-    let mut old_disconnects = std::collections::HashSet::new();
+    let mut old_disconnects = std::collections::HashMap::new();
     loop {
         let comments = match remaining()
             .and_then(|t| call(&comments_args, t))
@@ -265,23 +265,39 @@ where
                 let Some(id) = c.get("id").and_then(Value::as_u64) else {
                     return failure(Some(head));
                 };
-                old_disconnects.insert(id);
+                old_disconnects.insert(
+                    id,
+                    (
+                        c.get("updated_at")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        c.get("body").and_then(Value::as_str).map(str::to_owned),
+                    ),
+                );
             }
-        } else if comments.iter().filter(disconnected).any(|c| {
-            c.get("id")
+        }
+        let unchanged = |c: &Value| {
+            if !disconnected(&c) {
+                return false;
+            }
+            let Some((old_updated, old_body)) = c
+                .get("id")
                 .and_then(Value::as_u64)
-                .is_none_or(|id| !old_disconnects.contains(&id))
-        }) {
+                .and_then(|id| old_disconnects.get(&id))
+            else {
+                return false;
+            };
+            match old_updated {
+                Some(updated) => {
+                    c.get("updated_at").and_then(Value::as_str) == Some(updated.as_str())
+                }
+                None => c.get("body").and_then(Value::as_str) == old_body.as_deref(),
+            }
+        };
+        if requested && comments.iter().filter(disconnected).any(|c| !unchanged(c)) {
             return fail_with(Some(head), "Hosted reviewer is not connected");
         }
-        let filtered: Vec<Value> = comments
-            .into_iter()
-            .filter(|c| {
-                !c.get("id")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|id| old_disconnects.contains(&id))
-            })
-            .collect();
+        let filtered: Vec<Value> = comments.into_iter().filter(|c| !unchanged(c)).collect();
         match select(&filtered, &head) {
             State::Invalid => return fail_with(Some(head), "Hosted review state is invalid"),
             State::Disconnected => {
@@ -541,6 +557,64 @@ mod github_poll_tests {
             result.reason.as_deref(),
             Some("Hosted reviewer is not connected")
         );
+    }
+    #[test]
+    fn github_poll_edited_disconnect_receipt_is_accepted() {
+        let old = json!({"id": 1, "updated_at":"old", "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":"create a codex account and connect"});
+        let mut updated = receipt('a', false);
+        updated["updated_at"] = json!("new");
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[old]])),
+                Ok(json!({})),
+                Ok(json!([[updated]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::Pass));
+    }
+    #[test]
+    fn github_poll_refreshed_disconnect_is_terminal() {
+        let old = json!({"id": 1, "updated_at":"old", "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":"create a codex account and connect"});
+        let mut updated = old.clone();
+        updated["updated_at"] = json!("new");
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[old]])),
+                Ok(json!({})),
+                Ok(json!([[updated]])),
+            ],
+            None,
+        );
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("Hosted reviewer is not connected")
+        );
+    }
+    #[test]
+    fn github_poll_uses_trusted_current_inline_across_pages() {
+        let item = |login: &str, commit: char, body: &str| json!({"user":{"login":login,"type":"Bot"},"commit_id":commit.to_string().repeat(40),"body":body});
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Ok(json!([
+                    [
+                        item(TRUSTED_LOGIN, 'b', "stale"),
+                        item("other", 'a', "spoof")
+                    ],
+                    [item(TRUSTED_LOGIN, 'a', "real finding")]
+                ])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        let reason = result.reason.unwrap();
+        assert!(reason.contains("real finding"));
+        assert!(!reason.contains("stale") && !reason.contains("spoof"));
     }
     #[test]
     fn github_poll_untrusted_findings_are_not_in_reason() {
