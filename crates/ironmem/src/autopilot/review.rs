@@ -129,6 +129,7 @@ use super::{
 };
 
 pub mod github;
+pub mod structured;
 
 /// The schema forced onto every Reviewer invocation via `--output-schema`.
 ///
@@ -734,7 +735,15 @@ fn spawn_bounded(
 }
 
 fn spawn_configured_bounded(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<BoundedRun, MemoryError> {
+    spawn_with_stdout_limit(command, u64::MAX, timeout)
+}
+
+fn spawn_with_stdout_limit(
     mut command: std::process::Command,
+    max_bytes: u64,
     timeout: std::time::Duration,
 ) -> Result<BoundedRun, MemoryError> {
     // Its own process group, so the bound reaps what the reviewer *started*.
@@ -763,7 +772,12 @@ fn spawn_configured_bounded(
     // would deadlock, and the bound would then kill a healthy review and
     // report it as timed out. Rung 7's finding, carried over rather than
     // rediscovered.
-    let stdout_drain = super::dispatch::drain(child.stdout.take());
+    let stdout_drain = super::dispatch::drain(
+        child
+            .stdout
+            .take()
+            .map(|pipe| std::io::Read::take(pipe, max_bytes)),
+    );
     let stderr_drain = super::dispatch::drain(child.stderr.take());
 
     let started = std::time::Instant::now();
