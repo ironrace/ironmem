@@ -1101,10 +1101,10 @@ pub struct ReviewRecord {
     pub issue: IssueRef,
     pub pr_number: u64,
     pub dispatch_class: String,
-    /// The commit the reviewer actually read, if the caller could resolve
-    /// it. Rung 6 refuses to merge a PR whose head has moved since this
-    /// SHA, so a record without one cannot authorize a merge at all — see
-    /// [`RecordedReviewSummary::head_sha`].
+    /// The commit the reviewer actually read, or the intended target of
+    /// an unjudged attempt, if known. Rung 6 refuses to merge a PR whose
+    /// head has moved since this SHA, so a record without one cannot
+    /// authorize a merge at all — see [`RecordedReviewSummary::head_sha`].
     pub head_sha: Option<String>,
     /// The base branch the review was taken against, if the caller knows it.
     /// Rung 6 refuses to merge a PR that has since been retargeted, because
@@ -1297,8 +1297,9 @@ pub struct RecordedReviewSummary {
     pub issue: String,
     pub pr_number: u64,
     pub dispatch_class: String,
-    /// The commit this review read. `None` for a review recorded before the
-    /// field existed, and for one whose caller could not resolve the head
+    /// The commit this review read, or the intended target of an unjudged
+    /// attempt. `None` for a review recorded before the field existed, and
+    /// for one whose caller could not resolve the head
     /// branch. Both are "unknown", and rung 6's
     /// [`super::merge::execute_merge`] holds on unknown: a PASS that cannot
     /// be tied to a specific commit is not evidence about the commit being
@@ -2751,6 +2752,14 @@ pub fn review_pr(
 
     let remote = runner.remote_review(request);
     let (head_sha, round, outcome, launched) = if let Some((head, outcome)) = remote {
+        // A hosted failure before resolving the PR head still counts as an
+        // attempt at the caller's pinned target. A judged result must have
+        // its own authoritative head, and an unpinned failure stays unknown.
+        let head = if !outcome.judged() {
+            head.or_else(|| request.head_sha.clone())
+        } else {
+            head
+        };
         (head, None, outcome, true)
     } else {
         // Resolved here, not by the caller: every input is already in `request`,
@@ -3687,6 +3696,53 @@ not json at all
                 .err(),
             Some(WholePrReason::LastJudgedClassMissing)
         );
+    }
+
+    #[test]
+    fn github_reviewer_preserves_unknown_or_authoritative_heads() {
+        struct Remote(Option<String>, ReviewOutcome);
+        impl ReviewRunner for Remote {
+            fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
+                panic!("local harness launched")
+            }
+
+            fn remote_review(
+                &mut self,
+                _: &ReviewRequest,
+            ) -> Option<(Option<String>, ReviewOutcome)> {
+                Some((self.0.clone(), self.1.clone()))
+            }
+        }
+
+        let (repo, _) = fixture_repo("autopilot/ironrace-ironmem-283");
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let db = Database::open_in_memory().unwrap();
+        let pinned = "a".repeat(40);
+        let moved = "b".repeat(40);
+        let cases = [
+            (None, None, ReviewOutcome::did_not_run(), None),
+            (
+                Some(pinned.clone()),
+                Some(moved.clone()),
+                ReviewOutcome::did_not_run(),
+                Some(moved),
+            ),
+            (
+                Some(pinned),
+                None,
+                passing_outcome(RiskClass::Documentation),
+                None,
+            ),
+        ];
+        for (pinned, authoritative, outcome, expected) in cases {
+            let request = ReviewRequest {
+                head_sha: pinned,
+                ..sample_request(&issue, &[], repo.path())
+            };
+            review_pr(&db, &mut Remote(authoritative, outcome), &request).unwrap();
+            let records = reviews_for_issue(&db, &issue).unwrap();
+            assert_eq!(records.last().unwrap().head_sha, expected);
+        }
     }
 
     #[test]

@@ -5411,6 +5411,73 @@ skipped: {:?}",
     }
 
     #[test]
+    fn hosted_failures_without_a_head_count_toward_the_attempt_cap() {
+        struct UnavailableHostedReviewer;
+        impl ReviewRunner for UnavailableHostedReviewer {
+            fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
+                panic!("local harness launched")
+            }
+
+            fn remote_review(
+                &mut self,
+                _: &ReviewRequest,
+            ) -> Option<(Option<String>, ReviewOutcome)> {
+                Some((None, failed_review_outcome()))
+            }
+        }
+
+        let db = approved_db();
+        record_success(&db, &issue(), Some(GREEN));
+        let (repo, roots) = checkout_with_worktree();
+        let mut config = config(roots.path(), repo.path());
+        config.attempt_cap = 2;
+        for attempt in 1..=config.attempt_cap {
+            let mut gh = ScriptedGh::new(vec![
+                ok(&issue_list_json(
+                    283,
+                    &["agent:ready", "risk:documentation"],
+                )),
+                ok(&pr_list_json(322, GREEN)),
+                ok(&pr_view_json(GREEN)),
+            ]);
+            let report =
+                advance_pass(&db, &mut gh, &mut UnavailableHostedReviewer, &config).unwrap();
+            let advanced = &report.advanced[0];
+            assert!(advanced.review.is_some());
+            if attempt == config.attempt_cap {
+                assert_eq!(
+                    advanced.merge.as_ref().unwrap().outcome,
+                    MergeOutcome::Held(merge::MergeHold::Review(
+                        review::HoldReason::ReviewerDidNotRun
+                    ))
+                );
+            } else {
+                assert!(advanced.merge.is_none());
+            }
+        }
+
+        let mut candidate = candidate();
+        candidate.repo_path = repo.path().to_path_buf();
+        let step = next_step(
+            &db,
+            &candidate,
+            &found(322, GREEN),
+            roots.path(),
+            config.attempt_cap,
+        )
+        .unwrap();
+        assert!(
+            matches!(step, AdvanceStep::Merge { .. }),
+            "hosted failures at the pinned head must reach the cap, got {step:?}"
+        );
+        let records = review::reviews_for_issue(&db, &issue()).unwrap();
+        assert_eq!(records.len(), config.attempt_cap as usize);
+        assert!(records
+            .iter()
+            .all(|record| !record.judged() && record.head_sha.as_deref() == Some(GREEN)));
+    }
+
+    #[test]
     fn a_verdict_from_a_failed_process_does_not_count_as_judged() {
         // The AND half of `judged()`: a reviewer that timed out can still
         // leave a parseable verdict behind (the Codex path parses its last
