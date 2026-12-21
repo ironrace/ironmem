@@ -1992,12 +1992,16 @@ impl ReviewerKind {
         Ok(match self {
             ReviewerKind::Muse => Box::new(MuseReviewer::resolve(model)?),
             ReviewerKind::Codex => Box::new(CodexReviewer::resolve(model)?),
-            ReviewerKind::CodexGithub => Box::new(GithubReviewer),
+            ReviewerKind::CodexGithub => Box::new(GithubReviewer {
+                bin: super::gh::resolve_gh_binary()?,
+            }),
         })
     }
 }
 
-struct GithubReviewer;
+struct GithubReviewer {
+    bin: PathBuf,
+}
 impl ReviewRunner for GithubReviewer {
     fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
         Err(MemoryError::Config(
@@ -2009,6 +2013,7 @@ impl ReviewRunner for GithubReviewer {
         request: &ReviewRequest,
     ) -> Option<(Option<String>, ReviewOutcome)> {
         Some(github::review(
+            &self.bin,
             &request.issue.repo,
             request.pr_number,
             request.head_sha.as_deref(),
@@ -3752,10 +3757,11 @@ not json at all
             Some(ReviewerKind::CodexGithub)
         );
         assert_eq!(ReviewerKind::CodexGithub.as_str(), "codex-github");
-        assert!(ReviewerKind::CodexGithub.resolve(None).is_ok());
-        assert!(ReviewerKind::CodexGithub
-            .resolve(Some("model".into()))
-            .is_err());
+        assert!(ReviewerKind::CodexGithub.validate_model(None).is_ok());
+        assert!(matches!(
+            ReviewerKind::CodexGithub.resolve(Some("model".into())),
+            Err(MemoryError::Config(message)) if message == "codex-github does not accept a model override"
+        ));
     }
 
     #[test]

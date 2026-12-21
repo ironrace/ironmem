@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Hosted Codex GitHub reviews for Autopilot (#454).** Select
+  `--reviewer codex-github` with `review` or `advance` to read the live PR's
+  trusted Codex code review. Autopilot may post one `@codex review` comment
+  per invocation and waits up to 20 minutes. Hosted attempts count toward
+  the daily unpriced review cap. Clean reviews still hold for a human
+  because the hosted review supplies no independent risk class.
 - **`ironmem doctor` reports hooks that leave a store stale (#377).** Three
   new lines. `hooks` names any of the plugin's four Claude Code hooks missing
   from `~/.claude/settings.json` (or reports that the enabled plugin supplies

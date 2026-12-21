@@ -127,6 +127,7 @@ fn parse_summary(body: &str) -> Result<CodeReview, ()> {
 }
 
 use super::{ReviewOutcome, ReviewVerdict, REVIEW_TIMEOUT};
+use std::path::Path;
 use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy)]
 enum CallError {
@@ -156,11 +157,12 @@ fn call_failure(
 }
 
 /// Read or request a hosted review, pinned to the current PR head.
-pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, ReviewOutcome) {
-    let bin = match crate::autopilot::gh::resolve_gh_binary() {
-        Ok(bin) => bin,
-        Err(_) => return fail_with(None, "GitHub CLI unavailable"),
-    };
+pub fn review(
+    bin: &Path,
+    repo: &str,
+    pr: u64,
+    head_sha: Option<&str>,
+) -> (Option<String>, ReviewOutcome) {
     poll_with_host(
         repo,
         pr,
@@ -168,7 +170,7 @@ pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, R
         REVIEW_TIMEOUT,
         std::env::var("GH_HOST").ok().as_deref(),
         |args, timeout| {
-            let mut command = std::process::Command::new(&bin);
+            let mut command = std::process::Command::new(bin);
             command
                 .args(args)
                 .stdin(std::process::Stdio::null())

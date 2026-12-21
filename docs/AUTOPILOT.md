@@ -1202,17 +1202,20 @@ the reviewer gets a fresh review rather than the same hold for ever.
 ### Hosted Codex GitHub reviews
 
 Select `--reviewer codex-github` for `review` or `advance` to use the
-`chatgpt-codex-connector[bot]` review of the live PR head. If no completed
-review exists for that head, Autopilot posts one `@codex review` comment and
-waits up to 20 minutes. Missing, disconnected, stale, or malformed reviews
-hold for a human. Unresolved findings hold as needs changes; their details
-are limited by what GitHub exposes and must be checked on the PR.
+`chatgpt-codex-connector[bot]` review of the live PR head. The GitHub CLI
+(`gh`) is required. If no completed review exists for that head, Autopilot
+can post one `@codex review` comment per invocation and waits up to 20
+minutes. Missing, disconnected, stale, or malformed reviews hold for a
+human. Unresolved code review findings hold as needs changes, and their
+details are limited by what GitHub exposes and must be checked on the PR.
 
-The hosted reviewer does not provide an independent risk class, so even a
-clean PASS holds for manual review and cannot authorize an automatic merge.
-It does not guarantee model or session separation from implementation. It
-reports neither token usage nor cost; each hosted attempt counts toward the
-daily unpriced review cap. A model override is not supported.
+The verdict comes from `code_review` in the hosted state. The hosted
+reviewer provides no independent risk class, so even a clean PASS holds
+for manual review and cannot authorize an automatic merge. It does not
+guarantee model or session separation from implementation. It reports
+neither token usage nor cost. Each hosted attempt counts toward the daily
+unpriced review cap, and a missing `gh` is reported before an attempt.
+A model override is not supported.
 
 ### What a later review round reads and may report (#403)
 
