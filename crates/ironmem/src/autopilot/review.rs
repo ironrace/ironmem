@@ -9,18 +9,19 @@
 //!
 //! # Which harness runs it
 //!
-//! **Selectable, `--reviewer muse|codex`, defaulting to Muse since
+//! **Selectable, `--reviewer muse|codex|codex-github`, defaulting to Muse since
 //! 2026-09-15**, when the Codex subscription the spec's routing assumed
 //! ended — Codex is kept, not retired; see [`MuseReviewer`],
 //! [`build_muse_argv`] and [`parse_muse_terminal`]. Implementation and review
-//! harnesses are now selected independently. Both reviewer paths preserve the
+//! harnesses are now selected independently. Local reviewer paths preserve the
 //! enforceable property — fresh invocation, no implementation session state,
 //! and separate accounting — but a harness name is not proof of the
 //! underlying model family, and Codex reviewing a Codex implementation is not
 //! cross-model by construction. [`CodexReviewer`] remains available to anyone
 //! with `codex` on `PATH`, and everything below that says "Codex" is about
 //! that path. [`ReviewerKind`] carries the table of what each one guarantees,
-//! because they do not guarantee the same things.
+//! because they do not guarantee the same things. The hosted GitHub reviewer
+//! provides no risk class or fresh-session guarantee and always holds for a human.
 //!
 //! One guarantee does **not** survive it: `codex exec --output-schema` forced
 //! the verdict's shape, and `muse exec` has no equivalent, so the shape is
@@ -126,6 +127,8 @@ use super::{
     validate_repo, zero_embedding, IssueRef, ADDED_BY, ISSUE_ENTITY_TYPE, MAX_ISSUE_EDGES, ROOM,
     WING,
 };
+
+pub mod github;
 
 /// The schema forced onto every Reviewer invocation via `--output-schema`.
 ///
@@ -727,6 +730,13 @@ fn spawn_bounded(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    spawn_configured_bounded(command, timeout)
+}
+
+fn spawn_configured_bounded(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<BoundedRun, MemoryError> {
     // Its own process group, so the bound reaps what the reviewer *started*.
     // Unlike rung 9's advisor — which runs with `--tools ""` and therefore
     // starts nothing, so a group reap there would be untested machinery
@@ -952,7 +962,9 @@ substitutes for it"
 implicit approval"
                     .to_string()
             }
-            HoldReason::NoVerdict => "the reviewer ran but returned no usable verdict".to_string(),
+            HoldReason::NoVerdict => {
+                "the reviewer returned no usable verdict or risk class".to_string()
+            }
             HoldReason::NeedsChanges => "the reviewer asked for changes".to_string(),
             HoldReason::HighRiskClass { class } => format!(
                 "the diff is classed `{}`, which always waits for a human",
@@ -1060,12 +1072,12 @@ pub fn decide_merge(
     if !judgment.process_success {
         return MergeDecision::HoldForHuman(HoldReason::ReviewerDidNotRun);
     }
-    let (Some(verdict), Some(diff_class)) = (judgment.verdict, judgment.risk_class) else {
-        return MergeDecision::HoldForHuman(HoldReason::NoVerdict);
-    };
-    if verdict == ReviewVerdict::NeedsChanges {
+    if judgment.verdict == Some(ReviewVerdict::NeedsChanges) {
         return MergeDecision::HoldForHuman(HoldReason::NeedsChanges);
     }
+    let (Some(_), Some(diff_class)) = (judgment.verdict, judgment.risk_class) else {
+        return MergeDecision::HoldForHuman(HoldReason::NoVerdict);
+    };
     if !diff_class.is_low_risk() {
         return MergeDecision::HoldForHuman(HoldReason::HighRiskClass { class: diff_class });
     }
@@ -1089,10 +1101,10 @@ pub struct ReviewRecord {
     pub issue: IssueRef,
     pub pr_number: u64,
     pub dispatch_class: String,
-    /// The commit the reviewer actually read, if the caller could resolve
-    /// it. Rung 6 refuses to merge a PR whose head has moved since this
-    /// SHA, so a record without one cannot authorize a merge at all — see
-    /// [`RecordedReviewSummary::head_sha`].
+    /// The commit the reviewer actually read, or the intended target of
+    /// an unjudged attempt, if known. Rung 6 refuses to merge a PR whose
+    /// head has moved since this SHA, so a record without one cannot
+    /// authorize a merge at all — see [`RecordedReviewSummary::head_sha`].
     pub head_sha: Option<String>,
     /// The base branch the review was taken against, if the caller knows it.
     /// Rung 6 refuses to merge a PR that has since been retargeted, because
@@ -1285,8 +1297,9 @@ pub struct RecordedReviewSummary {
     pub issue: String,
     pub pr_number: u64,
     pub dispatch_class: String,
-    /// The commit this review read. `None` for a review recorded before the
-    /// field existed, and for one whose caller could not resolve the head
+    /// The commit this review read, or the intended target of an unjudged
+    /// attempt. `None` for a review recorded before the field existed, and
+    /// for one whose caller could not resolve the head
     /// branch. Both are "unknown", and rung 6's
     /// [`super::merge::execute_merge`] holds on unknown: a PASS that cannot
     /// be tied to a specific commit is not evidence about the commit being
@@ -1548,6 +1561,14 @@ pub(crate) fn restamp_review_for_test(db: &Database, drawer_id: &str, at: &str) 
 /// [`HoldReason::ReviewerDidNotRun`] by [`review_pr`], so the distinction is
 /// for the operator reading the error, not for control flow.
 pub trait ReviewRunner {
+    /// Return a hosted result and its authoritative head, or None for a local harness.
+    /// A hosted attempt counts against the unpriced review cap.
+    fn remote_review(
+        &mut self,
+        _request: &ReviewRequest,
+    ) -> Option<(Option<String>, ReviewOutcome)> {
+        None
+    }
     fn review(&mut self, repo_dir: &Path, prompt: &str) -> Result<ReviewOutcome, MemoryError>;
 }
 
@@ -1893,22 +1914,28 @@ pub const MUSE_TERMINAL_COMPLETED: &str = "completed";
 
 /// Which harness runs the review.
 ///
-/// Two are implemented, and the choice is a real one rather than a migration
+/// Three are implemented, and the choice is a real one rather than a migration
 /// artifact. Muse is the default because Codex's subscription ended on
 /// 2026-09-15, but Codex remains correct for anyone who has `codex` on
-/// `PATH`. Review always uses a fresh invocation and independent accounting;
+/// `PATH`. Local reviews use a fresh invocation and independent accounting;
 /// harness selection alone does not prove underlying model-family diversity,
 /// and a Codex implementer followed by a Codex reviewer is not cross-model
 /// merely because the two roles are separate.
 ///
-/// The two are not interchangeable in what they guarantee, and a caller
+/// The reviewers are not interchangeable in what they guarantee, and a caller
 /// switching between them should know which one they are getting:
 ///
-/// | | Codex | Muse |
-/// |---|---|---|
-/// | verdict shape | forced by `--output-schema` | asked for in the prompt, refused if not met |
-/// | read-only | `-s read-only`, filesystem **and** network | `--disable-write` + `--sandbox-network restricted`, plus an after-the-fact checkout check |
-/// | token usage | reported | not reported |
+/// | | Codex | Muse | Codex GitHub |
+/// |---|---|---|---|
+/// | verdict shape | forced by `--output-schema` | requested in prompt | trusted bot state; no risk class |
+/// | read-only | `-s read-only` | `--disable-write` and checkout check | reads GitHub; may request review in a comment |
+/// | token usage | reported | not reported | not reported |
+/// | cost | not reported | not reported | not reported |
+///
+/// Hosted reviews use the live head and wait up to 20 minutes after at most
+/// one `@codex review` request. Findings details are limited to available
+/// comments. A missing risk class always prevents automatic merge. No harness
+/// selection guarantees model or session separation from implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReviewerKind {
     /// `muse exec`. The default since 2026-09-15.
@@ -1916,6 +1943,8 @@ pub enum ReviewerKind {
     Muse,
     /// `codex exec`. Still supported; requires a Codex subscription.
     Codex,
+    /// Hosted Codex GitHub app review.
+    CodexGithub,
 }
 
 impl ReviewerKind {
@@ -1924,6 +1953,7 @@ impl ReviewerKind {
         match self {
             ReviewerKind::Muse => "muse",
             ReviewerKind::Codex => "codex",
+            ReviewerKind::CodexGithub => "codex-github",
         }
     }
 
@@ -1936,21 +1966,58 @@ impl ReviewerKind {
         match s.trim().to_lowercase().as_str() {
             "muse" => Some(ReviewerKind::Muse),
             "codex" => Some(ReviewerKind::Codex),
+            "codex-github" => Some(ReviewerKind::CodexGithub),
             _ => None,
         }
     }
 
     /// Every spelling [`parse`](Self::parse) accepts, for error messages and
     /// for the CLI's own help text — so the two can never drift apart.
-    pub const ALL: &'static [&'static str] = &["muse", "codex"];
+    pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github"];
+
+    /// Validate reviewer-specific options without resolving a binary.
+    pub fn validate_model(self, model: Option<&str>) -> Result<(), MemoryError> {
+        if self == Self::CodexGithub && model.is_some() {
+            return Err(MemoryError::Config(
+                "codex-github does not accept a model override".into(),
+            ));
+        }
+        Ok(())
+    }
 
     /// Resolve this harness's binary now, so a missing one is reported before
     /// any state is written rather than at the moment of dispatch.
     pub fn resolve(self, model: Option<String>) -> Result<Box<dyn ReviewRunner>, MemoryError> {
+        self.validate_model(model.as_deref())?;
         Ok(match self {
             ReviewerKind::Muse => Box::new(MuseReviewer::resolve(model)?),
             ReviewerKind::Codex => Box::new(CodexReviewer::resolve(model)?),
+            ReviewerKind::CodexGithub => Box::new(GithubReviewer {
+                bin: super::gh::resolve_gh_binary()?,
+            }),
         })
+    }
+}
+
+struct GithubReviewer {
+    bin: PathBuf,
+}
+impl ReviewRunner for GithubReviewer {
+    fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
+        Err(MemoryError::Config(
+            "hosted review requires PR context".into(),
+        ))
+    }
+    fn remote_review(
+        &mut self,
+        request: &ReviewRequest,
+    ) -> Option<(Option<String>, ReviewOutcome)> {
+        Some(github::review(
+            &self.bin,
+            &request.issue.repo,
+            request.pr_number,
+            request.head_sha.as_deref(),
+        ))
     }
 }
 
@@ -2116,6 +2183,8 @@ pub enum WholePrReason {
     HeadUnresolved,
     /// No earlier review of this PR judged it: this is the first round.
     NoEarlierJudgedReview,
+    /// The last judged review did not classify the whole diff.
+    LastJudgedClassMissing,
     /// The last judged review recorded no base branch.
     LastJudgedBaseUnrecorded,
     /// The last judged review read another base: the PR was retargeted.
@@ -2141,6 +2210,7 @@ impl WholePrReason {
         match self {
             Self::HeadUnresolved => "the head under review could not be resolved",
             Self::NoEarlierJudgedReview => "no earlier judged review of this PR",
+            Self::LastJudgedClassMissing => "the last judged review had no risk class",
             Self::LastJudgedBaseUnrecorded => "the last judged review recorded no base",
             Self::BaseChangedSinceLastJudged => "the last judged review read another base",
             Self::LastJudgedHeadUnrecorded => "the last judged review recorded no head",
@@ -2376,6 +2446,14 @@ impl PrReview {
             }
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
+        if self.round.is_none() && self.refusal.is_none() && self.outcome.risk_class.is_none() {
+            if let Some(reason) = &self.outcome.reason {
+                lines.push(format!(
+                    "review reason: {}",
+                    one_line(reason, MAX_ADVANCE_LINE_ERROR_CHARS)
+                ));
+            }
+        }
         if let Some(round) = &self.round {
             lines.push(format!("round: {}", round.describe()));
         }
@@ -2552,6 +2630,9 @@ fn later_round_context(
     let Some(last) = judged.last() else {
         return Ok(Err(WholePrReason::NoEarlierJudgedReview));
     };
+    if last.risk_class.is_none() {
+        return Ok(Err(WholePrReason::LastJudgedClassMissing));
+    }
     match last.base_branch.as_deref() {
         None => return Ok(Err(WholePrReason::LastJudgedBaseUnrecorded)),
         Some(base) if base != request.base_branch => {
@@ -2674,56 +2755,71 @@ pub fn review_pr(
         });
     }
 
-    // Resolved here, not by the caller: every input is already in `request`,
-    // so a caller cannot get it wrong by omission. `None` survives as
-    // "unknown", which rung 6 holds on.
-    let head_sha = request
-        .head_sha
-        .clone()
-        .or_else(|| super::worktree::resolve_commit(request.repo_dir, request.head_branch));
+    let remote = runner.remote_review(request);
+    let (head_sha, round, outcome, launched) = if let Some((head, outcome)) = remote {
+        // A hosted failure before resolving the PR head still counts as an
+        // attempt at the caller's pinned target. A judged result must have
+        // its own authoritative head, and an unpinned failure stays unknown.
+        let head = if !outcome.judged() {
+            head.or_else(|| request.head_sha.clone())
+        } else {
+            head
+        };
+        (head, None, outcome, true)
+    } else {
+        // Resolved here, not by the caller: every input is already in `request`,
+        // so a caller cannot get it wrong by omission. `None` survives as
+        // "unknown", which rung 6 holds on.
+        let head_sha = request
+            .head_sha
+            .clone()
+            .or_else(|| super::worktree::resolve_commit(request.repo_dir, request.head_branch));
 
-    let later = later_round_context(db, request, head_sha.as_deref())?;
-    let round = match &later {
-        Ok(later) => ReviewRound::Later {
-            last_judged_head: later.last_judged_head.clone(),
-        },
-        Err(why) => {
-            // The first review of a PR is the ordinary case; any other
-            // reason is a narrower prompt that was not used.
-            if *why == WholePrReason::NoEarlierJudgedReview {
-                tracing::debug!(
-                    reason = why.describe(),
-                    "autopilot review reads the whole PR"
-                );
-            } else {
-                tracing::info!(
-                    reason = why.describe(),
-                    "autopilot review fell back to the whole PR"
-                );
+        let later = later_round_context(db, request, head_sha.as_deref())?;
+        let round = match &later {
+            Ok(later) => ReviewRound::Later {
+                last_judged_head: later.last_judged_head.clone(),
+            },
+            Err(why) => {
+                // The first review of a PR is the ordinary case; any other
+                // reason is a narrower prompt that was not used.
+                if *why == WholePrReason::NoEarlierJudgedReview {
+                    tracing::debug!(
+                        reason = why.describe(),
+                        "autopilot review reads the whole PR"
+                    );
+                } else {
+                    tracing::info!(
+                        reason = why.describe(),
+                        "autopilot review fell back to the whole PR"
+                    );
+                }
+                ReviewRound::Whole { why: *why }
             }
-            ReviewRound::Whole { why: *why }
-        }
-    };
-    let prompt = super::review_prompt::render(&super::review_prompt::ReviewPromptInputs {
-        issue: request.issue,
-        pr_number: request.pr_number,
-        base_branch: request.base_branch,
-        head_branch: request.head_branch,
-        dispatch_class: request.dispatch_class,
-        gate_commands: request.gate_commands,
-        later_round: later.as_ref().ok().map(LaterRoundContext::prompt_inputs),
-    });
+        };
+        let prompt = super::review_prompt::render(&super::review_prompt::ReviewPromptInputs {
+            issue: request.issue,
+            pr_number: request.pr_number,
+            base_branch: request.base_branch,
+            head_branch: request.head_branch,
+            dispatch_class: request.dispatch_class,
+            gate_commands: request.gate_commands,
+            later_round: later.as_ref().ok().map(LaterRoundContext::prompt_inputs),
+        });
 
-    // A reviewer that fails to launch is not an error for this function: it
-    // is the spec's "treated as NOT reviewed", which must still be recorded
-    // and held on rather than propagated as an `Err` a caller might retry
-    // into an unbounded loop.
-    let (outcome, launched) = match runner.review(request.repo_dir, &prompt) {
-        Ok(outcome) => (outcome, true),
-        Err(e) => {
-            tracing::warn!(error = %e, "autopilot reviewer failed to run; treating as NOT reviewed");
-            (ReviewOutcome::did_not_run(), false)
-        }
+        // A reviewer that fails to launch is not an error for this function: it
+        // is the spec's "treated as NOT reviewed", which must still be recorded
+        // and held on rather than propagated as an `Err` a caller might retry
+        // into an unbounded loop.
+        let (outcome, launched) = match runner.review(request.repo_dir, &prompt) {
+            Ok(outcome) => (outcome, true),
+            Err(e) => {
+                tracing::warn!(error = %e, "autopilot reviewer failed to run; treating as NOT reviewed");
+                (ReviewOutcome::did_not_run(), false)
+            }
+        };
+
+        (head_sha, Some(round), outcome, launched)
     };
 
     // Bank the invocation before deciding anything with it: a review that
@@ -2779,7 +2875,7 @@ pub fn review_pr(
             base_branch: Some(request.base_branch.to_string()),
             outcome: outcome.clone(),
             decision: decision.clone(),
-            round: Some(round.clone()),
+            round: round.clone(),
         },
     )?;
 
@@ -2807,13 +2903,24 @@ pub fn review_pr(
         refusal: None,
         follow_up_comment: None,
         follow_up_truncated,
-        round: Some(round),
+        round,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_reviewer_classless_needs_changes_holds_for_findings() {
+        let mut outcome = passing_outcome(RiskClass::Documentation);
+        outcome.verdict = Some(ReviewVerdict::NeedsChanges);
+        outcome.risk_class = None;
+        assert_eq!(
+            decide_merge(true, "documentation", outcome.judgment()),
+            MergeDecision::HoldForHuman(HoldReason::NeedsChanges)
+        );
+    }
 
     #[test]
     fn a_reviewer_binary_is_never_found_through_a_relative_path_entry() {
@@ -3539,6 +3646,143 @@ not json at all
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn github_reviewer_persists_authoritative_head_and_holds_classless_pass() {
+        struct Remote;
+        impl ReviewRunner for Remote {
+            fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
+                panic!("local harness launched")
+            }
+            fn remote_review(
+                &mut self,
+                _: &ReviewRequest,
+            ) -> Option<(Option<String>, ReviewOutcome)> {
+                let mut outcome = passing_outcome(RiskClass::Documentation);
+                outcome.risk_class = None;
+                outcome.total_cost_usd = None;
+                Some((Some("a".repeat(40)), outcome))
+            }
+        }
+        let db = Database::open_in_memory().unwrap();
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let request = sample_request(&issue, &[], Path::new("/no-checkout"));
+        let result = review_pr(&db, &mut Remote, &request).unwrap();
+        assert_eq!(
+            result.decision,
+            MergeDecision::HoldForHuman(HoldReason::NoVerdict)
+        );
+        assert_eq!(result.round, None);
+        let capped = ReviewRequest {
+            max_unpriced_reviews_per_day: 1,
+            ..sample_request(&issue, &[], Path::new("/no-checkout"))
+        };
+        let refused = review_pr(&db, &mut Remote, &capped).unwrap();
+        assert_eq!(
+            refused.refusal,
+            Some(ReviewRefusal::UnpricedReviewCapReached)
+        );
+        let records = reviews_for_issue(&db, &issue).unwrap();
+        assert_eq!(
+            records[0].head_sha.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            super::super::budget::get_daily_spend(&db, &super::super::today_utc())
+                .unwrap()
+                .unwrap()
+                .unpriced_review_count,
+            1
+        );
+        assert_eq!(
+            later_round_context(&db, &request, Some(&"b".repeat(40)))
+                .unwrap()
+                .err(),
+            Some(WholePrReason::LastJudgedClassMissing)
+        );
+    }
+
+    #[test]
+    fn github_reviewer_preserves_unknown_or_authoritative_heads() {
+        struct Remote(Option<String>, ReviewOutcome);
+        impl ReviewRunner for Remote {
+            fn review(&mut self, _: &Path, _: &str) -> Result<ReviewOutcome, MemoryError> {
+                panic!("local harness launched")
+            }
+
+            fn remote_review(
+                &mut self,
+                _: &ReviewRequest,
+            ) -> Option<(Option<String>, ReviewOutcome)> {
+                Some((self.0.clone(), self.1.clone()))
+            }
+        }
+
+        let (repo, _) = fixture_repo("autopilot/ironrace-ironmem-283");
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let db = Database::open_in_memory().unwrap();
+        let pinned = "a".repeat(40);
+        let moved = "b".repeat(40);
+        let cases = [
+            (None, None, ReviewOutcome::did_not_run(), None),
+            (
+                Some(pinned.clone()),
+                Some(moved.clone()),
+                ReviewOutcome::did_not_run(),
+                Some(moved),
+            ),
+            (
+                Some(pinned),
+                None,
+                passing_outcome(RiskClass::Documentation),
+                None,
+            ),
+        ];
+        for (pinned, authoritative, outcome, expected) in cases {
+            let request = ReviewRequest {
+                head_sha: pinned,
+                ..sample_request(&issue, &[], repo.path())
+            };
+            review_pr(&db, &mut Remote(authoritative, outcome), &request).unwrap();
+            let records = reviews_for_issue(&db, &issue).unwrap();
+            assert_eq!(records.last().unwrap().head_sha, expected);
+        }
+    }
+
+    #[test]
+    fn github_reviewer_selection_and_model_override() {
+        assert_eq!(
+            ReviewerKind::parse(" CODEX-GITHUB "),
+            Some(ReviewerKind::CodexGithub)
+        );
+        assert_eq!(ReviewerKind::CodexGithub.as_str(), "codex-github");
+        assert!(ReviewerKind::CodexGithub.validate_model(None).is_ok());
+        assert!(matches!(
+            ReviewerKind::CodexGithub.resolve(Some("model".into())),
+            Err(MemoryError::Config(message)) if message == "codex-github does not accept a model override"
+        ));
+    }
+
+    #[test]
+    fn github_reviewer_classless_judgments_force_whole_pr() {
+        for verdict in [ReviewVerdict::Pass, ReviewVerdict::NeedsChanges] {
+            let db = Database::open_in_memory().unwrap();
+            let issue = IssueRef::new("ironrace/ironmem", 283);
+            let request = sample_request(&issue, &[], Path::new("/no-checkout"));
+            let mut record = sample_record(&issue, "hosted");
+            record.outcome.verdict = Some(verdict);
+            record.outcome.risk_class = None;
+            record.head_sha = Some("a".repeat(40));
+            record.base_branch = Some("main".into());
+            record_review(&db, &record).unwrap();
+            assert_eq!(
+                later_round_context(&db, &request, Some(&"b".repeat(40)))
+                    .unwrap()
+                    .err(),
+                Some(WholePrReason::LastJudgedClassMissing)
+            );
+        }
     }
 
     // ── review_pr, the policy layer ─────────────────────────────────────
@@ -5616,7 +5860,7 @@ not json at all
                 "ALL lists {spelling}, which parse() rejects"
             );
         }
-        assert_eq!(ReviewerKind::ALL.len(), 2);
+        assert_eq!(ReviewerKind::ALL.len(), 3);
     }
 
     // ── the Muse reviewer ───────────────────────────────────────────────

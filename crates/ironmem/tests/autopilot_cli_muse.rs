@@ -1195,3 +1195,149 @@ fn advance_prints_a_failed_follow_up_post_on_one_line_naming_the_drawer() {
         "{gh_calls}"
     );
 }
+
+#[test]
+fn github_reviewer_cli_missing_gh_fails_before_billing() {
+    let root = tempfile::tempdir().unwrap();
+    let empty_path = root.path().join("empty-path");
+    let db_path = root.path().join("memory.sqlite3");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    approve(&db_path);
+
+    let day_before = today_utc();
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "review",
+            REPO,
+            "42",
+            "--pr",
+            "42",
+            "--class",
+            "documentation",
+            "--path",
+            root.path().to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--reviewer",
+            "codex-github",
+            "--gate-green",
+            "--json",
+        ])
+        .env("PATH", &empty_path)
+        .output()
+        .unwrap();
+    let day_after = today_utc();
+    let db = Database::open(&db_path).unwrap();
+    for day in [&day_before, &day_after] {
+        assert_eq!(
+            budget::get_daily_spend(&db, day)
+                .unwrap()
+                .map_or(0, |entry| entry.unpriced_review_count),
+            0,
+            "a missing gh must not consume a daily unpriced review slot"
+        );
+    }
+    assert!(
+        ironmem::autopilot::review::reviews_for_issue(&db, &IssueRef::new(REPO, 42))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!output.status.success(), "missing gh accepted");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("could not find `gh`"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn github_reviewer_cli_uses_hosted_review_and_holds_without_class() {
+    let root = tempfile::tempdir().unwrap();
+    let stubs = root.path().join("stubs");
+    let db_path = root.path().join("memory.sqlite3");
+    std::fs::create_dir_all(&stubs).unwrap();
+    approve(&db_path);
+    executable(
+        &stubs.join("gh"),
+        r##"#!/bin/bash
+case "$*" in
+  *" -X POST "*) exit 7 ;;
+  *issues*comments*) printf '%s\n' '[[{"user":{"login":"chatgpt-codex-connector[bot]","type":"Bot"},"body":"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"status\":\"completed\",\"has_any_findings\":false,\"has_unresolved_findings\":false},\"security_review\":{}} -->"}]]' ;;
+  "api repos/"*/pulls/42) printf '%s\n' '{"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
+  *) exit 8 ;;
+esac
+"##,
+    );
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "review",
+            REPO,
+            "42",
+            "--pr",
+            "42",
+            "--class",
+            "documentation",
+            "--path",
+            root.path().to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--reviewer",
+            "codex-github",
+            "--gate-green",
+            "--json",
+        ])
+        .env("PATH", isolated_path(&stubs))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"]["verdict"], "pass");
+    assert_eq!(report["decision"]["reason"], "no_verdict");
+}
+
+#[test]
+fn github_reviewer_dry_run_rejects_model_override() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    let stubs = root.path().join("stubs");
+    let db_path = root.path().join("memory.sqlite3");
+    make_repo(&checkout);
+    std::fs::create_dir_all(&stubs).unwrap();
+    approve(&db_path);
+    executable(&stubs.join("gh"), "#!/bin/sh\nprintf '%s\\n' '[]'\n");
+    let repo = format!("{REPO}={}", checkout.display());
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "advance",
+            "--repo",
+            &repo,
+            "--db",
+            db_path.to_str().unwrap(),
+            "--reviewer",
+            "codex-github",
+            "--model",
+            "unavailable",
+            "--dry-run",
+        ])
+        .env("PATH", isolated_path(&stubs))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "dry run accepted an unsupported model"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("codex-github does not accept a model override"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

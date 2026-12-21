@@ -44,8 +44,8 @@ dispatch ends with a push to its branch and nothing else — no PR is opened,
 no review runs, no merge decision is made.
 
 `advance` is the other half of that same loop: it opens the pull request for
-any issue whose dispatch succeeded, reviews it with a fresh-context reviewer
-(Muse by default, or Codex with `--reviewer codex`), and applies rung 5's
+any issue whose dispatch succeeded, reviews it with the selected reviewer
+(Muse by default, or `--reviewer codex` / `--reviewer codex-github`), and applies rung 5's
 merge decision. Running `advance` before
 `lead` has nothing new to advance; running `lead` without ever running
 `advance` leaves every successful dispatch sitting as a pushed branch with
@@ -154,8 +154,8 @@ alias remain valid. A Codex or Muse implementation never resolves or launches
 `claude`; `lead` also does not resolve the Claude advisor unless `--advisor`
 is enabled.
 
-The implementer choice is separate from `advance --reviewer muse|codex`.
-The reviewer always gets a fresh invocation and review context, and its
+The implementer choice is separate from `advance --reviewer muse|codex|codex-github`.
+Local reviewers get a fresh invocation and review context, and their
 accounting remains separate from implementation dispatch accounting:
 
 | Implementer | Muse reviewer | Codex reviewer |
@@ -1199,16 +1199,35 @@ hold spends the streak: a later pass counts only failures recorded
 since it, so a human who re-labels the issue `agent:ready` after fixing
 the reviewer gets a fresh review rather than the same hold for ever.
 
+### Hosted Codex GitHub reviews
+
+Select `--reviewer codex-github` for `review` or `advance` to use the
+`chatgpt-codex-connector[bot]` review of the live PR head. The GitHub CLI
+(`gh`) is required. If no completed review exists for that head, Autopilot
+can post one `@codex review` comment per invocation and waits up to 20
+minutes. Missing, disconnected, stale, or malformed reviews hold for a
+human. Unresolved code review findings hold as needs changes, and their
+details are limited by what GitHub exposes and must be checked on the PR.
+
+The verdict comes from `code_review` in the hosted state. The hosted
+reviewer provides no independent risk class, so even a clean PASS holds
+for manual review and cannot authorize an automatic merge. It does not
+guarantee model or session separation from implementation. It reports
+neither token usage nor cost. Each hosted attempt counts toward the daily
+unpriced review cap, and a missing `gh` is reported before an attempt.
+A model override is not supported.
+
 ### What a later review round reads and may report (#403)
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
 Any review after it is a **later round** when the most recent judged review
-of the same PR recorded the same base branch as the one now under review,
+of the same PR recorded a risk class and the same base branch as the one now under review,
 that review's head is recorded and is an ancestor of the head now under
 review in the issue's worktree, and no merge commit lies between the two.
 Only the most recent judged review decides this: an older round against the
 same base does not make a later round when a newer judged review read another
-base. That review may have passed: a push after a pass is a later round too.
+base. A classless hosted review also forces the next local review to read the whole PR.
+That review may have passed: a push after a pass is a later round too.
 A later round's prompt:
 
 - names the last judged head and tells the reviewer to read the commits
