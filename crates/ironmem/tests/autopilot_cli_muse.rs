@@ -1195,3 +1195,54 @@ fn advance_prints_a_failed_follow_up_post_on_one_line_naming_the_drawer() {
         "{gh_calls}"
     );
 }
+
+#[test]
+fn github_reviewer_cli_uses_hosted_review_and_holds_without_class() {
+    let root = tempfile::tempdir().unwrap();
+    let stubs = root.path().join("stubs");
+    let db_path = root.path().join("memory.sqlite3");
+    std::fs::create_dir_all(&stubs).unwrap();
+    approve(&db_path);
+    executable(
+        &stubs.join("gh"),
+        r##"#!/bin/bash
+case "$*" in
+  *" -X POST "*) exit 7 ;;
+  *issues*comments*) printf '%s\n' '[[{"user":{"login":"chatgpt-codex-connector[bot]","type":"Bot"},"body":"<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"status\":\"completed\",\"has_any_findings\":false,\"has_unresolved_findings\":false},\"security_review\":{}} -->"}]]' ;;
+  "api repos/"*/pulls/42) printf '%s\n' '{"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
+  *) exit 8 ;;
+esac
+"##,
+    );
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "review",
+            REPO,
+            "42",
+            "--pr",
+            "42",
+            "--class",
+            "documentation",
+            "--path",
+            root.path().to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--reviewer",
+            "codex-github",
+            "--gate-green",
+            "--json",
+        ])
+        .env("PATH", isolated_path(&stubs))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["outcome"]["verdict"], "pass");
+    assert_eq!(report["decision"]["reason"], "no_verdict");
+}

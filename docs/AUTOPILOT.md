@@ -44,8 +44,8 @@ dispatch ends with a push to its branch and nothing else — no PR is opened,
 no review runs, no merge decision is made.
 
 `advance` is the other half of that same loop: it opens the pull request for
-any issue whose dispatch succeeded, reviews it with a fresh-context reviewer
-(Muse by default, or Codex with `--reviewer codex`), and applies rung 5's
+any issue whose dispatch succeeded, reviews it with the selected reviewer
+(Muse by default, or `--reviewer codex` / `--reviewer codex-github`), and applies rung 5's
 merge decision. Running `advance` before
 `lead` has nothing new to advance; running `lead` without ever running
 `advance` leaves every successful dispatch sitting as a pushed branch with
@@ -154,8 +154,8 @@ alias remain valid. A Codex or Muse implementation never resolves or launches
 `claude`; `lead` also does not resolve the Claude advisor unless `--advisor`
 is enabled.
 
-The implementer choice is separate from `advance --reviewer muse|codex`.
-The reviewer always gets a fresh invocation and review context, and its
+The implementer choice is separate from `advance --reviewer muse|codex|codex-github`.
+Local reviewers get a fresh invocation and review context, and their
 accounting remains separate from implementation dispatch accounting:
 
 | Implementer | Muse reviewer | Codex reviewer |
@@ -1198,6 +1198,21 @@ and falls through to the merge decision, which holds for a human
 hold spends the streak: a later pass counts only failures recorded
 since it, so a human who re-labels the issue `agent:ready` after fixing
 the reviewer gets a fresh review rather than the same hold for ever.
+
+### Hosted Codex GitHub reviews
+
+Select `--reviewer codex-github` for `review` or `advance` to use the
+`chatgpt-codex-connector[bot]` review of the live PR head. If no completed
+review exists for that head, Autopilot posts one `@codex review` comment and
+waits up to 20 minutes. Missing, disconnected, stale, or malformed reviews
+hold for a human. Unresolved findings hold as needs changes; their details
+are limited by what GitHub exposes and must be checked on the PR.
+
+The hosted reviewer does not provide an independent risk class, so even a
+clean PASS holds for manual review and cannot authorize an automatic merge.
+It does not guarantee model or session separation from implementation. It
+reports neither token usage nor cost; each hosted attempt counts toward the
+daily unpriced review cap. A model override is not supported.
 
 ### What a later review round reads and may report (#403)
 

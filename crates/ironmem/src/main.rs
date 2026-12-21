@@ -486,13 +486,15 @@ enum AutopilotCmd {
         /// Model for the reviewer; defaults to the harness's own configured model
         #[arg(long)]
         model: Option<String>,
-        /// Which harness reviews: muse (default) or codex.
+        /// Which reviewer runs: muse (default), codex, or codex-github.
         ///
-        /// Both are supported. They differ in what they guarantee — Codex
+        /// The local harnesses differ in what they guarantee — Codex
         /// forces the verdict's shape with `--output-schema` and reports
         /// token usage; Muse does neither, and its read-only property is
         /// enforced by comparing the checkout across the run. See
-        /// `autopilot::review::ReviewerKind`.
+        /// Hosted codex-github reads the trusted bot review and cannot classify risk;
+        /// a clean result holds for a human. It accepts no model override.
+        /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
         reviewer: String,
 
@@ -928,13 +930,15 @@ enum AutopilotCmd {
         /// Model for the reviewer
         #[arg(long)]
         model: Option<String>,
-        /// Which harness reviews: muse (default) or codex.
+        /// Which reviewer runs: muse (default), codex, or codex-github.
         ///
-        /// Both are supported. They differ in what they guarantee — Codex
+        /// The local harnesses differ in what they guarantee — Codex
         /// forces the verdict's shape with `--output-schema` and reports
         /// token usage; Muse does neither, and its read-only property is
         /// enforced by comparing the checkout across the run. See
-        /// `autopilot::review::ReviewerKind`.
+        /// Hosted codex-github reads the trusted bot review and cannot classify risk;
+        /// a clean result holds for a human. It accepts no model override.
+        /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
         reviewer: String,
 
