@@ -1450,6 +1450,55 @@ stops arming fixes and holds the PR for a person instead.
 
 There is no "rethink" dispatch: the hold hands the approach to a person.
 
+## Review snapshot policy v1 (library only)
+
+The shared preflight for #455 is available in `autopilot::snapshot`.
+The live review, advance and merge commands remain unchanged until the
+coordinator lands. Review depth grants no merge authority.
+
+`Snapshot::resolve` reads the PR metadata once and the issue title and body
+once. Reuse evidence only on exact equality of the whole `SnapshotKey`.
+This includes the repo, issue and PR numbers, base branch, base and head
+commits, unique merge base, SHA-256 of the requirements, policy version
+and configured minimum tier. Both commits must exist in the local source.
+Missing objects, ambiguous ancestry, malformed or unreadable inputs and
+an empty diff yield `Incomplete`. Stop before dispatch in those cases.
+
+Call `Snapshot::checkout` separately for each reviewer and each check. Keep
+the guard alive until the process exits. Each copy has detached HEAD at the
+pinned commit, private objects and refs, disabled hooks and no remote.
+Dropping the guard removes the directory on success and error. A forced
+process kill may leave a temporary directory. Filesystem isolation here
+protects Git state during ordinary operations. Running untrusted checks
+still requires separate process restrictions.
+
+The selector uses the entire merge-base-to-head diff. It checks both
+names of a rename, modes and added and removed lines. Size counts a rename
+as one file and a replacement as both removed and added lines. All matching
+rules contribute evidence. The highest tier wins.
+
+- **Standard** requires one file with at most 50 changed lines. Candidates
+  are Markdown, reStructuredText, AsciiDoc or plain text under `docs/`,
+  a new nonempty test without weakening markers, or an exact mechanical
+  rename outside test and documentation boundaries. Test paths include
+  `test/`, `tests/`, `__tests__/`, `test_*`, `*_test.go`, `*_test.py`,
+  `*.test.*` and `*.spec.*`.
+- **Thorough** covers two or more files, over 50 changed lines, runtime or
+  ambiguous changes, recognized manifests and locks, instructions such
+  as `AGENTS.md`, hidden paths, existing test changes, potential test
+  weakening, executable or unusual modes, symlinks and submodules.
+- **Deep** covers more than 20 files or 500 changed lines, binary patches
+  that conceal lines, and sensitive markers in either path, changed text
+  or issue requirements. These include authentication, billing,
+  permissions, personal data, migrations, concurrency and sensitive
+  configuration such as `.env` and `.github/workflows/`.
+
+The case-insensitive path and keyword checks in `autopilot/tier.rs` are
+heuristics. They can overclassify benign text and miss project-specific
+names. Raise the minimum tier for such repositories. Requirements,
+configuration and reviewer risk can only raise the tier. Bump the policy
+version when changing these rules.
+
 ## The auto-merge envelope
 
 A PR auto-merges only when every one of these holds:

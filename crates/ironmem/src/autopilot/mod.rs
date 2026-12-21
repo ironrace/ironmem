@@ -268,9 +268,11 @@ pub mod review;
 pub mod review_prompt;
 pub mod run;
 pub mod scrub;
+pub mod snapshot;
 pub mod stagnation;
 pub mod status;
 pub mod supervise;
+pub mod tier;
 #[cfg(test)]
 pub(crate) use crate::test_git;
 pub mod turn_prompt;
