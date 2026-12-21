@@ -2,6 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const TRUSTED_LOGIN: &str = "chatgpt-codex-connector[bot]";
+const SUMMARY_HEADER: &str = "<!-- codex-pull-request-review-summary -->";
 const MARKER_PREFIX: &str = "<!-- codex-review-state:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +51,8 @@ pub fn select(comments: &[Value], head: &str) -> State {
         let Some(body) = comment.get("body").and_then(Value::as_str) else {
             continue;
         };
-        let trimmed = body.trim_start();
-        if trimmed.starts_with(MARKER_PREFIX) {
+        let trimmed = summary_start(body);
+        if let Some(trimmed) = trimmed {
             if trimmed.matches(MARKER_PREFIX).count() != 1 {
                 return State::Invalid;
             }
@@ -105,6 +106,15 @@ pub fn select(comments: &[Value], head: &str) -> State {
     }
 }
 
+fn summary_start(body: &str) -> Option<&str> {
+    let trimmed = body.trim_start();
+    let rest = trimmed
+        .strip_prefix(SUMMARY_HEADER)
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    rest.starts_with(MARKER_PREFIX).then_some(rest)
+}
+
 fn parse_summary(body: &str) -> Result<CodeReview, ()> {
     let rest = body.strip_prefix(MARKER_PREFIX).ok_or(())?;
     let (version, rest) = rest.split_once(' ').ok_or(())?;
@@ -118,12 +128,38 @@ fn parse_summary(body: &str) -> Result<CodeReview, ()> {
 
 use super::{ReviewOutcome, ReviewVerdict, REVIEW_TIMEOUT};
 use std::time::{Duration, Instant};
+#[derive(Debug, Clone, Copy)]
+enum CallError {
+    Spawn,
+    Timeout,
+    Exit(Option<i32>),
+    InvalidJson,
+    Transport,
+}
+fn call_failure(
+    head: Option<String>,
+    stage: &str,
+    err: CallError,
+) -> (Option<String>, ReviewOutcome) {
+    if matches!(err, CallError::Timeout) {
+        return fail_with(head, "Hosted review timed out");
+    }
+    let detail = match err {
+        CallError::Spawn => "could not start GitHub CLI".to_string(),
+        CallError::Timeout => "timed out".to_string(),
+        CallError::Exit(Some(code)) => format!("GitHub CLI exited with code {code}"),
+        CallError::Exit(None) => "GitHub CLI terminated unsuccessfully".to_string(),
+        CallError::InvalidJson => "invalid response".to_string(),
+        CallError::Transport => "request failed".to_string(),
+    };
+    fail_with(head, &format!("Hosted review {stage}: {detail}"))
+}
 
 /// Read or request a hosted review, pinned to the current PR head.
 pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, ReviewOutcome) {
     let bin = match crate::autopilot::gh::resolve_gh_binary() {
         Ok(bin) => bin,
-        Err(_) => return failure(None),
+        Err(_) => return fail_with(None, "GitHub CLI unavailable"),
     };
     poll_with_host(
         repo,
@@ -138,11 +174,16 @@ pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, R
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            let run = super::spawn_configured_bounded(command, timeout).map_err(|_| ())?;
-            if run.timed_out || !run.status.map_err(|_| ())?.success() {
-                return Err(());
+            let run =
+                super::spawn_configured_bounded(command, timeout).map_err(|_| CallError::Spawn)?;
+            if run.timed_out {
+                return Err(CallError::Timeout);
             }
-            serde_json::from_slice(&run.stdout).map_err(|_| ())
+            let status = run.status.map_err(|_| CallError::Transport)?;
+            if !status.success() {
+                return Err(CallError::Exit(status.code()));
+            }
+            serde_json::from_slice(&run.stdout).map_err(|_| CallError::InvalidJson)
         },
         std::thread::sleep,
     )
@@ -183,7 +224,7 @@ fn poll<C, S>(
     sleep: S,
 ) -> (Option<String>, ReviewOutcome)
 where
-    C: FnMut(&[String], Duration) -> Result<Value, ()>,
+    C: FnMut(&[String], Duration) -> Result<Value, CallError>,
     S: FnMut(Duration),
 {
     poll_with_host(repo, pr, expected, timeout, None, call, sleep)
@@ -191,13 +232,18 @@ where
 fn valid_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit())
 }
-fn pages(value: Value) -> Result<Vec<Value>, ()> {
+fn pages(value: Value) -> Result<Vec<Value>, CallError> {
     value
         .as_array()
-        .ok_or(())?
+        .ok_or(CallError::InvalidJson)?
         .iter()
         .try_fold(Vec::new(), |mut out, page| {
-            out.extend(page.as_array().ok_or(())?.iter().cloned());
+            out.extend(
+                page.as_array()
+                    .ok_or(CallError::InvalidJson)?
+                    .iter()
+                    .cloned(),
+            );
             Ok(out)
         })
 }
@@ -211,7 +257,7 @@ fn poll_with_host<C, S>(
     mut sleep: S,
 ) -> (Option<String>, ReviewOutcome)
 where
-    C: FnMut(&[String], Duration) -> Result<Value, ()>,
+    C: FnMut(&[String], Duration) -> Result<Value, CallError>,
     S: FnMut(Duration),
 {
     let start = Instant::now();
@@ -243,14 +289,7 @@ where
         timeout
             .checked_sub(start.elapsed())
             .filter(|d| !d.is_zero())
-            .ok_or(())
-    };
-    let failed = |head| {
-        if remaining().is_err() {
-            fail_with(head, "Hosted review timed out")
-        } else {
-            failure(head)
-        }
+            .ok_or(CallError::Timeout)
     };
     let head_path = format!("repos/{repo}/pulls/{pr}");
     let issue_path = format!("repos/{repo}/issues/{pr}/comments");
@@ -261,14 +300,14 @@ where
             .and_then(Value::as_str)
             .filter(|s| valid_sha(s))
             .map(str::to_owned)
-            .ok_or(())
+            .ok_or(CallError::InvalidJson)
     };
     let head = match remaining()
         .and_then(|t| call(&head_args, t))
         .and_then(get_head)
     {
         Ok(h) => h,
-        Err(_) => return failed(None),
+        Err(e) => return call_failure(None, "head read", e),
     };
     if expected.is_some_and(|e| !e.eq_ignore_ascii_case(&head)) {
         return fail_with(Some(head), "Hosted review head changed");
@@ -287,12 +326,12 @@ where
             .and_then(pages)
         {
             Ok(c) => c,
-            Err(_) => return failed(Some(head)),
+            Err(e) => return call_failure(Some(head), "comment read", e),
         };
         let disconnected = |v: &&Value| {
             trusted(v)
                 && v.get("body").and_then(Value::as_str).is_some_and(|s| {
-                    !s.trim_start().starts_with(MARKER_PREFIX)
+                    summary_start(s).is_none()
                         && s.to_ascii_lowercase()
                             .contains("create a codex account and connect")
                 })
@@ -350,8 +389,8 @@ where
                         "-f".into(),
                         "body=@codex review".into(),
                     ];
-                    if remaining().and_then(|t| call(&args, t)).is_err() {
-                        return failed(Some(head));
+                    if let Err(e) = remaining().and_then(|t| call(&args, t)) {
+                        return call_failure(Some(head), "request", e);
                     }
                     requested = true;
                 }
@@ -370,9 +409,9 @@ where
                         "--slurp".into(),
                         inline_path.clone(),
                     ];
-                    let bodies = remaining()
-                        .and_then(|t| call(&args, t))
-                        .and_then(pages)
+                    let inline = remaining().and_then(|t| call(&args, t)).and_then(pages);
+                    let unavailable = inline.is_err();
+                    let bodies = inline
                         .unwrap_or_default()
                         .into_iter()
                         .filter(|v| {
@@ -381,9 +420,24 @@ where
                                     .and_then(Value::as_str)
                                     .is_some_and(|s| s.eq_ignore_ascii_case(&head))
                         })
-                        .filter_map(|v| v.get("body").and_then(Value::as_str).map(str::to_owned))
+                        .filter_map(|v| {
+                            let body = v.get("body").and_then(Value::as_str)?;
+                            let location = v
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .zip(v.get("line").and_then(Value::as_u64));
+                            Some(match location {
+                                Some((path, line)) => format!("{path}:{line}: {body}"),
+                                None => body.to_owned(),
+                            })
+                        })
                         .collect::<Vec<_>>();
                     if bodies.is_empty() {
+                        reason.push_str(if unavailable {
+                            "; inline findings unavailable"
+                        } else {
+                            "; no matching inline findings"
+                        });
                         reason
                             .push_str(&format!("; findings: https://{link_host}/{repo}/pull/{pr}"));
                     } else {
@@ -397,8 +451,12 @@ where
                 if remaining().is_err() {
                     return fail_with(Some(head), "Hosted review timed out");
                 }
-                if !matches!(final_head, Ok(ref h) if h.eq_ignore_ascii_case(&head)) {
-                    return fail_with(Some(head), "Hosted review head changed or unavailable");
+                match final_head {
+                    Err(e) => return call_failure(Some(head), "final head read", e),
+                    Ok(ref h) if !h.eq_ignore_ascii_case(&head) => {
+                        return fail_with(Some(head), "Hosted review head changed")
+                    }
+                    Ok(_) => {}
                 }
                 return (
                     Some(head),
@@ -433,7 +491,7 @@ mod github_poll_tests {
             Ok(json!([[]])),
             Ok(json!({})),
             Ok(json!([[receipt('a', true)]])),
-            Err(()),
+            Err(CallError::Transport),
             Ok(head('a')),
         ]
         .into();
@@ -466,7 +524,7 @@ mod github_poll_tests {
         let mut responses: VecDeque<_> = vec![
             Ok(head('a')),
             Ok(json!([[receipt('a', true)]])),
-            Err(()),
+            Err(CallError::Transport),
             Ok(head('a')),
         ]
         .into();
@@ -508,7 +566,7 @@ mod github_poll_tests {
                 Duration::from_secs(1),
                 |_, _| {
                     calls += 1;
-                    Err(())
+                    Err(CallError::Transport)
                 },
                 |_| {},
             );
@@ -526,7 +584,7 @@ mod github_poll_tests {
             Duration::ZERO,
             |_, _| {
                 calls += 1;
-                Err(())
+                Err(CallError::Transport)
             },
             |_| {},
         );
@@ -542,7 +600,7 @@ mod github_poll_tests {
         json!({"id": 1, "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":format!("<!-- codex-review-state:v1 {{\"code_review\":{{\"commit_sha\":\"{}\",\"status\":\"completed\",\"has_any_findings\":{},\"has_unresolved_findings\":{}}}}} -->", c.to_string().repeat(40), findings, findings)})
     }
     fn run(
-        responses: Vec<Result<Value, ()>>,
+        responses: Vec<Result<Value, CallError>>,
         expected: Option<&str>,
     ) -> ((Option<String>, ReviewOutcome), Vec<Vec<String>>) {
         let mut responses: VecDeque<_> = responses.into();
@@ -601,7 +659,7 @@ mod github_poll_tests {
             vec![
                 Ok(head('a')),
                 Ok(json!([[receipt('a', true)]])),
-                Err(()),
+                Err(CallError::Transport),
                 Ok(head('a')),
             ],
             None,
@@ -629,7 +687,7 @@ mod github_poll_tests {
     }
     #[test]
     fn github_poll_rejects_malformed_and_transport_error() {
-        for response in [Ok(json!({})), Err(())] {
+        for response in [Ok(json!({})), Err(CallError::Transport)] {
             let ((_, result), _) = run(vec![Ok(head('a')), response], None);
             assert!(!result.process_success);
         }
@@ -722,6 +780,53 @@ mod github_poll_tests {
         );
     }
     #[test]
+    fn github_poll_diagnostics_identify_stage_and_failure() {
+        for (err, text) in [
+            (CallError::Spawn, "could not start"),
+            (CallError::Exit(Some(17)), "code 17"),
+            (CallError::InvalidJson, "invalid response"),
+        ] {
+            let ((_, result), _) = run(vec![Err(err)], None);
+            let reason = result.reason.unwrap();
+            assert!(
+                reason.contains("head read") && reason.contains(text),
+                "{reason}"
+            );
+        }
+        let ((_, result), _) = run(
+            vec![Ok(head('a')), Ok(json!([[]])), Err(CallError::Transport)],
+            None,
+        );
+        assert!(result.reason.unwrap().contains("request: request failed"));
+    }
+    #[test]
+    fn github_poll_inline_location_and_unavailability_are_reported() {
+        let inline = json!({"user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "commit_id":"a".repeat(40), "path":"src/main.rs", "line":42, "body":"bug"});
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Ok(json!([[inline]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert!(result.reason.unwrap().contains("src/main.rs:42: bug"));
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Err(CallError::Transport),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert!(result
+            .reason
+            .unwrap()
+            .contains("inline findings unavailable"));
+    }
+    #[test]
     fn github_poll_uses_trusted_current_inline_across_pages() {
         let item = |login: &str, commit: char, body: &str| json!({"user":{"login":login,"type":"Bot"},"commit_id":commit.to_string().repeat(40),"body":body});
         let ((_, result), _) = run(
@@ -771,6 +876,32 @@ mod tests {
         format!("<!-- codex-review-state:v1 {extra} -->\nReceipt")
     }
 
+    #[test]
+    fn spoofed_summary_and_disconnect_are_ignored() {
+        let body = format!(
+            "<!-- codex-pull-request-review-summary -->\n{}",
+            state(
+                r#"{"code_review":{"commit_sha":"abc","status":"completed","has_any_findings":false,"has_unresolved_findings":false}}"#
+            )
+        );
+        let spoof = json!({"user":{"login": TRUSTED_LOGIN,"type":"User"},"body":body});
+        let disconnect = json!({"user":{"login":"other","type":"Bot"},"body":"create a codex account and connect"});
+        assert_eq!(select(&[spoof, disconnect], "abc"), State::Pending);
+    }
+    #[test]
+    fn actual_two_line_summaries_are_recognized() {
+        let header = "<!-- codex-pull-request-review-summary -->\n";
+        for (findings, expected) in [(false, State::Clean), (true, State::Findings)] {
+            let body = format!(
+                "{}{}\n\n<details>",
+                header,
+                state(&format!(
+                    r#"{{"code_review":{{"commit_sha":"abc","has_any_findings":{findings},"has_unresolved_findings":{findings},"status":"completed"}},"security_review":{{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}}}}"#
+                ))
+            );
+            assert_eq!(select(&[comment(&body)], "abc"), expected);
+        }
+    }
     #[test]
     fn completed_resolved_review_is_clean_case_insensitively() {
         let comments = vec![comment(&state(
