@@ -127,6 +127,8 @@ use super::{
     WING,
 };
 
+pub mod github;
+
 /// The schema forced onto every Reviewer invocation via `--output-schema`.
 ///
 /// Mirrors [`super::dispatch::IC_VERDICT_JSON_SCHEMA`]'s role — without it,
