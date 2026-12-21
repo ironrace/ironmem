@@ -1218,12 +1218,13 @@ daily unpriced review cap. A model override is not supported.
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
 Any review after it is a **later round** when the most recent judged review
-of the same PR recorded the same base branch as the one now under review,
+of the same PR recorded a risk class and the same base branch as the one now under review,
 that review's head is recorded and is an ancestor of the head now under
 review in the issue's worktree, and no merge commit lies between the two.
 Only the most recent judged review decides this: an older round against the
 same base does not make a later round when a newer judged review read another
-base. That review may have passed: a push after a pass is a later round too.
+base. A classless hosted review also forces the next local review to read the whole PR.
+That review may have passed: a push after a pass is a later round too.
 A later round's prompt:
 
 - names the last judged head and tells the reviewer to read the commits

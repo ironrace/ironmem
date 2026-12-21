@@ -1974,20 +1974,24 @@ impl ReviewerKind {
     /// for the CLI's own help text — so the two can never drift apart.
     pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github"];
 
+    /// Validate reviewer-specific options without resolving a binary.
+    pub fn validate_model(self, model: Option<&str>) -> Result<(), MemoryError> {
+        if self == Self::CodexGithub && model.is_some() {
+            return Err(MemoryError::Config(
+                "codex-github does not accept a model override".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolve this harness's binary now, so a missing one is reported before
     /// any state is written rather than at the moment of dispatch.
     pub fn resolve(self, model: Option<String>) -> Result<Box<dyn ReviewRunner>, MemoryError> {
+        self.validate_model(model.as_deref())?;
         Ok(match self {
             ReviewerKind::Muse => Box::new(MuseReviewer::resolve(model)?),
             ReviewerKind::Codex => Box::new(CodexReviewer::resolve(model)?),
-            ReviewerKind::CodexGithub => {
-                if model.is_some() {
-                    return Err(MemoryError::Config(
-                        "codex-github does not accept a model override".into(),
-                    ));
-                }
-                Box::new(GithubReviewer)
-            }
+            ReviewerKind::CodexGithub => Box::new(GithubReviewer),
         })
     }
 }

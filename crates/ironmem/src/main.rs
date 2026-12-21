@@ -491,8 +491,9 @@ enum AutopilotCmd {
         /// The local harnesses differ in what they guarantee — Codex
         /// forces the verdict's shape with `--output-schema` and reports
         /// token usage; Muse does neither, and its read-only property is
-        /// enforced by comparing the checkout across the run. See
-        /// Hosted codex-github reads the trusted bot review and cannot classify risk;
+        /// enforced by comparing the checkout across the run.
+        /// Hosted codex-github may post @codex review, reads the trusted bot review,
+        /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
         /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
@@ -935,8 +936,9 @@ enum AutopilotCmd {
         /// The local harnesses differ in what they guarantee — Codex
         /// forces the verdict's shape with `--output-schema` and reports
         /// token usage; Muse does neither, and its read-only property is
-        /// enforced by comparing the checkout across the run. See
-        /// Hosted codex-github reads the trusted bot review and cannot classify risk;
+        /// enforced by comparing the checkout across the run.
+        /// Hosted codex-github may post @codex review, reads the trusted bot review,
+        /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
         /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
@@ -3231,6 +3233,9 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 // should fail on the config, not on a missing `gh`.
                 config.validate()?;
 
+                let kind = parse_reviewer(&reviewer)?;
+                kind.validate_model(model.as_deref())?;
+
                 let database = open_migrated_db(db)?;
                 let mut gh_runner = ironmem::autopilot::gh::GhCli::resolve(
                     config
@@ -3248,7 +3253,6 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 // make the one flag whose whole promise is "read everything,
                 // change nothing" fail on a machine that has nothing to
                 // change.
-                let kind = parse_reviewer(&reviewer)?;
                 let mut real: Box<dyn ironmem::autopilot::review::ReviewRunner>;
                 let mut refusing = DryRunReviewer;
                 let runner: &mut dyn ironmem::autopilot::review::ReviewRunner = if dry_run {

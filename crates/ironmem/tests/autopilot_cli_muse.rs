@@ -1246,3 +1246,43 @@ esac
     assert_eq!(report["outcome"]["verdict"], "pass");
     assert_eq!(report["decision"]["reason"], "no_verdict");
 }
+
+#[test]
+fn github_reviewer_dry_run_rejects_model_override() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = root.path().join("checkout");
+    let stubs = root.path().join("stubs");
+    let db_path = root.path().join("memory.sqlite3");
+    make_repo(&checkout);
+    std::fs::create_dir_all(&stubs).unwrap();
+    approve(&db_path);
+    executable(&stubs.join("gh"), "#!/bin/sh\nprintf '%s\\n' '[]'\n");
+    let repo = format!("{REPO}={}", checkout.display());
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "advance",
+            "--repo",
+            &repo,
+            "--db",
+            db_path.to_str().unwrap(),
+            "--reviewer",
+            "codex-github",
+            "--model",
+            "unavailable",
+            "--dry-run",
+        ])
+        .env("PATH", isolated_path(&stubs))
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "dry run accepted an unsupported model"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("codex-github does not accept a model override"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
