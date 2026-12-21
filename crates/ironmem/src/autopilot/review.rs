@@ -729,6 +729,13 @@ fn spawn_bounded(
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    spawn_configured_bounded(command, timeout)
+}
+
+fn spawn_configured_bounded(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<BoundedRun, MemoryError> {
     // Its own process group, so the bound reaps what the reviewer *started*.
     // Unlike rung 9's advisor — which runs with `--tools ""` and therefore
     // starts nothing, so a group reap there would be untested machinery

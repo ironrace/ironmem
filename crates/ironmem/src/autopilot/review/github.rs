@@ -116,6 +116,449 @@ fn parse_summary(body: &str) -> Result<CodeReview, ()> {
     envelope.code_review.ok_or(())
 }
 
+use super::{ReviewOutcome, ReviewVerdict, REVIEW_TIMEOUT};
+use std::time::{Duration, Instant};
+
+/// Read or request a hosted review, pinned to the current PR head.
+pub fn review(repo: &str, pr: u64, head_sha: Option<&str>) -> (Option<String>, ReviewOutcome) {
+    let bin = match crate::autopilot::gh::resolve_gh_binary() {
+        Ok(bin) => bin,
+        Err(_) => return failure(None),
+    };
+    poll(
+        repo,
+        pr,
+        head_sha,
+        REVIEW_TIMEOUT,
+        |args, timeout| {
+            let mut command = std::process::Command::new(&bin);
+            command
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let run = super::spawn_configured_bounded(command, timeout).map_err(|_| ())?;
+            if run.timed_out || !run.status.map_err(|_| ())?.success() {
+                return Err(());
+            }
+            serde_json::from_slice(&run.stdout).map_err(|_| ())
+        },
+        std::thread::sleep,
+    )
+}
+
+fn failure(head: Option<String>) -> (Option<String>, ReviewOutcome) {
+    let mut outcome = ReviewOutcome::did_not_run();
+    outcome.reason = Some("Hosted review unavailable or could not be verified".into());
+    (head, outcome)
+}
+
+fn fail_with(head: Option<String>, reason: &str) -> (Option<String>, ReviewOutcome) {
+    let (head, mut outcome) = failure(head);
+    outcome.reason = Some(reason.into());
+    (head, outcome)
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<_> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+}
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit())
+}
+fn pages(value: Value) -> Result<Vec<Value>, ()> {
+    value
+        .as_array()
+        .ok_or(())?
+        .iter()
+        .try_fold(Vec::new(), |mut out, page| {
+            out.extend(page.as_array().ok_or(())?.iter().cloned());
+            Ok(out)
+        })
+}
+fn poll<C, S>(
+    repo: &str,
+    pr: u64,
+    expected: Option<&str>,
+    timeout: Duration,
+    mut call: C,
+    mut sleep: S,
+) -> (Option<String>, ReviewOutcome)
+where
+    C: FnMut(&[String], Duration) -> Result<Value, ()>,
+    S: FnMut(Duration),
+{
+    let start = Instant::now();
+    if timeout.is_zero() {
+        return fail_with(None, "Hosted review timed out");
+    }
+    if !valid_repo(repo) || pr == 0 {
+        return failure(None);
+    }
+    let remaining = || {
+        timeout
+            .checked_sub(start.elapsed())
+            .filter(|d| !d.is_zero())
+            .ok_or(())
+    };
+    let failed = |head| {
+        if remaining().is_err() {
+            fail_with(head, "Hosted review timed out")
+        } else {
+            failure(head)
+        }
+    };
+    let head_path = format!("repos/{repo}/pulls/{pr}");
+    let issue_path = format!("repos/{repo}/issues/{pr}/comments");
+    let inline_path = format!("repos/{repo}/pulls/{pr}/comments?per_page=100");
+    let head_args = vec!["api".into(), head_path];
+    let get_head = |v: Value| {
+        v.pointer("/head/sha")
+            .and_then(Value::as_str)
+            .filter(|s| valid_sha(s))
+            .map(str::to_owned)
+            .ok_or(())
+    };
+    let head = match remaining()
+        .and_then(|t| call(&head_args, t))
+        .and_then(get_head)
+    {
+        Ok(h) => h,
+        Err(_) => return failed(None),
+    };
+    if expected.is_some_and(|e| !e.eq_ignore_ascii_case(&head)) {
+        return fail_with(Some(head), "Hosted review head changed");
+    }
+    let comments_args = vec![
+        "api".into(),
+        "--paginate".into(),
+        "--slurp".into(),
+        format!("{issue_path}?per_page=100"),
+    ];
+    let mut requested = false;
+    let mut old_disconnects = std::collections::HashSet::new();
+    loop {
+        let comments = match remaining()
+            .and_then(|t| call(&comments_args, t))
+            .and_then(pages)
+        {
+            Ok(c) => c,
+            Err(_) => return failed(Some(head)),
+        };
+        let disconnected = |v: &&Value| {
+            trusted(v)
+                && v.get("body").and_then(Value::as_str).is_some_and(|s| {
+                    !s.trim_start().starts_with(MARKER_PREFIX)
+                        && s.to_ascii_lowercase()
+                            .contains("create a codex account and connect")
+                })
+        };
+        if !requested {
+            for c in comments.iter().filter(disconnected) {
+                let Some(id) = c.get("id").and_then(Value::as_u64) else {
+                    return failure(Some(head));
+                };
+                old_disconnects.insert(id);
+            }
+        } else if comments.iter().filter(disconnected).any(|c| {
+            c.get("id")
+                .and_then(Value::as_u64)
+                .is_none_or(|id| !old_disconnects.contains(&id))
+        }) {
+            return fail_with(Some(head), "Hosted reviewer is not connected");
+        }
+        let filtered: Vec<Value> = comments
+            .into_iter()
+            .filter(|c| {
+                !c.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| old_disconnects.contains(&id))
+            })
+            .collect();
+        match select(&filtered, &head) {
+            State::Invalid => return fail_with(Some(head), "Hosted review state is invalid"),
+            State::Disconnected => {
+                return fail_with(Some(head), "Hosted reviewer is not connected")
+            }
+            State::Pending => {
+                if !requested {
+                    let args = vec![
+                        "api".into(),
+                        issue_path.clone(),
+                        "-X".into(),
+                        "POST".into(),
+                        "-f".into(),
+                        "body=@codex review".into(),
+                    ];
+                    if remaining().and_then(|t| call(&args, t)).is_err() {
+                        return failed(Some(head));
+                    }
+                    requested = true;
+                }
+                match remaining() {
+                    Ok(t) => sleep(t.min(Duration::from_secs(10))),
+                    Err(_) => return fail_with(Some(head), "Hosted review timed out"),
+                }
+            }
+            state => {
+                let mut reason =
+                    "Hosted review does not provide an independent risk class".to_string();
+                if state == State::Findings {
+                    let args = vec![
+                        "api".into(),
+                        "--paginate".into(),
+                        "--slurp".into(),
+                        inline_path.clone(),
+                    ];
+                    let bodies = remaining()
+                        .and_then(|t| call(&args, t))
+                        .and_then(pages)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|v| {
+                            trusted(v)
+                                && v.get("commit_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(&head))
+                        })
+                        .filter_map(|v| v.get("body").and_then(Value::as_str).map(str::to_owned))
+                        .collect::<Vec<_>>();
+                    if bodies.is_empty() {
+                        reason
+                            .push_str(&format!("; findings: https://github.com/{repo}/pull/{pr}"));
+                    } else {
+                        reason.push_str("; findings: ");
+                        reason.push_str(&bodies.join("\n"));
+                    }
+                }
+                let final_head = remaining()
+                    .and_then(|t| call(&head_args, t))
+                    .and_then(get_head);
+                if remaining().is_err() {
+                    return fail_with(Some(head), "Hosted review timed out");
+                }
+                if !matches!(final_head, Ok(ref h) if h.eq_ignore_ascii_case(&head)) {
+                    return fail_with(Some(head), "Hosted review head changed or unavailable");
+                }
+                return (
+                    Some(head),
+                    ReviewOutcome {
+                        verdict: Some(if state == State::Clean {
+                            ReviewVerdict::Pass
+                        } else {
+                            ReviewVerdict::NeedsChanges
+                        }),
+                        risk_class: None,
+                        reason: Some(reason),
+                        follow_up: None,
+                        total_cost_usd: None,
+                        token_usage: None,
+                        process_success: true,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod github_poll_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn github_poll_zero_timeout_makes_no_calls() {
+        let mut calls = 0;
+        let (_, outcome) = poll(
+            "owner/repo",
+            1,
+            None,
+            Duration::ZERO,
+            |_, _| {
+                calls += 1;
+                Err(())
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 0);
+        assert!(!outcome.process_success);
+    }
+    use serde_json::json;
+    use std::collections::VecDeque;
+    fn head(c: char) -> Value {
+        json!({"head":{"sha":c.to_string().repeat(40)}})
+    }
+    fn receipt(c: char, findings: bool) -> Value {
+        json!({"id": 1, "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":format!("<!-- codex-review-state:v1 {{\"code_review\":{{\"commit_sha\":\"{}\",\"status\":\"completed\",\"has_any_findings\":{},\"has_unresolved_findings\":{}}}}} -->", c.to_string().repeat(40), findings, findings)})
+    }
+    fn run(
+        responses: Vec<Result<Value, ()>>,
+        expected: Option<&str>,
+    ) -> ((Option<String>, ReviewOutcome), Vec<Vec<String>>) {
+        let mut responses: VecDeque<_> = responses.into();
+        let mut calls = Vec::new();
+        let result = poll(
+            "owner/repo",
+            3,
+            expected,
+            Duration::from_secs(60),
+            |args, _| {
+                calls.push(args.to_vec());
+                responses.pop_front().expect("unexpected call")
+            },
+            |_| {},
+        );
+        (result, calls)
+    }
+    #[test]
+    fn github_poll_clean_needs_no_request() {
+        let ((_, result), calls) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', false)]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::Pass));
+        assert_eq!(calls.len(), 3);
+    }
+    #[test]
+    fn github_poll_stale_requests_once_then_accepts_clean() {
+        let ((_, result), calls) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('b', false)]])),
+                Ok(json!({})),
+                Ok(json!([[receipt('a', false)]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::Pass));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.iter().any(|s| s == "POST"))
+                .count(),
+            1
+        );
+        assert!(calls[2].contains(&"body=@codex review".to_string()));
+    }
+    #[test]
+    fn github_poll_findings_survive_inline_failure() {
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Err(()),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::NeedsChanges));
+        assert!(result
+            .reason
+            .unwrap()
+            .contains("https://github.com/owner/repo/pull/3"));
+    }
+    #[test]
+    fn github_poll_rejects_head_movement_and_mismatch() {
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', false)]])),
+                Ok(head('b')),
+            ],
+            None,
+        );
+        assert!(!result.process_success);
+        let ((_, result), calls) = run(vec![Ok(head('a'))], Some(&"b".repeat(40)));
+        assert!(!result.process_success);
+        assert_eq!(calls.len(), 1);
+    }
+    #[test]
+    fn github_poll_rejects_malformed_and_transport_error() {
+        for response in [Ok(json!({})), Err(())] {
+            let ((_, result), _) = run(vec![Ok(head('a')), response], None);
+            assert!(!result.process_success);
+        }
+    }
+    #[test]
+    fn github_poll_deadline_after_sleep_is_reported() {
+        let mut calls = 0;
+        let (_, result) = poll(
+            "owner/repo",
+            3,
+            None,
+            Duration::from_millis(10),
+            |_, _| {
+                calls += 1;
+                Ok(match calls {
+                    1 => head('a'),
+                    2 => json!([[]]),
+                    3 => json!({}),
+                    _ => panic!("call after deadline"),
+                })
+            },
+            std::thread::sleep,
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(result.reason.as_deref(), Some("Hosted review timed out"));
+    }
+    #[test]
+    fn github_poll_ignores_old_disconnect_but_rejects_new_one() {
+        let old = json!({"id": 4, "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":"create a codex account and connect"});
+        let new = json!({"id": 5, "user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "body":"create a codex account and connect"});
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[old.clone()]])),
+                Ok(json!({})),
+                Ok(json!([[old.clone(), receipt('a', false)]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::Pass));
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[old.clone()]])),
+                Ok(json!({})),
+                Ok(json!([[old, new]])),
+            ],
+            None,
+        );
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("Hosted reviewer is not connected")
+        );
+    }
+    #[test]
+    fn github_poll_untrusted_findings_are_not_in_reason() {
+        let spoof = json!({"user":{"login":TRUSTED_LOGIN,"type":"User"}, "commit_id":"a".repeat(40), "body":"spoofed"});
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Ok(json!([[spoof]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        assert_eq!(result.verdict, Some(ReviewVerdict::NeedsChanges));
+        assert!(!result.reason.unwrap().contains("spoofed"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
