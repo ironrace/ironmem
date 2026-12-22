@@ -75,10 +75,43 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// of scope here.
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?(?:[A-Za-z][A-Za-z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
     )
     .unwrap()
 });
+
+/// Scan bare keys separately, after prefixed assignments. Match just the
+/// prefix so an outer label cannot consume the key in `secret: KEY = value`.
+static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)\s*[:=]\s*").unwrap()
+});
+static BARE_VALUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap());
+
+fn redact_bare_assignments(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for key in BARE_KEY_RE.find_iter(text) {
+        let rest = &text[key.end()..];
+        if key.as_str().ends_with(':') && rest.starts_with(':') {
+            continue; // Rust path separator.
+        }
+        let Some(value) = BARE_VALUE_RE.find(rest) else {
+            continue;
+        };
+        // Redact the union of overlapping values, including quoted text.
+        if key.end() >= copied {
+            out.push_str(&text[copied..key.end()]);
+            out.push_str(REDACTED);
+        }
+        copied = copied.max(key.end() + value.end());
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
 
 /// Candidate tokens for the generic high-entropy scan: 20+ characters drawn
 /// from the alphabet real secrets are usually encoded in (base64/base64url).
@@ -103,7 +136,10 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Home paths are private even when short or repetitive. Match them before
 /// the generic candidate so the entire location is removed in one pass.
 static ENTROPY_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?P<home>/(?:Users|home)/[^\s"'<>]+)|[A-Za-z0-9+/_.-]{20,}"#).unwrap()
+    Regex::new(
+        r#"(?P<boundary>^|[^A-Za-z0-9+/_.-])(?:/+(?:Users|home)/[^\s"'<>]+)|[A-Za-z0-9+/_.-]{20,}"#,
+    )
+    .unwrap()
 });
 
 /// Shannon-entropy floor (bits/char) for the generic scan to redact a
@@ -186,6 +222,9 @@ fn redact_credentials(input: &str) -> (String, bool) {
             .into_owned();
     }
 
+    if let Some(scrubbed) = redact_bare_assignments(&text) {
+        return (scrubbed, true);
+    }
     (text, redacted)
 }
 
@@ -225,9 +264,11 @@ fn redact_high_entropy_tokens(input: &str) -> (String, bool) {
     let mut redacted = false;
     let out = ENTROPY_CANDIDATE_RE.replace_all(input, |caps: &Captures<'_>| {
         let token = &caps[0];
-        if caps.name("home").is_some()
-            || (!is_low_signal_token(token)
-                && shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR)
+        if let Some(boundary) = caps.name("boundary") {
+            redacted = true;
+            format!("{}{REDACTED}", boundary.as_str())
+        } else if !is_low_signal_token(token)
+            && shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR
         {
             redacted = true;
             REDACTED.to_string()
@@ -384,6 +425,38 @@ mod tests {
     fn short_home_paths_are_private_even_below_the_entropy_threshold() {
         for path in ["/home/bob/src/a.rs", "/Users/alice/src/a.rs"] {
             assert_eq!(scrub_secrets(path), (REDACTED.into(), true));
+        }
+    }
+
+    #[test]
+    fn rust_paths_do_not_start_assignments_or_absolute_paths() {
+        for path in [
+            "module::token::parse",
+            "tokenizers::Tokenizer",
+            "TokenUsageQuery::default",
+            "src/home/mod.rs:55",
+        ] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
+    }
+
+    #[test]
+    fn a_home_file_url_stays_private() {
+        let (out, redacted) = scrub_secrets("file:///home/bob/a/a/a/a/a");
+        assert!(redacted && !out.contains("bob"), "{out}");
+    }
+
+    #[test]
+    fn an_outer_label_cannot_mask_a_nested_secret() {
+        for input in [
+            "secret: DB_PASSWORD='hello world hidden'",
+            "token: API_KEY = hidden",
+            concat!("secret: PASSWORD=", "'hello world hidden'"),
+            "token: KEY = hidden",
+            "TOKEN=SECRET:KEY = hidden",
+        ] {
+            let (out, redacted) = scrub_secrets(input);
+            assert!(redacted && !out.contains("hidden"), "{out}");
         }
     }
 
