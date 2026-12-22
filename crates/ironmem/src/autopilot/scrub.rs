@@ -75,7 +75,7 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// of scope here.
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?im)(?P<prefix>\b(?:export\s+)?(?:[A-Za-z][A-Za-z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
     )
     .unwrap()
 });
@@ -99,8 +99,12 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// isn't itself flagged as a secret. The cost is cosmetic: trailing `==`
 /// base64 padding on an otherwise-redacted secret is left in the output
 /// rather than folded into `[REDACTED]`.
-static ENTROPY_CANDIDATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_.-]{20,}").unwrap());
+///
+/// Home paths are private even when short or repetitive. Match them before
+/// the generic candidate so the entire location is removed in one pass.
+static ENTROPY_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?P<home>/(?:Users|home)/[^\s"'<>]+)|[A-Za-z0-9+/_.-]{20,}"#).unwrap()
+});
 
 /// Shannon-entropy floor (bits/char) for the generic scan to redact a
 /// candidate token. Tuned so ordinary prose and identifiers stay under it
@@ -221,9 +225,10 @@ fn redact_high_entropy_tokens(input: &str) -> (String, bool) {
     let mut redacted = false;
     let out = ENTROPY_CANDIDATE_RE.replace_all(input, |caps: &Captures<'_>| {
         let token = &caps[0];
-        if is_low_signal_token(token) {
-            token.to_string()
-        } else if shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR {
+        if caps.name("home").is_some()
+            || (!is_low_signal_token(token)
+                && shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR)
+        {
             redacted = true;
             REDACTED.to_string()
         } else {
@@ -252,8 +257,10 @@ static UUID_SHAPE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// token. The candidate can include sentence punctuation but stops before a
 /// line number's colon. Credential patterns have already run at this point.
 static RUST_SOURCE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:crates|src|tests|examples|benches)/(?:[a-z_][a-z_-]*/)*[a-z_][a-z_]*\.rs\.?$")
-        .unwrap()
+    Regex::new(
+        r"^(?:crates|src|tests|examples|benches)/(?:[a-z_][a-z_-]*/)*[a-z_]+(?:_e2e)?\.rs\.?$",
+    )
+    .unwrap()
 });
 
 /// Tokens common in benign gate output that would otherwise look
@@ -337,6 +344,46 @@ mod tests {
             for sensitive in ["alice", "aZ9vF8", "abcdefghijklmnop", "hidden", "hunter2"] {
                 assert!(!out.contains(sensitive), "{out}");
             }
+        }
+    }
+
+    #[test]
+    fn review_locations_include_end_to_end_tests() {
+        for path in [
+            "crates/ironmem/tests/autopilot_advance_e2e.rs",
+            "crates/ironmem/tests/autopilot_remediate_e2e.rs",
+        ] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
+    }
+
+    #[test]
+    fn bare_credential_assignments_take_priority_over_source_locations() {
+        for prefix in [
+            "PASSWORD=",
+            "TOKEN: ",
+            "KEY=",
+            "SECRET=",
+            "PWD=",
+            "PASSWD=",
+            "CREDENTIAL=",
+        ] {
+            for path in [
+                "src/autopilot/process_tree.rs",
+                "crates/ironmem/src/autopilot/advance.rs",
+            ] {
+                assert_eq!(
+                    scrub_secrets(&format!("{prefix}{path}")),
+                    (format!("{prefix}{REDACTED}"), true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_home_paths_are_private_even_below_the_entropy_threshold() {
+        for path in ["/home/bob/src/a.rs", "/Users/alice/src/a.rs"] {
+            assert_eq!(scrub_secrets(path), (REDACTED.into(), true));
         }
     }
 
