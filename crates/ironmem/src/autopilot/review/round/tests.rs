@@ -305,3 +305,48 @@ fn deep_review_crossing_midnight_releases_the_second_hold_without_launching() {
     );
     assert_eq!(get_daily_spend(&f.db, NEW).unwrap().unwrap(), full);
 }
+
+#[test]
+fn opus_overrun_defers_the_second_claude_and_releases_its_ceiling() {
+    let f = Fixture::new();
+    f.stub("claude", &OPUS.replace("0.25", "1.50"));
+    let out = f
+        .run(
+            "overrun",
+            Plan::Initial(Tier::Deep, Slot::Claude),
+            &[f.req(Slot::Opus), f.req(Slot::Claude)],
+        )
+        .unwrap();
+
+    assert_eq!(f.log().lines().count(), 1);
+    assert!(matches!(
+        out.failure,
+        Some(Failure::Deferred(ReviewRefusal::DailyBudgetExhausted))
+    ));
+    assert_eq!(out.evidence.len(), 1);
+    assert_eq!(out.evidence[0].slot, Slot::Opus);
+    assert_eq!(out.evidence[0].total_cost_usd, Some(1.5));
+    assert_eq!(f.ledger(), (1.5, 1, 0));
+}
+
+#[test]
+fn ambiguous_stream_has_one_unknown_price_for_evidence_and_debit() {
+    let f = Fixture::new();
+    f.stub(
+        "claude",
+        &format!(
+            r#"echo '{{"type":"system","subtype":42}}'
+{OPUS}"#
+        ),
+    );
+    let out = f
+        .run(
+            "ambiguous",
+            Plan::Initial(Tier::Thorough, Slot::Muse),
+            &[f.req(Slot::Opus)],
+        )
+        .unwrap();
+    assert!(out.failure.is_none(), "{out:?}");
+    assert_eq!(out.evidence[0].total_cost_usd, None);
+    assert_eq!(f.ledger(), (1.0, 1, 0));
+}

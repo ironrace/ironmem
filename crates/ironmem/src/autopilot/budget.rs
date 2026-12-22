@@ -580,25 +580,37 @@ pub(super) fn start_review(
     date: &str,
     id: &str,
     index: usize,
-) -> Result<(), MemoryError> {
+    daily_budget_usd: f64,
+) -> Result<ReviewAdmission, MemoryError> {
     validate_reservation(date, id)?;
+    validate_amount(daily_budget_usd)?;
     let (_, started) = transact_ledger(db, date, |entry| {
         let Some(debit) = entry
             .review_debits
             .iter_mut()
             .find(|d| d.batch == id && d.index == index && d.state == DebitState::Held)
         else {
-            return (false, false);
+            return (
+                false,
+                Err(MemoryError::Validation(
+                    "review launch has no unused reservation".into(),
+                )),
+            );
         };
+        // A settled meter can exceed its ceiling. The current hold is
+        // already in the total, so equality still funds this launch.
+        if entry.total_cost_usd > daily_budget_usd {
+            return (
+                false,
+                Ok(ReviewAdmission::Deferred(
+                    ReviewRefusal::DailyBudgetExhausted,
+                )),
+            );
+        }
         debit.state = DebitState::Started;
-        (true, true)
+        (true, Ok(ReviewAdmission::Reserved))
     })?;
-    if !started {
-        return Err(MemoryError::Validation(
-            "review launch has no unused reservation".into(),
-        ));
-    }
-    Ok(())
+    started
 }
 
 pub(super) fn settle_review(
@@ -1374,8 +1386,11 @@ mod tests {
             ReviewAdmission::Reserved
         );
         assert!(reserve_reviews(&db, DAY, "deep", &roles, LIMITS).is_err());
-        start_review(&db, DAY, "deep", 0).unwrap();
-        assert!(start_review(&db, DAY, "deep", 0).is_err());
+        assert_eq!(
+            start_review(&db, DAY, "deep", 0, LIMITS.daily_budget_usd).unwrap(),
+            ReviewAdmission::Reserved
+        );
+        assert!(start_review(&db, DAY, "deep", 0, LIMITS.daily_budget_usd).is_err());
         for bad in [-0.01, f64::NAN, f64::INFINITY] {
             assert!(settle_review(&db, DAY, "deep", 0, ReviewCharge::Launched(Some(bad))).is_err());
         }
@@ -1386,13 +1401,16 @@ mod tests {
         for cost in [0.25, 0.25, 0.1] {
             settle_review(&db, DAY, "deep", 0, ReviewCharge::Launched(Some(cost))).unwrap();
         }
-        start_review(&db, DAY, "deep", 1).unwrap();
+        assert_eq!(
+            start_review(&db, DAY, "deep", 1, LIMITS.daily_budget_usd).unwrap(),
+            ReviewAdmission::Reserved
+        );
         settle_review(&db, DAY, "deep", 1, ReviewCharge::Launched(None)).unwrap();
         settle_review(&db, DAY, "deep", 1, ReviewCharge::NotLaunched).unwrap();
         let e = get_daily_spend(&db, DAY).unwrap().unwrap();
         assert_eq!((e.total_cost_usd, e.dispatch_count), (1.25, 2));
         assert!(reserve_reviews(&db, DAY, "deep", &[Slot::Codex], LIMITS).is_err());
-        assert!(start_review(&db, DAY, "deep", 1).is_err());
+        assert!(start_review(&db, DAY, "deep", 1, LIMITS.daily_budget_usd).is_err());
     }
 
     #[test]
@@ -1401,13 +1419,16 @@ mod tests {
         {
             let db = Database::open(&path).unwrap();
             reserve_reviews(&db, DAY, "lost", &[Slot::Opus, Slot::Muse], LIMITS).unwrap();
-            start_review(&db, DAY, "lost", 0).unwrap();
+            assert_eq!(
+                start_review(&db, DAY, "lost", 0, LIMITS.daily_budget_usd).unwrap(),
+                ReviewAdmission::Reserved
+            );
         }
         let db = Database::open(&path).unwrap();
         for _ in 0..2 {
             release_unused_reviews(&db, DAY, "lost").unwrap();
         }
-        assert!(start_review(&db, DAY, "lost", 1).is_err());
+        assert!(start_review(&db, DAY, "lost", 1, LIMITS.daily_budget_usd).is_err());
         assert!(reserve_reviews(&db, DAY, "lost", &[Slot::Opus, Slot::Muse], LIMITS).is_err());
         let e = get_daily_spend(&db, DAY).unwrap().unwrap();
         assert_eq!(
@@ -1415,9 +1436,15 @@ mod tests {
             (1.0, 1, 0)
         );
         reserve_reviews(&db, DAY, "new", &[Slot::Opus, Slot::Codex], LIMITS).unwrap();
-        start_review(&db, DAY, "new", 0).unwrap();
+        assert_eq!(
+            start_review(&db, DAY, "new", 0, LIMITS.daily_budget_usd).unwrap(),
+            ReviewAdmission::Reserved
+        );
         settle_review(&db, DAY, "new", 0, ReviewCharge::NotLaunched).unwrap();
-        start_review(&db, DAY, "new", 1).unwrap();
+        assert_eq!(
+            start_review(&db, DAY, "new", 1, LIMITS.daily_budget_usd).unwrap(),
+            ReviewAdmission::Reserved
+        );
         settle_review(&db, DAY, "new", 1, ReviewCharge::Launched(None)).unwrap();
         let e = get_daily_spend(&db, DAY).unwrap().unwrap();
         assert_eq!(

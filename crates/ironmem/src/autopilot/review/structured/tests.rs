@@ -1,5 +1,13 @@
 use super::*;
 
+fn parse(
+    req: &Request<'_>,
+    stdout: &[u8],
+    last: Option<&str>,
+) -> Result<ReviewerResult, ReviewError> {
+    parse_evidence(req, stdout, last, meter(stdout))
+}
+
 fn request(slot: Slot) -> Request<'static> {
     Request {
         slot,

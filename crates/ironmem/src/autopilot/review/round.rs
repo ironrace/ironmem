@@ -31,6 +31,9 @@ pub fn escalation_slots(selected: Slot) -> Result<Vec<Slot>, ReviewError> {
 #[derive(Clone, Copy)]
 pub enum Plan<'a> {
     Initial(Tier, Slot),
+    /// The coordinator (#462) must verify equality of the complete
+    /// [`SnapshotKey`](crate::autopilot::snapshot::SnapshotKey) before reuse.
+    /// Reviewer evidence alone can only establish a matching head SHA.
     Escalation(&'a ReviewerResult),
 }
 
@@ -128,7 +131,12 @@ fn run_in(
                 out.failure = Some(Failure::Deferred(ReviewRefusal::ReservationExpired));
                 break;
             }
-            budget::start_review(db, &date, id, index)?;
+            if let ReviewAdmission::Deferred(reason) =
+                budget::start_review(db, &date, id, index, limits.daily_budget_usd)?
+            {
+                out.failure = Some(Failure::Deferred(reason));
+                break;
+            }
             // The transaction itself may have waited for a writer across
             // midnight. No process has started yet, so refund this claim.
             if today() != date {

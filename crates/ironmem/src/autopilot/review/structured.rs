@@ -219,10 +219,11 @@ fn record_model(actual: &mut Option<String>, model: &Value, slot: Slot) -> Resul
 // Only harness envelopes can identify the model. In particular, Claude
 // modelUsage is billing metadata keyed by the requested model, even when
 // the actual assistant response was served by a different model.
-fn parse(
+fn parse_evidence(
     req: &Request<'_>,
     stdout: &[u8],
     codex_message: Option<&str>,
+    cost: Option<f64>,
 ) -> Result<ReviewerResult, ReviewError> {
     if stdout.len() > MAX_STREAM {
         return Err(ReviewError::Oversized);
@@ -230,7 +231,6 @@ fn parse(
     let stream = std::str::from_utf8(stdout).map_err(|_| ReviewError::Invalid)?;
     let mut actual = None;
     let mut reply = None;
-    let mut cost = None;
     for line in stream.lines().filter(|line| !line.trim().is_empty()) {
         let event: Value = serde_json::from_str(line).map_err(|_| ReviewError::Invalid)?;
         if !event.is_object() {
@@ -259,7 +259,6 @@ fn parse(
                     reply = Some(judgment(
                         event["result"].as_str().ok_or(ReviewError::Invalid)?,
                     )?);
-                    cost = meter(line.as_bytes());
                     continue;
                 }
                 Some("result") => return Err(ReviewError::Failed),
@@ -623,7 +622,7 @@ impl Prepared<'_> {
             }
             _ => None,
         };
-        let result = finish(self.req, self.message, run);
+        let result = finish(self.req, self.message, run, cost);
         Ok(Attempt { result, cost })
     }
 }
@@ -676,6 +675,7 @@ fn finish(
     req: &Request<'_>,
     message: PathBuf,
     run: super::BoundedRun,
+    cost: Option<f64>,
 ) -> Result<ReviewerResult, ReviewError> {
     let verified = verify_checkout(req);
     if run.timed_out {
@@ -703,7 +703,7 @@ fn finish(
     } else {
         None
     };
-    parse(req, &run.stdout, last.as_deref())
+    parse_evidence(req, &run.stdout, last.as_deref(), cost)
 }
 
 #[cfg(test)]
