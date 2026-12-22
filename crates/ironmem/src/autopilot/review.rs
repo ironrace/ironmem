@@ -6326,7 +6326,7 @@ not json at all
         let bin = stub_reviewer(
             dir.path(),
             "wedged",
-            "#!/bin/sh\nsleep 120 &\necho $! > child.pid\nwait\n",
+            "#!/bin/sh\nsleep 8 &\necho $! > child.pid\nwait\n",
         );
         let outcome = run_review_bounded(
             &bin,
@@ -6363,8 +6363,6 @@ not json at all
                 break;
             }
             if std::time::Instant::now() >= deadline {
-                // SAFETY: clean up the fixture's child before failing.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
                 panic!("child {pid} survived the reviewer timeout");
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
