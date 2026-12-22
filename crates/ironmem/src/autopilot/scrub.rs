@@ -384,9 +384,9 @@ mod tests {
             "https://alice:hunter2@example.org".into(),
         ] {
             let (out, redacted) = scrub_secrets(&format!("{file}:1064 {secret}"));
-            assert!(redacted && out.starts_with(file), "{out}");
+            assert!(redacted && out.starts_with(file));
             for sensitive in ["alice", "aZ9vF8", "abcdefghijklmnop", "hidden", "hunter2"] {
-                assert!(!out.contains(sensitive), "{out}");
+                assert!(!out.contains(sensitive));
             }
         }
     }
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn a_home_file_url_stays_private() {
         let (out, redacted) = scrub_secrets("file:///home/bob/a/a/a/a/a");
-        assert!(redacted && !out.contains("bob"), "{out}");
+        assert!(redacted && !out.contains("bob"));
     }
 
     #[test]
@@ -461,7 +461,7 @@ mod tests {
             "TOKEN=SECRET:KEY = hidden",
         ] {
             let (out, redacted) = scrub_secrets(input);
-            assert!(redacted && !out.contains("hidden"), "{out}");
+            assert!(redacted && !out.contains("hidden"));
         }
     }
 
