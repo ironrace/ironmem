@@ -2359,6 +2359,8 @@ pub enum ReviewRefusal {
     /// is not bounded at all. See
     /// [`ReviewRequest::max_unpriced_reviews_per_day`].
     UnpricedReviewCapReached,
+    /// A structured review batch cannot fund a new launch after UTC rollover.
+    ReservationExpired,
 }
 
 impl PrReview {

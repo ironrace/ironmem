@@ -99,6 +99,7 @@ impl Fixture {
             reqs,
             LIMITS,
             self.bin.path().as_os_str(),
+            today_utc,
         )
     }
 
@@ -257,4 +258,50 @@ exit 1"#,
     ));
     assert_eq!(f.ledger(), (0.75, 1, 0));
     assert_eq!(f.log().lines().count(), 1);
+}
+
+#[test]
+fn deep_review_crossing_midnight_releases_the_second_hold_without_launching() {
+    let f = Fixture::new();
+    f.stub("claude", OPUS);
+    f.stub("muse", MUSE);
+    const OLD: &str = "2026-09-03";
+    const NEW: &str = "2026-09-04";
+    let full = budget::record_unpriced_review(&f.db, NEW).unwrap();
+    // The first reviewer creates the log when it starts. Its charge must
+    // settle on the previous day even though the date has now changed.
+    let today = || {
+        if f.bin.path().join("log").exists() {
+            NEW.into()
+        } else {
+            OLD.into()
+        }
+    };
+    let out = run_in(
+        &f.db,
+        "midnight",
+        Plan::Initial(Tier::Deep, Slot::Muse),
+        &[f.req(Slot::Opus), f.req(Slot::Muse)],
+        LIMITS,
+        f.bin.path().as_os_str(),
+        today,
+    )
+    .unwrap();
+    assert_eq!(f.log().lines().count(), 1);
+    assert!(matches!(
+        out.failure,
+        Some(Failure::Deferred(ReviewRefusal::ReservationExpired))
+    ));
+    assert_eq!(out.evidence.len(), 1);
+    assert_eq!(out.evidence[0].slot, Slot::Opus);
+    let old = get_daily_spend(&f.db, OLD).unwrap().unwrap();
+    assert_eq!(
+        (
+            old.total_cost_usd,
+            old.dispatch_count,
+            old.unpriced_review_count
+        ),
+        (0.25, 1, 0)
+    );
+    assert_eq!(get_daily_spend(&f.db, NEW).unwrap().unwrap(), full);
 }

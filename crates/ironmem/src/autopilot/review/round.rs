@@ -64,6 +64,7 @@ pub fn run(
         requests,
         limits,
         &std::env::var_os("PATH").unwrap_or_default(),
+        today_utc,
     )
 }
 
@@ -74,6 +75,7 @@ fn run_in(
     requests: &[Request<'_>],
     limits: ReviewLimits,
     path: &std::ffi::OsStr,
+    today: impl Fn() -> String,
 ) -> Result<Outcome, MemoryError> {
     let mut out = Outcome::default();
     let invalid = || MemoryError::Validation("inconsistent review plan or evidence".into());
@@ -112,7 +114,7 @@ fn run_in(
             }
         }
     }
-    let date = today_utc();
+    let date = today();
     if let ReviewAdmission::Deferred(reason) =
         budget::reserve_reviews(db, &date, id, &roles, limits)?
     {
@@ -122,7 +124,18 @@ fn run_in(
 
     let launches = (|| -> Result<(), MemoryError> {
         for (index, (role, prepared)) in roles.into_iter().zip(ready).enumerate() {
+            if today() != date {
+                out.failure = Some(Failure::Deferred(ReviewRefusal::ReservationExpired));
+                break;
+            }
             budget::start_review(db, &date, id, index)?;
+            // The transaction itself may have waited for a writer across
+            // midnight. No process has started yet, so refund this claim.
+            if today() != date {
+                budget::settle_review(db, &date, id, index, ReviewCharge::NotLaunched)?;
+                out.failure = Some(Failure::Deferred(ReviewRefusal::ReservationExpired));
+                break;
+            }
             let attempt = match prepared.launch() {
                 Ok(attempt) => attempt,
                 Err(error) => {
