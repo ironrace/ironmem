@@ -115,6 +115,7 @@
 //!   only bound.
 
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -381,6 +382,8 @@ pub struct ReviewOutcome {
     pub total_cost_usd: Option<f64>,
     /// `None` when the event stream carried no token accounting at all.
     pub token_usage: Option<ReviewTokenUsage>,
+    /// True only when the review reached its wall-clock limit.
+    pub timed_out: bool,
     /// Whether the reviewer process itself exited zero.
     pub process_success: bool,
 }
@@ -402,6 +405,7 @@ impl ReviewOutcome {
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: false,
         }
     }
@@ -694,10 +698,10 @@ pub fn run_review(
 /// the comments below true of every reviewer rather than of whichever one was
 /// written first.
 struct BoundedRun {
-    /// stdout, empty on the timeout path (see the join note below).
+    /// stdout, empty after a forced stop (see the join note below).
     stdout: Vec<u8>,
     timed_out: bool,
-    status: std::io::Result<std::process::ExitStatus>,
+    status: std::io::Result<ExitStatus>,
 }
 
 /// Spawn `bin` with `args` in `repo_dir`, drain both pipes, and reap it if it
@@ -780,30 +784,8 @@ fn spawn_with_stdout_limit(
     );
     let stderr_drain = super::dispatch::drain(child.stderr.take());
 
-    let started = std::time::Instant::now();
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            // We cannot tell whether it is running. Reaped rather than left:
-            // a review is minutes of read-only work worth no more than the
-            // certainty that nothing is still holding the checkout.
-            Err(_) => {
-                super::dispatch::kill_process_group(&mut child);
-                let _ = child.wait();
-                break true;
-            }
-            Ok(None) => {}
-        }
-        if started.elapsed() >= timeout {
-            super::dispatch::kill_process_group(&mut child);
-            let _ = child.wait();
-            break true;
-        }
-        std::thread::sleep(REVIEW_POLL_INTERVAL);
-    };
-
-    let status = child.wait();
-    // Not joined on the timeout path: the drain threads block on pipes whose
+    let (timed_out, mut status) = wait_for_reviewer(&mut child, timeout, Child::try_wait);
+    // Skip joins after a forced stop: the drain threads block on pipes whose
     // writer was just killed, and while that normally ends them immediately,
     // an orphaned grandchild holding the write end would make the join hang
     // for as long as *it* lives — reintroducing, after the kill, the
@@ -821,8 +803,7 @@ fn spawn_with_stdout_limit(
     // stream (or, on the Codex path, the last-message file it names). Draining
     // it is not optional even so — an undrained pipe is what deadlocks the
     // process the bound is timing.
-    let mut status = status;
-    let stdout = if timed_out {
+    let stdout = if timed_out || status.is_err() {
         Vec::new()
     } else {
         let _ = stderr_drain.join();
@@ -844,6 +825,30 @@ fn spawn_with_stdout_limit(
         timed_out,
         status,
     })
+}
+
+/// Both a missed deadline and a failed poll require cleanup. Only the
+/// deadline counts as a timeout, even if reaping later yields an exit code.
+fn wait_for_reviewer(
+    child: &mut Child,
+    timeout: std::time::Duration,
+    mut try_wait: impl FnMut(&mut Child) -> std::io::Result<Option<ExitStatus>>,
+) -> (bool, std::io::Result<ExitStatus>) {
+    let started = std::time::Instant::now();
+    let wait_error = loop {
+        match try_wait(child) {
+            Ok(Some(status)) => return (false, Ok(status)),
+            Err(error) => break Some(error),
+            Ok(None) if started.elapsed() >= timeout => break None,
+            Ok(None) => std::thread::sleep(REVIEW_POLL_INTERVAL),
+        }
+    };
+    super::dispatch::kill_process_group(child);
+    let status = child.wait();
+    match wait_error {
+        Some(error) => (false, Err(error)),
+        None => (true, status),
+    }
 }
 
 /// [`run_review`] with an explicit bound, so the bound is testable against a
@@ -918,6 +923,7 @@ pub fn run_review_bounded(
         // Codex reports no price. See the module doc.
         total_cost_usd: None,
         token_usage,
+        timed_out: run.timed_out,
         // A timeout is not a success, and neither is a `wait` that could not
         // report one: unknown fails closed, exactly as rung 9's advisor does.
         process_success: !run.timed_out && run.status.map(|s| s.success()).unwrap_or(false),
@@ -1022,13 +1028,10 @@ impl MergeDecision {
 
 /// Exactly the facts [`decide_merge`] decides on.
 ///
-/// [`ReviewOutcome`] carries three more fields (`reason`, `total_cost_usd`,
-/// `token_usage`) that the decision never reads. Taking the wider type meant
-/// rung 6 — which re-derives the decision from a *stored* review and has no
-/// cost or token data at all — had to fabricate `None`s to call it. That is
-/// inert today and silently wrong the moment `decide_merge` consults either
-/// field: the merge path would then get a different answer from the review
-/// path, which is precisely the drift re-deriving exists to prevent.
+/// [`ReviewOutcome`] carries reporting and accounting fields that the
+/// decision never reads. Rung 6 re-derives the decision from a *stored*
+/// review without cost or token data. Keeping this type narrow ensures
+/// both paths always decide on the same inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReviewJudgment {
     /// The reviewer process ran and exited zero.
@@ -1158,6 +1161,8 @@ struct ReviewBody {
     reason: Option<String>,
     total_cost_usd: Option<f64>,
     token_usage: Option<ReviewTokenUsage>,
+    #[serde(default)]
+    timed_out: bool,
     process_success: bool,
     decision: serde_json::Value,
     /// Same role as [`super::lineage::AttemptRecord`]'s: guarantees this
@@ -1236,6 +1241,7 @@ pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedRev
         reason: reason_scrub.as_ref().map(|o| o.text.clone()),
         total_cost_usd: record.outcome.total_cost_usd,
         token_usage: record.outcome.token_usage,
+        timed_out: record.outcome.timed_out,
         process_success: record.outcome.process_success,
         decision: serde_json::to_value(&record.decision)?,
         record_id: uuid::Uuid::new_v4().to_string(),
@@ -1338,6 +1344,9 @@ pub struct RecordedReviewSummary {
     /// recorded before the field existed.
     #[serde(default)]
     pub round: Option<ReviewRound>,
+    /// Older reviews did not distinguish a timeout from other failures.
+    #[serde(default)]
+    pub timed_out: bool,
     pub process_success: bool,
     /// When the review was recorded, by the wall clock. **For display
     /// only**: a clock that steps backwards between two reviews stamps the
@@ -1402,6 +1411,7 @@ pub fn reviews_for_issue(
             reason: body.reason,
             follow_up: body.follow_up,
             round: body.round,
+            timed_out: body.timed_out,
             process_success: body.process_success,
             recorded_at: body.recorded_at,
             write_seq,
@@ -1900,6 +1910,7 @@ pub fn run_muse_review_bounded(
                 follow_up: None,
                 total_cost_usd: None,
                 token_usage: None,
+                timed_out: run.timed_out,
                 process_success: false,
             });
         }
@@ -1917,6 +1928,7 @@ pub fn run_muse_review_bounded(
         // nothing rather than guessing at an envelope. The per-day invocation
         // ceiling is what bounds reviewer spend either way.
         token_usage: None,
+        timed_out: run.timed_out,
         process_success: !run.timed_out
             && run.status.map(|s| s.success()).unwrap_or(false)
             && completed,
@@ -2398,6 +2410,8 @@ impl PrReview {
         );
         if let Some(refusal) = &self.refusal {
             let _ = writeln!(out, "  reviewer: not dispatched ({refusal:?})");
+        } else if self.outcome.timed_out {
+            let _ = writeln!(out, "  reviewer: timed out");
         }
         let _ = writeln!(out, "  verdict: {:?}", self.outcome.verdict);
         let _ = writeln!(out, "  diff risk class: {:?}", self.outcome.risk_class);
@@ -2460,6 +2474,7 @@ impl PrReview {
             Some(refusal) => {
                 format!("review: NOT dispatched ({refusal:?}) — the merge was not attempted")
             }
+            None if self.outcome.timed_out => format!("review: timed out / {:?}", self.decision),
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
         if self.round.is_none() && self.refusal.is_none() && self.outcome.risk_class.is_none() {
@@ -3290,6 +3305,7 @@ not json at all
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: true,
         }
     }
@@ -3495,6 +3511,7 @@ not json at all
                 cached_input_tokens: 300,
                 output_tokens: 400,
             }),
+            timed_out: false,
             process_success: true,
         };
         let decision = decide_merge(true, "documentation", outcome.judgment());
@@ -6282,6 +6299,151 @@ not json at all
         std::fs::write(&bin, script).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reviewer_wait_error_is_not_a_timeout() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let (timed_out, status) =
+            wait_for_reviewer(&mut child, std::time::Duration::from_secs(1), |_| {
+                Err(std::io::Error::other("poll failed"))
+            });
+        assert!(!timed_out, "a failed wait is not a deadline");
+        assert_eq!(status.unwrap_err().to_string(), "poll failed");
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewer_timeout_kills_child_and_survives_reports_and_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_reviewer(
+            dir.path(),
+            "wedged",
+            "#!/bin/sh\nsleep 120 &\necho $! > child.pid\nwait\n",
+        );
+        let outcome = run_review_bounded(
+            &bin,
+            dir.path(),
+            None,
+            "prompt".into(),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        // Allow the group kill to complete. On Linux without an init process,
+        // a dead orphan can remain visible as a zombie indefinitely.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 checks for the child without sending a signal.
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            if std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with('Z'))
+            }) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: clean up the fixture's child before failing.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!("child {pid} survived the reviewer timeout");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let gates = vec!["cargo test".to_string()];
+        let mut request = sample_request(&issue, &gates, dir.path());
+        request.gate_green = false; // The gate hold obscured the timeout in #414.
+        let review = review_pr(&db, &mut StubRunner::returning(outcome), &request).unwrap();
+        assert_eq!(
+            review.decision,
+            MergeDecision::HoldForHuman(HoldReason::GateNotGreen)
+        );
+        assert!(!review.outcome.process_success);
+        assert!(!review.outcome.judged());
+        let text = review.text_report();
+        assert!(text.contains("reviewer: timed out"), "{text}");
+        let lines = review.advance_lines();
+        assert_eq!(lines[0], "review: timed out / HoldForHuman(GateNotGreen)");
+        assert_eq!(
+            serde_json::to_value(&review).unwrap()["outcome"]["timed_out"],
+            true
+        );
+        let drawer = db
+            .get_drawer(review.record_drawer_id.as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&drawer.content).unwrap();
+        assert_eq!(body["timed_out"], true);
+        let stored = reviews_for_issue(&db, &issue).unwrap();
+        assert!(!stored[0].judged());
+        assert_eq!(serde_json::to_value(&stored[0]).unwrap()["timed_out"], true);
+        let today = super::super::today_utc();
+        let ledger = super::super::budget::get_daily_spend(&db, &today)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.unpriced_review_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn muse_timeout_is_distinct_from_a_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        for (script, expected) in [("exec sleep 120", true), ("exit 17", false)] {
+            let bin = stub_reviewer(dir.path(), "muse", &format!("#!/bin/sh\n{script}\n"));
+            let outcome = run_muse_review_bounded(
+                &bin,
+                dir.path(),
+                None,
+                "prompt".into(),
+                std::time::Duration::from_millis(500),
+            )
+            .unwrap();
+            assert!(!outcome.process_success);
+            assert_eq!(
+                serde_json::to_value(&outcome).unwrap()["timed_out"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_review_carries_no_timeout_flag() {
+        let db = Database::open_in_memory().unwrap();
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let row = record_review(&db, &sample_record(&issue, "legacy")).unwrap();
+        db.exec_raw(&format!(
+            "UPDATE drawers SET content = json_remove(content, '$.timed_out') WHERE id = '{}'",
+            row.drawer_id,
+        ))
+        .unwrap();
+        let stored = reviews_for_issue(&db, &issue).unwrap();
+        assert!(stored[0].judged());
+        assert_eq!(
+            serde_json::to_value(&stored[0]).unwrap()["timed_out"],
+            false
+        );
     }
 
     #[cfg(unix)]

@@ -142,12 +142,9 @@ fn call_failure(
     stage: &str,
     err: CallError,
 ) -> (Option<String>, ReviewOutcome) {
-    if matches!(err, CallError::Timeout) {
-        return fail_with(head, "Hosted review timed out");
-    }
     let detail = match err {
         CallError::Spawn => "could not start GitHub CLI".to_string(),
-        CallError::Timeout => "timed out".to_string(),
+        CallError::Timeout => return timeout_failure(head),
         CallError::Exit(Some(code)) => format!("GitHub CLI exited with code {code}"),
         CallError::Exit(None) => "GitHub CLI terminated unsuccessfully".to_string(),
         CallError::InvalidJson => "invalid response".to_string(),
@@ -189,6 +186,12 @@ pub fn review(
         },
         std::thread::sleep,
     )
+}
+
+fn timeout_failure(head: Option<String>) -> (Option<String>, ReviewOutcome) {
+    let (head, mut outcome) = fail_with(head, "Hosted review timed out");
+    outcome.timed_out = true;
+    (head, outcome)
 }
 
 fn failure(head: Option<String>) -> (Option<String>, ReviewOutcome) {
@@ -264,7 +267,7 @@ where
 {
     let start = Instant::now();
     if timeout.is_zero() {
-        return fail_with(None, "Hosted review timed out");
+        return timeout_failure(None);
     }
     if crate::autopilot::status::RepoName::parse(repo).is_err() || pr == 0 {
         return failure(None);
@@ -398,7 +401,7 @@ where
                 }
                 match remaining() {
                     Ok(t) => sleep(t.min(Duration::from_secs(10))),
-                    Err(_) => return fail_with(Some(head), "Hosted review timed out"),
+                    Err(_) => return timeout_failure(Some(head)),
                 }
             }
             state => {
@@ -451,7 +454,7 @@ where
                     .and_then(|t| call(&head_args, t))
                     .and_then(get_head);
                 if remaining().is_err() {
-                    return fail_with(Some(head), "Hosted review timed out");
+                    return timeout_failure(Some(head));
                 }
                 match final_head {
                     Err(e) => return call_failure(Some(head), "final head read", e),
@@ -473,6 +476,7 @@ where
                         follow_up: None,
                         total_cost_usd: None,
                         token_usage: None,
+                        timed_out: false,
                         process_success: true,
                     },
                 );
@@ -592,6 +596,7 @@ mod github_poll_tests {
         );
         assert_eq!(calls, 0);
         assert!(!outcome.process_success);
+        assert_eq!(serde_json::to_value(&outcome).unwrap()["timed_out"], true);
     }
     use serde_json::json;
     use std::collections::VecDeque;
@@ -715,6 +720,7 @@ mod github_poll_tests {
         );
         assert_eq!(calls, 3);
         assert_eq!(result.reason.as_deref(), Some("Hosted review timed out"));
+        assert!(result.timed_out);
     }
     #[test]
     fn github_poll_ignores_old_disconnect_but_rejects_new_one() {

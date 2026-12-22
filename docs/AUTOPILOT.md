@@ -1202,6 +1202,15 @@ hold spends the streak: a later pass counts only failures recorded
 since it, so a human who re-labels the issue `agent:ready` after fixing
 the reviewer gets a fresh review rather than the same hold for ever.
 
+If a local reviewer reaches the 20-minute limit, Autopilot stops it.
+`autopilot review` prints `reviewer: timed out` and `advance` prints
+`review: timed out` alongside the merge decision, even when the gate is
+red. With `--json`, the review has `outcome.timed_out: true` and
+`outcome.process_success: false`. The stored review has `timed_out: true`.
+The attempt counts against the daily unpriced review limit. Run
+`ironmem autopilot advance` again to retry the review, subject to the
+attempt cap and daily limits.
+
 ### Hosted Codex GitHub reviews
 
 Select `--reviewer codex-github` for `review` or `advance` to use the
