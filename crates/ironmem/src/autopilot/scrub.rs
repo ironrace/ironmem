@@ -80,6 +80,42 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Scan bare keys separately, after prefixed assignments. Match just the
+/// prefix so an outer label cannot consume the key in `secret: KEY = value`.
+static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*",
+    )
+    .unwrap()
+});
+static BARE_VALUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap());
+
+fn redact_bare_assignments(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for key in BARE_KEY_RE.find_iter(text) {
+        let rest = &text[key.end()..];
+        if key.as_str().ends_with(':') && rest.starts_with(':') {
+            continue; // Rust path separator.
+        }
+        let Some(value) = BARE_VALUE_RE.find(rest) else {
+            continue;
+        };
+        // Redact the union of overlapping values, including quoted text.
+        if key.end() >= copied {
+            out.push_str(&text[copied..key.end()]);
+            out.push_str(REDACTED);
+        }
+        copied = copied.max(key.end() + value.end());
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 /// Candidate tokens for the generic high-entropy scan: 20+ characters drawn
 /// from the alphabet real secrets are usually encoded in (base64/base64url).
 ///
@@ -99,8 +135,15 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// isn't itself flagged as a secret. The cost is cosmetic: trailing `==`
 /// base64 padding on an otherwise-redacted secret is left in the output
 /// rather than folded into `[REDACTED]`.
-static ENTROPY_CANDIDATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/_.-]{20,}").unwrap());
+///
+/// Home paths are private even when short or repetitive. Match them before
+/// the generic candidate so the entire location is removed in one pass.
+static ENTROPY_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?P<boundary>^|[^A-Za-z0-9+/_.-])(?:/+(?:Users|home)/[^\s"'<>]+)|[A-Za-z0-9+/_.-]{20,}"#,
+    )
+    .unwrap()
+});
 
 /// Shannon-entropy floor (bits/char) for the generic scan to redact a
 /// candidate token. Tuned so ordinary prose and identifiers stay under it
@@ -182,6 +225,9 @@ fn redact_credentials(input: &str) -> (String, bool) {
             .into_owned();
     }
 
+    if let Some(scrubbed) = redact_bare_assignments(&text) {
+        return (scrubbed, true);
+    }
     (text, redacted)
 }
 
@@ -221,9 +267,12 @@ fn redact_high_entropy_tokens(input: &str) -> (String, bool) {
     let mut redacted = false;
     let out = ENTROPY_CANDIDATE_RE.replace_all(input, |caps: &Captures<'_>| {
         let token = &caps[0];
-        if is_low_signal_token(token) {
-            token.to_string()
-        } else if shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR {
+        if let Some(boundary) = caps.name("boundary") {
+            redacted = true;
+            format!("{}{REDACTED}", boundary.as_str())
+        } else if !is_low_signal_token(token)
+            && shannon_entropy_bits_per_char(token) >= ENTROPY_THRESHOLD_BITS_PER_CHAR
+        {
             redacted = true;
             REDACTED.to_string()
         } else {
@@ -246,6 +295,18 @@ static UUID_SHAPE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// A relative Rust source location can clear the entropy threshold solely
+/// because the candidate spans multiple directories. Require a conventional
+/// root and lowercase names, never an absolute path or arbitrary slash-delimited
+/// token. The candidate can include sentence punctuation but stops before a
+/// line number's colon. Credential patterns have already run at this point.
+static RUST_SOURCE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(?:crates|src|tests|examples|benches)/(?:[a-z_][a-z_-]*/)*[a-z_]+(?:_e2e)?\.rs\.?$",
+    )
+    .unwrap()
+});
+
 /// Tokens common in benign gate output that would otherwise look
 /// "high-entropy" to a naive character-distribution check: plain hex (git
 /// SHAs, hashes), plain decimal runs, UUIDs, and plain identifier/config-key
@@ -257,6 +318,7 @@ fn is_low_signal_token(token: &str) -> bool {
         || token.chars().all(|c| c.is_ascii_digit())
         || UUID_SHAPE_RE.is_match(token)
         || is_single_case_identifier(token)
+        || RUST_SOURCE_PATH_RE.is_match(token)
 }
 
 /// A plain identifier/constant-name shape: only letters, digits, and
@@ -300,6 +362,108 @@ fn shannon_entropy_bits_per_char(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_locations_survive_the_entropy_scan() {
+        let reason = "In crates/ironmem/src/autopilot/advance.rs:1064, \
+                      review::unposted_follow_ups calls module::function. \
+                      See src/autopilot/process_tree.rs.";
+        assert_eq!(scrub_secrets(reason), (reason.into(), false));
+    }
+
+    #[test]
+    fn review_locations_do_not_exempt_credentials_or_home_paths() {
+        let file = "crates/ironmem/src/autopilot/advance.rs";
+        for secret in [
+            format!("/Users/alice/{file}"),
+            format!("/home/alice/{file}"),
+            "src/autopilot/aZ9vF8edpKg2wM7cR4qx.rs".into(),
+            "src/autopilot/ghp_abcdefghijklmnopqrst.rs".into(),
+            "Bearer abcdefghijklmnop".into(),
+            "API_KEY=hidden".into(),
+            "https://alice:hunter2@example.org".into(),
+        ] {
+            let (out, redacted) = scrub_secrets(&format!("{file}:1064 {secret}"));
+            assert!(redacted && out.starts_with(file));
+            for sensitive in ["alice", "aZ9vF8", "abcdefghijklmnop", "hidden", "hunter2"] {
+                assert!(!out.contains(sensitive));
+            }
+        }
+    }
+
+    #[test]
+    fn review_locations_include_end_to_end_tests() {
+        for path in [
+            "crates/ironmem/tests/autopilot_advance_e2e.rs",
+            "crates/ironmem/tests/autopilot_remediate_e2e.rs",
+        ] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
+    }
+
+    #[test]
+    fn bare_credential_assignments_take_priority_over_source_locations() {
+        for prefix in [
+            "PASSWORD=",
+            "PASSWORD_VALUE=",
+            "TOKEN_VALUE=",
+            "TOKEN: ",
+            "KEY=",
+            "SECRET=",
+            "PWD=",
+            "PASSWD=",
+            "CREDENTIAL=",
+        ] {
+            for path in [
+                "src/autopilot/process_tree.rs",
+                "crates/ironmem/src/autopilot/advance.rs",
+            ] {
+                assert_eq!(
+                    scrub_secrets(&format!("{prefix}{path}")),
+                    (format!("{prefix}{REDACTED}"), true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_home_paths_are_private_even_below_the_entropy_threshold() {
+        for path in ["/home/bob/src/a.rs", "/Users/alice/src/a.rs"] {
+            assert_eq!(scrub_secrets(path), (REDACTED.into(), true));
+        }
+    }
+
+    #[test]
+    fn rust_paths_do_not_start_assignments_or_absolute_paths() {
+        for path in [
+            "module::token::parse",
+            "tokenizers::Tokenizer",
+            "TokenUsageQuery::default",
+            "src/home/mod.rs:55",
+        ] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
+    }
+
+    #[test]
+    fn a_home_file_url_stays_private() {
+        let (out, redacted) = scrub_secrets("file:///home/bob/a/a/a/a/a");
+        assert!(redacted && !out.contains("bob"));
+    }
+
+    #[test]
+    fn an_outer_label_cannot_mask_a_nested_secret() {
+        for input in [
+            "secret: DB_PASSWORD='hello world hidden'",
+            "token: API_KEY = hidden",
+            concat!("secret: PASSWORD=", "'hello world hidden'"),
+            "token: KEY = hidden",
+            "TOKEN=SECRET:KEY = hidden",
+        ] {
+            let (out, redacted) = scrub_secrets(input);
+            assert!(redacted && !out.contains("hidden"));
+        }
+    }
 
     #[test]
     fn short_basic_credentials_are_scrubbed() {
