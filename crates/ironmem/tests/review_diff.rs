@@ -1494,7 +1494,16 @@ fn cli_review_diff_requires_an_expansion_file_and_positive_hunk_ordinal() {
 #[test]
 fn cli_review_diff_without_compression_supports_expansion_only() {
     let fixture = fixture();
-    let (_target_dir, binary) = build_no_feature_review_diff_binary();
+    // CI stages the default CLI outside Cargo's target directory before
+    // running the workspace suite. Exercise the very file it will upload.
+    // Locally, keep a fresh build isolated from concurrent feature builds.
+    let (_target_dir, binary) = match std::env::var_os("IRONMEM_TEST_DEFAULT_CLI") {
+        Some(path) => (None, std::path::PathBuf::from(path)),
+        None => {
+            let (target, path) = build_no_feature_review_diff_binary();
+            (Some(target), path)
+        }
+    };
     let output = no_feature_review_diff_command(&binary, &fixture)
         .output()
         .expect("review-diff CLI should start");
