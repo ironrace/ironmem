@@ -7,7 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-21
+
+Autopilot can now report project status, use hosted Codex reviews and
+explain when a reviewer times out. This release also adds Antigravity
+support and improves search and hook diagnostics. See **Changed** for
+the new doctor output and Rust API changes.
+
 ### Added
+
+- **Structured reviewers and review budgets (#457, #458).** The library
+  can run independent review sessions, verify Claude Opus model evidence
+  and reserve the budget for an entire round before starting a reviewer.
+  Tier-based dispatch remains disabled in the live CLI until #462.
+- **Optional context notices (#452).** Set `IRONMEM_CONTEXT_NOTICE=0`
+  to suppress occupancy notices while keeping prompt recall enabled.
 
 - **Autopilot review snapshots (#456).** The library now pins review
   evidence to the full PR and its requirements, prepares private checkouts
@@ -198,6 +212,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Rust API compatibility (#458).** Review outcomes and records gain
+  `timed_out`. Older stored records default to `false`. Update exhaustive
+  matches for `ReviewRefusal::ReservationExpired`. The daily ledger now
+  contains private reservation state, so external code can no longer build
+  `BudgetLedgerEntry` with a struct literal. The deprecated Codex aliases
+  remain available through 0.8.x, with removal planned for 0.9.0.
+
 - **Breaking: `gemini` is now a deprecated alias of the `agy` harness
   (#435).** The `doctor` key `harness_gemini` is now `harness_agy`, so a
   script reading `ironmem doctor --json` must read the new key, and
@@ -330,6 +351,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lower-case forms stay ordinary words.
 
 ### Fixed
+
+- **Reviewer timeouts (#414, #458).** `autopilot review` and `advance`
+  distinguish a reviewer stopped at the 20-minute limit from one that
+  exited unsuccessfully. Text, JSON and the stored record show the timeout.
+  Run `advance` again to retry within the existing attempt and budget limits.
+- **Review locations (#416).** The scrubber preserves conventional
+  repository-relative Rust source paths in findings and remediation
+  instructions while redacting credentials and home-directory paths.
 
 - **`scripts/install-ironmem.sh` no longer replaces a symlinked config or
   changes its mode (#435).** A JSON harness config it rewrites
@@ -465,7 +494,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session_refusal`. Snapshot `Available` variants cannot be constructed
   externally; `HarnessSnapshots` and `SharedDaemon` fields are crate-private.
   Use the snapshot/daemon collection APIs. Deprecated Codex aliases are
-  scheduled for removal in **0.8.0**.
+  scheduled for removal in **0.9.0**.
 - Pending invocation exit records have additive strict fields that older
   readers reject and hold. Finish or clear pending runs with this version
   before downgrading. Journals/prompts/stderr retain raw tool output; old,
@@ -529,7 +558,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `codex_process` module is `process_tree`, where `parse_codex_processes`,
   `CodexProcessSnapshot`, `CodexProcessSource` and `UnixCodexProcesses` are
   `parse_processes`, `ProcessSnapshot`, `ProcessSource` and `UnixProcesses`.
-  The old names stay, deprecated, until 0.8.0. These changes have no alias
+  The old names stay, deprecated, until 0.9.0. These changes have no alias
   and break a caller at compile time: the `codex_artifacts` field of
   `DispatchSpec`, `DispatchState` and `ClearedDispatch` is
   `invocation_artifacts` (the stored and `--json` key is still

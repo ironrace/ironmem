@@ -27,7 +27,7 @@ pub(crate) use crate::git_env::REDIRECTING_GIT_VARS;
 /// Re-exported so every `Command::new("git")` in the crate can reach the one
 /// scrub, rather than a module outside `mcp::tools` growing a second spelling
 /// of it. See the function's own doc for why an unscrubbed spawn is a defect.
-#[allow(unused_imports)] // Compatibility import path through 0.7; remove in 0.8.
+#[allow(unused_imports)] // Compatibility import path through 0.8. Remove in 0.9.
 pub(crate) use crate::git_env::{scrub_git_environment, scrubbed_git};
 /// Re-exported so `crate::autopilot`'s logical-key drawers land on the exact
 /// same id/source-file scheme `add_drawer{logical_key}` uses, rather than
