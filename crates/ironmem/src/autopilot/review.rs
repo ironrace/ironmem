@@ -7,6 +7,8 @@
 //! original routing sent a Claude IC to **Codex** for cross-model review.
 //! Not a tier — it supervises nothing and holds no state."
 //!
+//! The separate [`structured`] slots are offline until the coordinator (#462).
+//!
 //! # Which harness runs it
 //!
 //! **Selectable, `--reviewer muse|codex|codex-github`, defaulting to Muse since
@@ -129,6 +131,7 @@ use super::{
 };
 
 pub mod github;
+pub mod structured;
 
 /// The schema forced onto every Reviewer invocation via `--output-schema`.
 ///
@@ -586,12 +589,12 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// A scratch directory holding the schema and last-message files for one
-/// review, removed on drop.
+/// Private per-review files and, for structured slots, isolated homes and
+/// workspace. Removed on drop.
 ///
 /// Hand-rolled rather than `tempfile::TempDir` because `tempfile` is a
 /// dev-dependency here (see `Cargo.toml`'s note on keeping it out of release
-/// builds), and pulling it into `[dependencies]` for two files would change
+/// builds), and pulling it into `[dependencies]` for scratch storage would change
 /// what every release build compiles.
 struct ScratchDir {
     path: PathBuf,
@@ -734,17 +737,22 @@ fn spawn_bounded(
 }
 
 fn spawn_configured_bounded(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<BoundedRun, MemoryError> {
+    spawn_with_stdout_limit(command, u64::MAX, timeout)
+}
+
+/// Capture at most max_bytes. Truncation is silent and the child can exit
+/// with a broken pipe. Pass ceiling + 1 and check length before exit status.
+fn spawn_with_stdout_limit(
     mut command: std::process::Command,
+    max_bytes: u64,
     timeout: std::time::Duration,
 ) -> Result<BoundedRun, MemoryError> {
     // Its own process group, so the bound reaps what the reviewer *started*.
-    // Unlike rung 9's advisor — which runs with `--tools ""` and therefore
-    // starts nothing, so a group reap there would be untested machinery
-    // guarding an impossible case — every reviewer this spawns is agentic.
-    // Neither harness's read-only posture (`codex exec -s read-only`,
-    // `muse exec --disable-write --sandbox-network restricted`) constrains
-    // *whether* it may run commands, only what those commands may touch, so a
-    // `git log` of its own outliving the kill is a real case for both.
+    // Live reviewers can start commands. Structured slots also use this
+    // helper even when their tools are disabled.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -763,7 +771,12 @@ fn spawn_configured_bounded(
     // would deadlock, and the bound would then kill a healthy review and
     // report it as timed out. Rung 7's finding, carried over rather than
     // rediscovered.
-    let stdout_drain = super::dispatch::drain(child.stdout.take());
+    let stdout_drain = super::dispatch::drain(
+        child
+            .stdout
+            .take()
+            .map(|pipe| std::io::Read::take(pipe, max_bytes)),
+    );
     let stderr_drain = super::dispatch::drain(child.stderr.take());
 
     let started = std::time::Instant::now();
