@@ -83,7 +83,10 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Scan bare keys separately, after prefixed assignments. Match just the
 /// prefix so an outer label cannot consume the key in `secret: KEY = value`.
 static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)\s*[:=]\s*").unwrap()
+    Regex::new(
+        r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*",
+    )
+    .unwrap()
 });
 static BARE_VALUE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap());
@@ -402,6 +405,8 @@ mod tests {
     fn bare_credential_assignments_take_priority_over_source_locations() {
         for prefix in [
             "PASSWORD=",
+            "PASSWORD_VALUE=",
+            "TOKEN_VALUE=",
             "TOKEN: ",
             "KEY=",
             "SECRET=",
