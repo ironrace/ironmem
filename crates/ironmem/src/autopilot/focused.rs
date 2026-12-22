@@ -189,12 +189,13 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
 }
 
 fn artifact<'a>(check: &Check, command: impl Iterator<Item = &'a str>) -> Option<Artifact> {
+    // A name alone cannot identify an unchanged test across commits. Another
+    // package or target could provide the only match on the next head.
+    let file = check.file.as_ref()?;
     let argv: Vec<_> = command.map(str::to_owned).collect();
     if argv.iter().any(|s| scrub::scrub_secrets(s).1)
-        || check
-            .file
-            .as_ref()
-            .is_some_and(|f| scrub::scrub_secrets(&f.path).1 || scrub::scrub_secrets(&f.source).1)
+        || scrub::scrub_secrets(&file.path).1
+        || scrub::scrub_secrets(&file.source).1
     {
         return None;
     }

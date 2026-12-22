@@ -53,6 +53,12 @@ Reproduced or NotReproduced. Build errors, absent or ignored tests, ambiguous
 results, timeouts and cleanup failures are inconclusive. Raw output is discarded.
 Store Verification as JSON with the full SnapshotKey. An absent artifact means
 unreplayable, including when scrubbing would alter the command or test.
+An existing named test still establishes a result on the current snapshot.
+Its name and command alone cannot prove that the same test ran after a push,
+even within one package. It therefore has no replay artifact. An unresolved
+reproduction from such a test requires human review. Supply a generated test
+when automatic replay is needed.
+
 For replay, revalidate the saved Check under the current gate on a fresh
 snapshot and compare argv and source with the original. Never execute stored
 argv or reuse a verdict on a different key. The command and file are exact,
