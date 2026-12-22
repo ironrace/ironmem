@@ -2,7 +2,7 @@
 //! from the live reviewer selector until the coordinator lands (#462).
 //! See docs/autopilot-structured-review.md for verification and limitations.
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -259,9 +259,7 @@ fn parse(
                     reply = Some(judgment(
                         event["result"].as_str().ok_or(ReviewError::Invalid)?,
                     )?);
-                    cost = event["total_cost_usd"]
-                        .as_f64()
-                        .filter(|price| price.is_finite() && *price >= 0.0);
+                    cost = meter(line.as_bytes());
                     continue;
                 }
                 Some("result") => return Err(ReviewError::Failed),
@@ -343,14 +341,17 @@ pub const UNREPORTED_MODEL: &str = "unreported";
 /// Review one checkout without fallback. Ok means evidence was collected,
 /// including needs_changes and passes carrying findings. It never means approval.
 pub fn run(req: &Request<'_>) -> Result<ReviewerResult, ReviewError> {
+    let bin = resolve(req, &std::env::var_os("PATH").unwrap_or_default())?;
+    run_with(req, &bin)
+}
+
+pub(super) fn resolve(req: &Request<'_>, path: &std::ffi::OsStr) -> Result<PathBuf, ReviewError> {
     let harness = match req.slot {
         Slot::Claude | Slot::Opus => Harness::Claude,
         Slot::Codex => Harness::Codex,
         Slot::Muse => Harness::Muse,
     };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let bin = reviewer_binary_in(harness, &path)?;
-    run_with(req, &bin)
+    Ok(reviewer_binary_in(harness, path)?)
 }
 
 // The isolated checkout is disposable. Even ignored files represent drift.
@@ -417,7 +418,32 @@ fn verify_checkout(req: &Request<'_>) -> Result<(), ReviewError> {
 }
 
 fn run_with(req: &Request<'_>, bin: &Path) -> Result<ReviewerResult, ReviewError> {
+    prepare(req, bin, None)?.launch()?.result
+}
+
+/// All fallible input, checkout and scratch setup happens before the first
+/// process of a round can start. Keep the scratch tree alive through parsing.
+pub(super) struct Prepared<'a> {
+    req: &'a Request<'a>,
+    cmd: Command,
+    message: PathBuf,
+    _scratch: ScratchDir,
+}
+
+pub(super) struct Attempt {
+    pub result: Result<ReviewerResult, ReviewError>,
+    pub cost: Option<f64>,
+}
+
+pub(super) fn prepare<'a>(
+    req: &'a Request<'a>,
+    bin: &Path,
+    cap: Option<f64>,
+) -> Result<Prepared<'a>, ReviewError> {
     if req.api_key.trim().is_empty()
+        || req.api_key.contains('\0')
+        || req.model.contains('\0')
+        || cap.is_some_and(|v| !v.is_finite() || v <= 0.0)
         || req.model.trim().is_empty()
         || req.model.starts_with('-')
         || req.timeout.is_zero()
@@ -485,10 +511,12 @@ fn run_with(req: &Request<'_>, bin: &Path) -> Result<ReviewerResult, ReviewError
                 "--output-format",
                 "stream-json",
                 "--verbose",
-                // Variadic, keep last.
-                "--tools",
-                "",
             ]);
+            if let Some(cap) = cap {
+                cmd.arg("--max-budget-usd").arg(cap.to_string());
+            }
+            // Variadic, keep last.
+            cmd.args(["--tools", ""]);
             cmd.env("ANTHROPIC_API_KEY", req.api_key);
         }
         Slot::Codex => {
@@ -576,7 +604,79 @@ fn run_with(req: &Request<'_>, bin: &Path) -> Result<ReviewerResult, ReviewError
         }
     };
 
-    let run = spawn_with_stdout_limit(cmd, MAX_STREAM as u64 + 1, req.timeout)?;
+    Ok(Prepared {
+        req,
+        cmd,
+        message,
+        _scratch: scratch,
+    })
+}
+
+impl Prepared<'_> {
+    /// Only spawn failure is an outer error. Even a failed checkout probe
+    /// after launch counts as an attempt.
+    pub(super) fn launch(self) -> Result<Attempt, ReviewError> {
+        let run = spawn_with_stdout_limit(self.cmd, MAX_STREAM as u64 + 1, self.req.timeout)?;
+        let cost = match self.req.slot {
+            Slot::Opus | Slot::Claude if !run.timed_out && run.stdout.len() <= MAX_STREAM => {
+                meter(&run.stdout)
+            }
+            _ => None,
+        };
+        let result = finish(self.req, self.message, run);
+        Ok(Attempt { result, cost })
+    }
+}
+
+// A failed verdict or process can still have a trusted terminal meter.
+// Truncated, ambiguous or malformed streams never earn a refund.
+fn meter(stdout: &[u8]) -> Option<f64> {
+    // A typed envelope rejects duplicate fields instead of trusting the
+    // last price. Only the result event must carry terminal metadata.
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(rename = "type")]
+        kind: String,
+        subtype: Option<String>,
+        is_error: Option<bool>,
+        total_cost_usd: Option<f64>,
+    }
+    let mut cost = None;
+    for line in std::str::from_utf8(stdout)
+        .ok()?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+    {
+        if !line.trim_start().starts_with('{') {
+            return None;
+        }
+        let event: Envelope = serde_json::from_str(line).ok()?;
+        match event.kind.as_str() {
+            "result" if cost.is_none() => {
+                let amount = event.total_cost_usd?;
+                let subtype = event.subtype?;
+                if subtype.is_empty()
+                    || event.is_error? == (subtype == "success")
+                    || amount < 0.0
+                    || !amount.is_finite()
+                {
+                    return None;
+                }
+                cost = Some(amount);
+            }
+            "system" | "rate_limit_event" => {}
+            "assistant" | "user" if cost.is_none() => {}
+            _ => return None,
+        }
+    }
+    cost
+}
+
+fn finish(
+    req: &Request<'_>,
+    message: PathBuf,
+    run: super::BoundedRun,
+) -> Result<ReviewerResult, ReviewError> {
     let verified = verify_checkout(req);
     if run.timed_out {
         return Err(ReviewError::Timeout);

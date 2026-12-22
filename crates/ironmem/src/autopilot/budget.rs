@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::autopilot::review::{structured::Slot, ReviewRefusal};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -32,6 +33,9 @@ pub struct SpendReservationRecord {
 /// One date's accumulated spend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BudgetLedgerEntry {
+    /// Already reflected in the daily total and counters, including holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    review_debits: Vec<ReviewDebit>,
     /// Dollar ceilings currently reserved (see [`SpendReservationRecord`]);
     /// their amounts are already inside `total_cost_usd`.
     #[serde(default)]
@@ -144,6 +148,16 @@ impl BudgetLedgerEntry {
             }
             if !ids.insert(record.id.as_str()) {
                 return Err(bad("a reservation id appears twice"));
+            }
+        }
+        let mut reviews = std::collections::HashSet::new();
+        for debit in &self.review_debits {
+            if debit.batch.is_empty()
+                || debit.batch.trim() != debit.batch
+                || !reviews.insert((&debit.batch, debit.index))
+                || debit.ceiling.is_some_and(|v| !v.is_finite() || v <= 0.0)
+            {
+                return Err(bad("invalid or duplicate review debit"));
             }
         }
         let mut dispatch_ids = std::collections::HashSet::new();
@@ -437,6 +451,228 @@ pub fn release_issue_spend_reservations(
     Ok(released)
 }
 
+/// Maximum spend per UTC day and per priced reviewer.
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewLimits {
+    pub daily_budget_usd: f64,
+    pub max_budget_usd: f64,
+    pub max_unpriced_reviews_per_day: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ReviewDebit {
+    batch: String,
+    index: usize,
+    /// None reserves one unpriced review instead.
+    ceiling: Option<f64>,
+    state: DebitState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum DebitState {
+    Held,
+    Started,
+    Settled,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ReviewAdmission {
+    Reserved,
+    Deferred(ReviewRefusal),
+}
+
+pub(super) enum ReviewCharge {
+    NotLaunched,
+    Launched(Option<f64>),
+}
+
+/// The entire batch is charged up front. These debits are deliberately
+/// separate from IC reservations: an IC takeover must never forgive a
+/// reviewer that may have run. Keep even settled identities until rollover.
+pub(super) fn reserve_reviews(
+    db: &Database,
+    date: &str,
+    id: &str,
+    slots: &[Slot],
+    limits: ReviewLimits,
+) -> Result<ReviewAdmission, MemoryError> {
+    validate_reservation(date, id)?;
+    if slots.is_empty()
+        || [limits.max_budget_usd, limits.daily_budget_usd]
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        return Err(MemoryError::Validation(
+            "expected reviewers and positive finite review budgets".into(),
+        ));
+    }
+    let (_, result) = transact_ledger(db, date, |entry| {
+        if entry.review_debits.iter().any(|d| d.batch == id) {
+            return (
+                false,
+                Err(MemoryError::Validation(
+                    "review batch already reserved".into(),
+                )),
+            );
+        }
+        if entry.total_cost_usd >= limits.daily_budget_usd {
+            return (
+                false,
+                Ok(ReviewAdmission::Deferred(
+                    ReviewRefusal::DailyBudgetExhausted,
+                )),
+            );
+        }
+        // Stage all counters locally. A refusal leaves even the first role unfunded.
+        let mut total = entry.total_cost_usd;
+        let mut count = entry.dispatch_count;
+        let mut unpriced = entry.unpriced_review_count;
+        let mut debits = Vec::new();
+        for (index, slot) in slots.iter().enumerate() {
+            let ceiling = match slot {
+                Slot::Claude | Slot::Opus => {
+                    let next = total + limits.max_budget_usd;
+                    if next > limits.daily_budget_usd || next <= total || count == u32::MAX {
+                        return (
+                            false,
+                            Ok(ReviewAdmission::Deferred(
+                                ReviewRefusal::DailyBudgetExhausted,
+                            )),
+                        );
+                    }
+                    total = next;
+                    count += 1;
+                    Some(limits.max_budget_usd)
+                }
+                Slot::Codex | Slot::Muse => {
+                    if unpriced >= limits.max_unpriced_reviews_per_day {
+                        return (
+                            false,
+                            Ok(ReviewAdmission::Deferred(
+                                ReviewRefusal::UnpricedReviewCapReached,
+                            )),
+                        );
+                    }
+                    unpriced += 1;
+                    None
+                }
+            };
+            debits.push(ReviewDebit {
+                batch: id.into(),
+                index,
+                ceiling,
+                state: DebitState::Held,
+            });
+        }
+        entry.total_cost_usd = total;
+        entry.dispatch_count = count;
+        entry.unpriced_review_count = unpriced;
+        entry.review_debits.extend(debits);
+        (true, Ok(ReviewAdmission::Reserved))
+    })?;
+    result
+}
+
+/// Claim once immediately before spawn. After this commit recovery must
+/// assume a full charge, even if the controller dies before reading stdout.
+pub(super) fn start_review(
+    db: &Database,
+    date: &str,
+    id: &str,
+    index: usize,
+) -> Result<(), MemoryError> {
+    validate_reservation(date, id)?;
+    let (_, started) = transact_ledger(db, date, |entry| {
+        let Some(debit) = entry
+            .review_debits
+            .iter_mut()
+            .find(|d| d.batch == id && d.index == index && d.state == DebitState::Held)
+        else {
+            return (false, false);
+        };
+        debit.state = DebitState::Started;
+        (true, true)
+    })?;
+    if !started {
+        return Err(MemoryError::Validation(
+            "review launch has no unused reservation".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn settle_review(
+    db: &Database,
+    date: &str,
+    id: &str,
+    index: usize,
+    charge: ReviewCharge,
+) -> Result<(), MemoryError> {
+    if let ReviewCharge::Launched(Some(amount)) = charge {
+        validate_amount(amount)?;
+    }
+    finish_reviews(db, date, id, Some((index, charge)))
+}
+
+/// Safe after a controller crash. In-flight or abandoned launches retain
+/// their full debit. Released slots can no longer be launched.
+pub fn release_unused_reviews(db: &Database, date: &str, id: &str) -> Result<(), MemoryError> {
+    finish_reviews(db, date, id, None)
+}
+
+fn finish_reviews(
+    db: &Database,
+    date: &str,
+    id: &str,
+    settlement: Option<(usize, ReviewCharge)>,
+) -> Result<(), MemoryError> {
+    validate_reservation(date, id)?;
+    let (_, result) = transact_ledger(db, date, |entry| {
+        let mut changed = false;
+        for debit in entry.review_debits.iter_mut().filter(|d| d.batch == id) {
+            let charge = match &settlement {
+                Some((idx, charge))
+                    if debit.index == *idx && debit.state == DebitState::Started =>
+                {
+                    charge
+                }
+                None if debit.state == DebitState::Held => &ReviewCharge::NotLaunched,
+                _ => continue,
+            };
+            match (debit.ceiling, charge) {
+                (_, ReviewCharge::Launched(None)) => {} // the original debit stands
+                (Some(cap), ReviewCharge::Launched(Some(cost))) => {
+                    // Never truncate an actual meter, even if it overran the cap.
+                    entry.total_cost_usd = (entry.total_cost_usd - cap).max(0.0) + cost;
+                }
+                (Some(cap), ReviewCharge::NotLaunched) if entry.dispatch_count > 0 => {
+                    entry.total_cost_usd = (entry.total_cost_usd - cap).max(0.0);
+                    entry.dispatch_count -= 1;
+                }
+                (None, ReviewCharge::NotLaunched) if entry.unpriced_review_count > 0 => {
+                    entry.unpriced_review_count -= 1;
+                }
+                _ => {
+                    return (
+                        false,
+                        Err(MemoryError::Validation("inconsistent review debit".into())),
+                    )
+                }
+            }
+            debit.state = DebitState::Settled;
+            changed = true;
+        }
+        if !entry.total_cost_usd.is_finite() {
+            return (
+                false,
+                Err(MemoryError::Validation("review charge overflow".into())),
+            );
+        }
+        (changed, Ok(()))
+    })?;
+    result
+}
+
 fn validate_amount(amount_usd: f64) -> Result<(), MemoryError> {
     if !amount_usd.is_finite() || amount_usd < 0.0 {
         return Err(MemoryError::Validation(
@@ -534,6 +770,7 @@ fn transact_ledger<T>(
                 entry
             }
             None => BudgetLedgerEntry {
+                review_debits: Vec::new(),
                 spend_reservations: Vec::new(),
                 reserved_unpriced_dispatch_ids: Vec::new(),
                 date: date.to_string(),
@@ -994,6 +1231,7 @@ mod tests {
         // Mutation guard for `||`: each counter alone must mark the total
         // a floor. An `&&` (or a dropped advice arm) stays red here.
         let mut entry = BudgetLedgerEntry {
+            review_debits: Vec::new(),
             spend_reservations: Vec::new(),
             reserved_unpriced_dispatch_ids: Vec::new(),
             date: "2026-09-03".to_string(),
@@ -1054,5 +1292,137 @@ mod tests {
         let entry = record_advice_call(&db, "2026-09-01", Some(0.5)).unwrap();
         assert!((entry.total_cost_usd - 2.0).abs() < 1e-9);
         assert_eq!(entry.unpriced_dispatch_count, 1, "old fields preserved");
+    }
+
+    const DAY: &str = "2026-09-03";
+    const LIMITS: ReviewLimits = ReviewLimits {
+        daily_budget_usd: 2.0,
+        max_budget_usd: 1.0,
+        max_unpriced_reviews_per_day: 1,
+    };
+
+    #[test]
+    fn review_batches_racing_for_either_limit_are_indivisible() {
+        for limits in [
+            ReviewLimits {
+                daily_budget_usd: 1.0,
+                max_unpriced_reviews_per_day: 4,
+                ..LIMITS
+            },
+            LIMITS,
+        ] {
+            let (_dir, path) = shared_db();
+            let results = race(&path, 4, move |t, db| {
+                reserve_reviews(
+                    db,
+                    DAY,
+                    &format!("round-{t}"),
+                    &[Slot::Opus, Slot::Muse],
+                    limits,
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| **r == ReviewAdmission::Reserved)
+                    .count(),
+                1
+            );
+            let e = get_daily_spend(&Database::open(&path).unwrap(), DAY)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (e.total_cost_usd, e.dispatch_count, e.unpriced_review_count),
+                (1.0, 1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn review_batch_needs_combined_headroom_and_valid_limits() {
+        let db = Database::open_in_memory().unwrap();
+        reserve_spend_if_within(&db, DAY, 0.5, 2.0, "o/r#1", "ic").unwrap();
+        let before = get_daily_spend(&db, DAY).unwrap();
+        assert_eq!(
+            reserve_reviews(&db, DAY, "deep", &[Slot::Opus, Slot::Claude], LIMITS).unwrap(),
+            ReviewAdmission::Deferred(ReviewRefusal::DailyBudgetExhausted)
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            for limits in [
+                ReviewLimits {
+                    daily_budget_usd: bad,
+                    ..LIMITS
+                },
+                ReviewLimits {
+                    max_budget_usd: bad,
+                    ..LIMITS
+                },
+            ] {
+                assert!(reserve_reviews(&db, DAY, "deep", &[Slot::Opus], limits).is_err());
+            }
+        }
+        assert_eq!(get_daily_spend(&db, DAY).unwrap(), before);
+    }
+
+    #[test]
+    fn review_debits_settle_once_and_cannot_launch_again() {
+        let db = Database::open_in_memory().unwrap();
+        let roles = [Slot::Opus, Slot::Claude];
+        assert_eq!(
+            reserve_reviews(&db, DAY, "deep", &roles, LIMITS).unwrap(),
+            ReviewAdmission::Reserved
+        );
+        assert!(reserve_reviews(&db, DAY, "deep", &roles, LIMITS).is_err());
+        start_review(&db, DAY, "deep", 0).unwrap();
+        assert!(start_review(&db, DAY, "deep", 0).is_err());
+        for bad in [-0.01, f64::NAN, f64::INFINITY] {
+            assert!(settle_review(&db, DAY, "deep", 0, ReviewCharge::Launched(Some(bad))).is_err());
+        }
+        assert_eq!(
+            get_daily_spend(&db, DAY).unwrap().unwrap().total_cost_usd,
+            2.0
+        );
+        for cost in [0.25, 0.25, 0.1] {
+            settle_review(&db, DAY, "deep", 0, ReviewCharge::Launched(Some(cost))).unwrap();
+        }
+        start_review(&db, DAY, "deep", 1).unwrap();
+        settle_review(&db, DAY, "deep", 1, ReviewCharge::Launched(None)).unwrap();
+        settle_review(&db, DAY, "deep", 1, ReviewCharge::NotLaunched).unwrap();
+        let e = get_daily_spend(&db, DAY).unwrap().unwrap();
+        assert_eq!((e.total_cost_usd, e.dispatch_count), (1.25, 2));
+        assert!(reserve_reviews(&db, DAY, "deep", &[Slot::Codex], LIMITS).is_err());
+        assert!(start_review(&db, DAY, "deep", 1).is_err());
+    }
+
+    #[test]
+    fn review_recovery_releases_only_unstarted_slots_after_controller_loss() {
+        let (_dir, path) = shared_db();
+        {
+            let db = Database::open(&path).unwrap();
+            reserve_reviews(&db, DAY, "lost", &[Slot::Opus, Slot::Muse], LIMITS).unwrap();
+            start_review(&db, DAY, "lost", 0).unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        for _ in 0..2 {
+            release_unused_reviews(&db, DAY, "lost").unwrap();
+        }
+        assert!(start_review(&db, DAY, "lost", 1).is_err());
+        assert!(reserve_reviews(&db, DAY, "lost", &[Slot::Opus, Slot::Muse], LIMITS).is_err());
+        let e = get_daily_spend(&db, DAY).unwrap().unwrap();
+        assert_eq!(
+            (e.total_cost_usd, e.dispatch_count, e.unpriced_review_count),
+            (1.0, 1, 0)
+        );
+        reserve_reviews(&db, DAY, "new", &[Slot::Opus, Slot::Codex], LIMITS).unwrap();
+        start_review(&db, DAY, "new", 0).unwrap();
+        settle_review(&db, DAY, "new", 0, ReviewCharge::NotLaunched).unwrap();
+        start_review(&db, DAY, "new", 1).unwrap();
+        settle_review(&db, DAY, "new", 1, ReviewCharge::Launched(None)).unwrap();
+        let e = get_daily_spend(&db, DAY).unwrap().unwrap();
+        assert_eq!(
+            (e.total_cost_usd, e.dispatch_count, e.unpriced_review_count),
+            (1.0, 1, 1)
+        );
     }
 }

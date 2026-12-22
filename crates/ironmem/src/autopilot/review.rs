@@ -131,6 +131,7 @@ use super::{
 };
 
 pub mod github;
+pub mod round;
 pub mod structured;
 
 /// The schema forced onto every Reviewer invocation via `--output-schema`.
