@@ -1,5 +1,13 @@
 use super::*;
 
+fn parse(
+    req: &Request<'_>,
+    stdout: &[u8],
+    last: Option<&str>,
+) -> Result<ReviewerResult, ReviewError> {
+    parse_evidence(req, stdout, last, meter(stdout))
+}
+
 fn request(slot: Slot) -> Request<'static> {
     Request {
         slot,
@@ -413,5 +421,16 @@ fn partially_identified_sessions_do_not_claim_one_model() {
                 UNREPORTED_MODEL
             );
         }
+    }
+}
+
+#[test]
+fn ambiguous_or_incomplete_terminal_meters_do_not_refund_a_launch() {
+    for line in [
+        r#"{"type":"result","total_cost_usd":0.0}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.9,"total_cost_usd":0.0}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":-1}"#,
+    ] {
+        assert_eq!(meter(line.as_bytes()), None, "{line}");
     }
 }

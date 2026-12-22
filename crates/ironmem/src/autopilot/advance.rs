@@ -1788,6 +1788,7 @@ mod tests {
                     follow_up: None,
                     total_cost_usd: None,
                     token_usage: None,
+                    timed_out: false,
                     process_success: true,
                 },
                 decision: review::MergeDecision::EligibleForMerge {
@@ -1821,6 +1822,7 @@ mod tests {
                     follow_up: None,
                     total_cost_usd: None,
                     token_usage: None,
+                    timed_out: false,
                     process_success: true,
                 },
                 decision: review::MergeDecision::HoldForHuman(
@@ -1901,6 +1903,7 @@ mod tests {
                     follow_up: None,
                     total_cost_usd: None,
                     token_usage: None,
+                    timed_out: false,
                     process_success: true,
                 },
             }
@@ -3639,6 +3642,7 @@ mod tests {
                 follow_up: None,
                 total_cost_usd: None,
                 token_usage: None,
+                timed_out: false,
                 process_success: true,
             },
         }
@@ -5273,6 +5277,7 @@ skipped: {:?}",
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: false,
         }
     }
@@ -5370,6 +5375,7 @@ skipped: {:?}",
                 follow_up: None,
                 total_cost_usd: None,
                 token_usage: None,
+                timed_out: false,
                 process_success: true,
             },
         );
@@ -5499,6 +5505,7 @@ skipped: {:?}",
                 follow_up: None,
                 total_cost_usd: None,
                 token_usage: None,
+                timed_out: false,
                 process_success: false,
             },
         );

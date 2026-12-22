@@ -1976,6 +1976,7 @@ mod tests {
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: true,
         }
     }
@@ -1988,6 +1989,7 @@ mod tests {
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: true,
         }
     }
@@ -2414,6 +2416,7 @@ mod tests {
                 follow_up: None,
                 total_cost_usd: None,
                 token_usage: None,
+                timed_out: false,
                 process_success: true,
             },
         );
@@ -2519,6 +2522,7 @@ mod tests {
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: false,
         };
         let script = || {
@@ -2564,6 +2568,7 @@ mod tests {
             follow_up: None,
             total_cost_usd: None,
             token_usage: None,
+            timed_out: false,
             process_success: false,
         };
         let script = || {
@@ -4163,6 +4168,7 @@ mod tests {
             reason: reason.map(str::to_string),
             follow_up: None,
             round: None,
+            timed_out: false,
             process_success: true,
             recorded_at: "2026-11-12T00:00:00+00:00".into(),
             write_seq: 0,
@@ -4306,6 +4312,7 @@ back in the queue.\n\n\
             reason: reason.map(str::to_string),
             follow_up: None,
             round: None,
+            timed_out: false,
             process_success: true,
             recorded_at: "2026-11-12T00:00:00+00:00".into(),
             write_seq: 0,
