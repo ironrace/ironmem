@@ -246,6 +246,16 @@ static UUID_SHAPE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// A relative Rust source location can clear the entropy threshold solely
+/// because the candidate spans multiple directories. Require a conventional
+/// root and lowercase names, never an absolute path or arbitrary slash-delimited
+/// token. The candidate can include sentence punctuation but stops before a
+/// line number's colon. Credential patterns have already run at this point.
+static RUST_SOURCE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:crates|src|tests|examples|benches)/(?:[a-z_][a-z_-]*/)*[a-z_][a-z_]*\.rs\.?$")
+        .unwrap()
+});
+
 /// Tokens common in benign gate output that would otherwise look
 /// "high-entropy" to a naive character-distribution check: plain hex (git
 /// SHAs, hashes), plain decimal runs, UUIDs, and plain identifier/config-key
@@ -257,6 +267,7 @@ fn is_low_signal_token(token: &str) -> bool {
         || token.chars().all(|c| c.is_ascii_digit())
         || UUID_SHAPE_RE.is_match(token)
         || is_single_case_identifier(token)
+        || RUST_SOURCE_PATH_RE.is_match(token)
 }
 
 /// A plain identifier/constant-name shape: only letters, digits, and
@@ -300,6 +311,34 @@ fn shannon_entropy_bits_per_char(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_locations_survive_the_entropy_scan() {
+        let reason = "In crates/ironmem/src/autopilot/advance.rs:1064, \
+                      review::unposted_follow_ups calls module::function. \
+                      See src/autopilot/process_tree.rs.";
+        assert_eq!(scrub_secrets(reason), (reason.into(), false));
+    }
+
+    #[test]
+    fn review_locations_do_not_exempt_credentials_or_home_paths() {
+        let file = "crates/ironmem/src/autopilot/advance.rs";
+        for secret in [
+            format!("/Users/alice/{file}"),
+            format!("/home/alice/{file}"),
+            "src/autopilot/aZ9vF8edpKg2wM7cR4qx.rs".into(),
+            "src/autopilot/ghp_abcdefghijklmnopqrst.rs".into(),
+            "Bearer abcdefghijklmnop".into(),
+            "API_KEY=hidden".into(),
+            "https://alice:hunter2@example.org".into(),
+        ] {
+            let (out, redacted) = scrub_secrets(&format!("{file}:1064 {secret}"));
+            assert!(redacted && out.starts_with(file), "{out}");
+            for sensitive in ["alice", "aZ9vF8", "abcdefghijklmnop", "hidden", "hunter2"] {
+                assert!(!out.contains(sensitive), "{out}");
+            }
+        }
+    }
 
     #[test]
     fn short_basic_credentials_are_scrubbed() {
