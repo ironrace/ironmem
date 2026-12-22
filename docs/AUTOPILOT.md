@@ -92,6 +92,9 @@ and the entire run, as the CLI does.
 
 ## Choose the implementation and review harnesses independently
 
+The [structured review slots](autopilot-structured-review.md) are under
+development and are unavailable from the live selector until #462.
+
 Claude remains the default implementation harness, and an omitted
 implementation model still resolves to `claude-sonnet-5`:
 
