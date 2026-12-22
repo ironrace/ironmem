@@ -1,0 +1,454 @@
+//! Shared preflight for the future review coordinator. No reviewer dispatch here.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::gh::{self, GhRunner};
+use super::tier::{self, Change, Selection, Tier};
+use super::worktree::{bounded_stderr, snapshot_git};
+use super::IssueRef;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Evidence is reusable only on equality of this entire identity.
+pub struct SnapshotKey {
+    pub repo: String,
+    pub issue: u64,
+    pub pr: u64,
+    pub base_branch: String,
+    pub base: String,
+    pub head: String,
+    pub merge_base: String,
+    pub requirements_sha256: String,
+    pub policy_version: u32,
+    pub minimum: Tier,
+}
+
+#[derive(Debug)]
+/// A resolved PR and its private object repository, removed on drop.
+pub struct Snapshot {
+    key: SnapshotKey,
+    objects: Checkout,
+    requirements: String,
+    selection: Selection,
+}
+
+#[derive(Debug, thiserror::Error)]
+/// Do not dispatch or reuse evidence when preflight fails.
+pub enum Incomplete {
+    #[error("missing or unreadable {0}")]
+    Input(&'static str),
+    #[error("GitHub snapshot: {0}")]
+    GitHub(String),
+    #[error("{0}")]
+    Git(String),
+    #[error("symlink {0:?} must resolve inside the checkout")]
+    UnsafeLink(String),
+    #[error("empty diff")]
+    EmptyDiff,
+    #[error("unreadable diff")]
+    Diff,
+    #[error("snapshot I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pr {
+    base_ref_name: String,
+    base_ref: BaseRef,
+    head_ref_oid: String,
+}
+#[derive(Deserialize)]
+struct Requirements {
+    title: String,
+    body: String,
+}
+
+fn oid(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Deserialize)]
+struct BaseRef {
+    target: Target,
+}
+#[derive(Deserialize)]
+struct Target {
+    oid: String,
+}
+#[derive(Deserialize)]
+struct Response {
+    data: Data,
+    errors: Option<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct Data {
+    repository: Repository,
+}
+#[derive(Deserialize)]
+struct Repository {
+    #[serde(rename = "pullRequest")]
+    pr: Pr,
+    issue: Requirements,
+}
+
+fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, Incomplete> {
+    let out = gh::review_snapshot_argv(&issue.repo, pr, issue.number)
+        .and_then(|args| gh.run(&args))
+        .map_err(|e| Incomplete::GitHub(bounded_stderr(e.to_string().as_bytes())))?;
+    if !out.success {
+        return Err(Incomplete::GitHub(format!(
+            "exit {:?}: {}",
+            out.code,
+            bounded_stderr(out.stderr.as_bytes())
+        )));
+    }
+    let response: Response = serde_json::from_str(&out.stdout).map_err(|e| {
+        Incomplete::GitHub(format!("invalid response at {}:{}", e.line(), e.column()))
+    })?;
+    if response.errors.is_some() {
+        return Err(Incomplete::GitHub("partial GraphQL response".into()));
+    }
+    Ok(response.data.repository)
+}
+
+impl Snapshot {
+    /// Identity of the exact evidence reviewed.
+    pub fn key(&self) -> &SnapshotKey {
+        &self.key
+    }
+    /// Title and body used for the requirements digest.
+    pub fn requirements(&self) -> &str {
+        &self.requirements
+    }
+    /// Initial tier and recorded reasons before reviewer escalation.
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// Read live PR and issue metadata once. Both commits must exist in the local source repository. Any missing evidence fails preflight.
+    pub fn resolve(
+        gh: &mut dyn GhRunner,
+        source: &Path,
+        issue: &IssueRef,
+        pr: u64,
+        minimum: Tier,
+    ) -> Result<Self, Incomplete> {
+        let Repository {
+            pr: meta,
+            issue: req,
+        } = read(gh, issue, pr)?;
+        if !oid(&meta.base_ref.target.oid)
+            || !oid(&meta.head_ref_oid)
+            || meta.base_ref_name.trim().is_empty()
+        {
+            return Err(Incomplete::Input("PR refs"));
+        }
+
+        if req.title.trim().is_empty() {
+            return Err(Incomplete::Input("issue title"));
+        }
+        let requirements = format!("{}\n\n{}", req.title, req.body);
+
+        let base = meta.base_ref.target.oid;
+        let head = meta.head_ref_oid;
+        // Inspect an empty index and working tree, so neither stale local
+        // attributes nor PR-controlled diff drivers can hide changed lines.
+        let source = Checkout::copy_objects(&source.canonicalize()?, &head, &base)?;
+        let merge_base = git(source.path(), &["merge-base", "--all", &base, &head])?
+            .trim()
+            .to_owned();
+        if !oid(&merge_base) {
+            return Err(Incomplete::Input("unique merge base"));
+        }
+        let diff = git(
+            source.path(),
+            &[
+                "diff",
+                "--raw",
+                "-z",
+                "--patch",
+                "-U0",
+                "--find-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                &merge_base,
+                &head,
+                "--",
+            ],
+        )?;
+        let mut changes = parse(&diff)?;
+        // Even partial renames can move sensitive lines outside the hunks.
+        // Over the broad-impact limit, Deep is already mandatory. Avoid
+        // spawning a git process per rename on large repository moves.
+        if changes.len() <= tier::THOROUGH_MAX_FILES {
+            for change in changes.iter_mut().filter(|c| c.paths.len() == 2) {
+                if !change.gitlink && !change.binary {
+                    let blob = git(
+                        source.path(),
+                        &["cat-file", "blob", &format!("{head}:{}", change.paths[1])],
+                    )?;
+                    change.binary = blob.contains(['\0', '�']);
+                    change.sensitive_context = tier::sensitive(&blob);
+                }
+            }
+        }
+        let selection = tier::select(&changes, &requirements, minimum);
+        let key = SnapshotKey {
+            repo: issue.repo.clone(),
+            issue: issue.number,
+            pr,
+            base_branch: meta.base_ref_name,
+            base,
+            head,
+            merge_base,
+            requirements_sha256: format!("{:x}", Sha256::digest(requirements.as_bytes())),
+            policy_version: tier::POLICY_VERSION,
+            minimum,
+        };
+        Ok(Self {
+            key,
+            objects: source,
+            requirements,
+            selection,
+        })
+    }
+
+    /// A new object store and refs per invocation. No linked worktree, shared
+    /// index, copied repo configuration, remotes or template hooks.
+    pub fn checkout(&self) -> Result<Checkout, Incomplete> {
+        let checkout = Checkout::copy_objects(self.objects.path(), &self.key.head, &self.key.base)?;
+        let dir = checkout.path();
+        git(
+            dir,
+            &[
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-recurse-submodules",
+                &self.key.head,
+            ],
+        )?;
+        // A reviewer opening an absolute symlink could mutate the source tree.
+        let root = dir.canonicalize()?;
+        let index = git(dir, &["ls-files", "--stage", "-z"])?;
+        for record in index.split_terminator('\0') {
+            let (mode, name) = record
+                .split_once('\t')
+                .ok_or(Incomplete::Input("index record"))?;
+            if mode.starts_with("120000 ") {
+                if name.contains('�') {
+                    return Err(Incomplete::Input("symlink name"));
+                }
+                let link = root.join(name);
+                if !link.read_link().is_ok_and(|target| target.is_relative())
+                    || !link
+                        .canonicalize()
+                        .is_ok_and(|target| target.starts_with(&root))
+                {
+                    return Err(Incomplete::UnsafeLink(name.into()));
+                }
+            }
+        }
+        Ok(checkout)
+    }
+}
+
+/// Keep this guard alive for the whole reviewer or check invocation.
+#[derive(Debug)]
+pub struct Checkout(PathBuf);
+impl Checkout {
+    fn copy_objects(source: &Path, head: &str, base: &str) -> Result<Self, Incomplete> {
+        let root = std::env::temp_dir().join(format!("ironmem-review-{}", Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root)?;
+        let checkout = Checkout(root);
+        let dir = checkout.path();
+        git(
+            dir,
+            &["init", "--quiet", "--template=", "--object-format=sha1"],
+        )?;
+        git(dir, &["config", "core.hooksPath", "/dev/null"])?;
+        let source = source.to_str().ok_or(Incomplete::Input("source path"))?;
+        git(
+            dir,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-auto-maintenance",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                source,
+                head,
+                base,
+            ],
+        )?;
+        if dir.join(".git/shallow").exists() {
+            return Err(Incomplete::Input("complete history"));
+        }
+        Ok(checkout)
+    }
+
+    /// Root of the detached copy. Valid only for this guard's lifetime.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        for attempt in 0..3 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if attempt == 2 => {
+                    tracing::warn!(%error,path=%self.0.display(),"could not remove private review checkout")
+                }
+                Err(_) => {
+                    #[cfg(unix)]
+                    repair_dirs(&self.0);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+// Only repair directory permissions, never files or symlink targets.
+#[cfg(unix)]
+fn repair_dirs(path: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let Ok(dir) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = dir.set_permissions(fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = path.read_dir() {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
+                repair_dirs(&entry.path());
+            }
+        }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, Incomplete> {
+    let mut cmd = Command::new(crate::launcher::cached_launcher("git"));
+    // No inherited GIT_DIR, alternate index, config injection or user hooks.
+    cmd.current_dir(dir).env_clear();
+    crate::git_env::scrub_git_environment(&mut cmd);
+    for key in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    // File transport only. Ignore system attributes and replace refs and
+    // never fetch missing objects from an implementation remote.
+    cmd.env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+    snapshot_git(cmd, dir, args)
+        .map_err(|e| Incomplete::Git(bounded_stderr(e.to_string().as_bytes())))
+}
+
+/// Raw NUL-separated names are authoritative, even for renames and
+/// embedded newlines. Git emits two patches (delete and add) for a type change.
+fn parse(diff: &str) -> Result<Vec<Change>, Incomplete> {
+    if diff.is_empty() {
+        return Err(Incomplete::EmptyDiff);
+    }
+    let (raw, patch) = diff.split_once("\0\0").ok_or(Incomplete::Diff)?;
+    let mut fields = raw.split('\0');
+    let mut changes = Vec::new();
+    let mut line_count = 0;
+    while let Some(header) = fields.next() {
+        if changes.len() >= 10_000 {
+            return Err(Incomplete::Input("diff exceeds 10000 files"));
+        }
+        let fields_header: Vec<_> = header
+            .strip_prefix(':')
+            .ok_or(Incomplete::Diff)?
+            .split_ascii_whitespace()
+            .collect();
+        let [old, new, _, _, status] = fields_header[..] else {
+            return Err(Incomplete::Diff);
+        };
+        let mut paths = vec![fields.next().ok_or(Incomplete::Diff)?.to_owned()];
+        if status.starts_with(['R', 'C']) {
+            paths.push(fields.next().ok_or(Incomplete::Diff)?.to_owned());
+        }
+        if paths.iter().any(String::is_empty) {
+            return Err(Incomplete::Diff);
+        }
+        changes.push(Change {
+            type_change: status == "T",
+            binary: paths.iter().any(|p| p.contains('�')),
+            paths,
+            gitlink: new == "160000",
+            unusual_mode: [old, new]
+                .iter()
+                .any(|m| !matches!(*m, "100644" | "000000")),
+            exact_rename: status == "R100",
+            new_file: status == "A",
+            ..Default::default()
+        });
+    }
+    let mut patches = patch
+        .strip_prefix("diff --git ")
+        .ok_or(Incomplete::Diff)?
+        .split("\ndiff --git ");
+    for c in &mut changes {
+        for _ in 0..if c.type_change { 2 } else { 1 } {
+            let mut in_hunk = false;
+            let patch = patches.next().ok_or(Incomplete::Diff)?;
+            c.binary |= patch.contains('�');
+            for line in patch.lines() {
+                line_count += 1;
+                if line_count > 250_000 {
+                    return Err(Incomplete::Input("diff exceeds 250000 patch lines"));
+                }
+                if line.starts_with("@@ ") {
+                    in_hunk = true;
+                    c.sensitive_context |= tier::sensitive(line);
+                } else if !in_hunk {
+                    c.binary |= line.starts_with("Binary files ");
+                } else if let Some(s) = line.strip_prefix('+') {
+                    c.added.push(s.into());
+                } else if let Some(s) = line.strip_prefix('-') {
+                    c.removed.push(s.into());
+                }
+            }
+        }
+    }
+    if patches.next().is_some() {
+        return Err(Incomplete::Diff);
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests;

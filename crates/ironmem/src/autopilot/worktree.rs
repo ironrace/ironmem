@@ -721,11 +721,45 @@ impl From<GitRunFailure> for MemoryError {
 /// returned at the deadline all the same, but the thread reading that pipe,
 /// and the pipe itself, stay alive until the process exits.
 fn run_git_output_within(
-    mut command: Command,
+    command: Command,
     cwd: &Path,
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Result<GitOutput, GitRunFailure> {
+    capture_git(command, cwd, args, timeout, None)
+}
+
+/// Snapshot patches must preserve whitespace and must never be truncated.
+/// Keep the existing worktree callers' trimming and output policy unchanged.
+pub(super) fn snapshot_git(
+    command: Command,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<String, MemoryError> {
+    let timeout = if args[0] == "checkout" {
+        GIT_CHECKOUT_TIMEOUT
+    } else {
+        GIT_TIMEOUT
+    };
+    let out = capture_git(command, cwd, args, timeout, Some(16 * 1024 * 1024))
+        .map_err(MemoryError::from)?;
+    match out.code {
+        Some(0) => Ok(out.stdout),
+        Some(1) if args[0] == "merge-base" => {
+            Err(MemoryError::Validation("no common ancestor".into()))
+        }
+        _ => Err(out.failure(cwd, args)),
+    }
+}
+
+fn capture_git(
+    mut command: Command,
+    cwd: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+    limit: Option<u64>,
+) -> Result<GitOutput, GitRunFailure> {
+    use std::io::Read;
     use std::process::Stdio;
     let label = || format!("git {} in {}", args.join(" "), cwd.display());
     command
@@ -745,8 +779,9 @@ fn run_git_output_within(
             args.join(" ")
         )))
     })?;
-    let stdout = super::dispatch::drain(child.stdout.take());
-    let stderr = super::dispatch::drain(child.stderr.take());
+    let cap = limit.map_or(u64::MAX, |n| n + 1);
+    let stdout = super::dispatch::drain(child.stdout.take().map(|p| p.take(cap)));
+    let stderr = super::dispatch::drain(child.stderr.take().map(|p| p.take(cap)));
     let deadline = std::time::Instant::now() + timeout;
     let mut poll = std::time::Duration::from_millis(1);
     loop {
@@ -798,6 +833,15 @@ fn run_git_output_within(
                     label()
                 )))
             })?;
+        if let Some(n) = limit {
+            if bytes.len() as u64 > n {
+                return Err(GitRunFailure::Failed(MemoryError::Validation(format!(
+                    "git {} {name} exceeded {n} bytes",
+                    args[0]
+                ))));
+            }
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
         Ok(String::from_utf8_lossy(&bytes).trim().to_string())
     };
     Ok(GitOutput {

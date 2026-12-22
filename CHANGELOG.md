@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Autopilot review snapshots (#456).** The library now pins review
+  evidence to the full PR and its requirements, prepares private checkouts
+  and records review tier decisions. Live review and merge behavior is
+  unchanged.
+
 - **Hosted Codex GitHub reviews for Autopilot (#454).** Select
   `--reviewer codex-github` with `review` or `advance` to read the live PR's
   trusted Codex code review. Autopilot may post one `@codex review` comment

@@ -1450,6 +1450,77 @@ stops arming fixes and holds the PR for a person instead.
 
 There is no "rethink" dispatch: the hold hands the approach to a person.
 
+## Review snapshot policy v1 (library only)
+
+The shared preflight for #455 is available in `autopilot::snapshot`.
+The live review, advance and merge commands remain unchanged until the
+coordinator lands. Review depth grants no merge authority.
+
+`Snapshot::resolve` reads the live base branch tip, PR head and issue title
+and body in one GitHub GraphQL query. Resolve again before acting on
+evidence. Reuse it only on exact equality of the whole `SnapshotKey`.
+This includes the repo, issue and PR numbers, base branch, base and head
+commits, unique merge base, SHA-256 of the requirements, policy version
+and minimum tier. Both commits must exist in the local source. Missing
+objects, ambiguous ancestry, unreadable inputs and an empty diff yield
+`Incomplete`. Stop before dispatch in those cases.
+
+Each Git call has a five-minute deadline (30 minutes for checkout) and a
+16 MiB cap per output stream. Preflight refuses diffs over 10,000 files
+or 250,000 patch lines, including headers. It never tiers a truncated diff.
+
+Call `Snapshot::checkout` separately for each reviewer and each check. Keep
+the guard alive until all descendants exit. Each copy has detached HEAD at
+the pinned commit, private objects and refs, disabled hooks and no remote.
+This copies history for each invocation. Budget disk space accordingly.
+Submodules remain uninitialized and Git LFS pointers remain pointers. Hold
+if verification requires their external content. Checkout rejects absolute
+links, dangling links and links resolving outside the copy. The error names
+the offending link. Reviewers and checks
+still need separate process restrictions, including protection from
+repository-supplied instructions, configuration and hooks. Dropping the guard
+attempts removal on success and error. A forced kill, concurrent writes or
+a filesystem error can leave a temporary directory. Persistent removal
+failures during drop log the directory path.
+
+The selector uses the entire merge-base-to-head diff. It checks both
+names of a rename, modes, hunk headers and added and removed lines. Size
+counts a rename as one file and a replacement as both removed and added
+lines. Byte limits count changed line content, excluding line terminators.
+The highest tier wins.
+
+- **Standard** requires one file with at most 50 changed lines and 8 KiB of
+  changed content. Candidates are Markdown, reStructuredText or AsciiDoc
+  outside test and instruction paths, or a new nonempty test without
+  weakening markers. A test can qualify in a `test/`, `tests/` or
+  `__tests__/` directory if it is Rust or named `test_*.py`. Other
+  recognized test names are `*_test.go`, `*_test.py`, `*.test.js`,
+  `*.test.ts`, `*.spec.js` and `*.spec.ts`. Only documentation-to-documentation
+  renames qualify by path alone. A byte-identical runtime rename may
+  enable execution, for example by moving a file to `build.rs`.
+- **Thorough** covers two or more files, over 50 changed lines or 8 KiB,
+  runtime or ambiguous changes, recognized manifests and locks, hidden
+  paths, instruction files such as `AGENTS.md`, agent, prompt, command,
+  skill and fixture directories, existing test changes, potential test
+  weakening, unusual modes, symlinks and submodules. Issue requirements
+  containing `runtime`, `behavior change`, `weaken`, `remove assertion`,
+  `disable test`, `manifest`, `lockfile` or `interacting` also set this floor.
+- **Deep** covers more than 20 files, 500 changed lines or 256 KiB,
+  binary or non-UTF-8 patches and sensitive markers in either path, changed
+  text, hunk context, moved content or issue requirements. These include
+  authentication, billing, permissions, personal data, migrations,
+  concurrency and sensitive configuration such as `.env` and
+  `.github/workflows/`.
+
+The complete path, weakening and sensitive marker lists are in
+`crates/ironmem/src/autopilot/tier.rs`. The case-insensitive checks can
+overclassify benign text and miss project-specific names. The minimum
+tier is a library argument to `Snapshot::resolve`. There is no CLI option
+for it. Reviewer risk raises the floor to Deep for security and Thorough
+for dependency bumps, logic, protocol or public API changes. Other risk
+classes leave the selected tier intact. Bump the policy version when
+changing these rules.
+
 ## The auto-merge envelope
 
 A PR auto-merges only when every one of these holds:

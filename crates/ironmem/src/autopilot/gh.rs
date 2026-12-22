@@ -368,6 +368,41 @@ pub fn comment_on_pr(
 pub const PR_VIEW_FIELDS: &str =
     "state,isDraft,mergeable,mergeStateStatus,baseRefName,headRefName,headRefOid,reviewDecision,url";
 
+/// One read for both sides of the PR and its issue. baseRefOid can lag
+/// behind a branch advance, so ask for the live target of the named ref.
+pub(super) fn review_snapshot_argv(
+    repo: &str,
+    pr: u64,
+    issue: u64,
+) -> Result<Vec<String>, MemoryError> {
+    super::validate_repo(repo)?;
+    let parts: Vec<_> = repo.split('/').collect();
+    let (host, owner, name) = match parts.as_slice() {
+        [owner, name] => (None, *owner, *name),
+        [host, owner, name] => (Some(*host), *owner, *name),
+        _ => return Err(MemoryError::Validation("expected [host/]owner/repo".into())),
+    };
+    const QUERY: &str = "query($owner:String!, $name:String!, $pr:Int!, $issue:Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$pr) { baseRefName baseRef { target { oid } } headRefOid } issue(number:$issue) { title body } } }";
+    let mut args = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={QUERY}"),
+        "-f".into(),
+        format!("owner={owner}"),
+        "-f".into(),
+        format!("name={name}"),
+        "-F".into(),
+        format!("pr={pr}"),
+        "-F".into(),
+        format!("issue={issue}"),
+    ];
+    if let Some(host) = host {
+        args.extend(["--hostname".into(), host.into()]);
+    }
+    Ok(args)
+}
+
 /// `gh pr view N --repo R --json <PR_VIEW_FIELDS>`.
 pub fn pr_view_argv(repo: &str, pr_number: u64) -> Vec<String> {
     vec![
