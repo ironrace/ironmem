@@ -25,9 +25,9 @@
 //! - A **bare JSON array**. No wrapper object.
 //! - Every row carries `name`, `sessionId`, `cwd`, `kind` and `startedAt`.
 //! - `kind` is `"background"` or `"interactive"`.
-//! - The liveness-ish field is spelled **`state`** on background rows and
-//!   **`status`** on interactive ones. Neither is read here; both are
-//!   accepted so a captured snapshot shows what was there.
+//! - We saw `state` on background rows and `status` on interactive ones.
+//!   Claude Code 2.1.352 also returned both on a background row (#453).
+//!   Neither field affects liveness.
 //! - Background rows' `name` is a human sentence ("Fix the approval bug"),
 //!   not a slug — which is why [`super::supervise::IC_SESSION_PREFIX`] is a
 //!   sound way to tell Autopilot's sessions from the human's own.
@@ -212,13 +212,8 @@ pub struct AgentEntry {
     /// [`super::dispatch::ic_name`]'s `ic-<owner>-<repo>-<number>` slug,
     /// which is what makes a session addressable back to an issue.
     pub name: String,
-    /// Whichever of the registry's two liveness-ish fields this row carried:
-    /// `status` on an interactive session, `state` on a background one, and
-    /// neither on the `-p` sessions every IC is (measured, rungs 4 and 7).
-    ///
-    /// **Never** read as a liveness or progress signal — see the module doc.
-    /// It is captured only so a snapshot shows what the registry actually
-    /// said.
+    /// Diagnostic only. Prefer `status`, falling back to `state` when
+    /// `status` is missing or null. Liveness depends only on the name.
     pub status: Option<String>,
 }
 
@@ -232,10 +227,9 @@ pub struct AgentEntry {
 #[derive(Debug, Deserialize)]
 struct RawAgent {
     name: String,
-    /// `state` is the background-session spelling of the same idea; aliased
-    /// rather than added as a second field because nothing reads either one,
-    /// and two unread fields would only invite someone to start.
-    #[serde(default, alias = "state")]
+    // Both keys can occur on one row. A serde alias treats that as a
+    // duplicate field and rejects the entire registry (#453).
+    state: Option<String>,
     status: Option<String>,
 }
 
@@ -275,7 +269,7 @@ pub fn parse_agents(stdout: &str) -> Result<Vec<AgentEntry>, String> {
         .into_iter()
         .map(|a| AgentEntry {
             name: a.name,
-            status: a.status,
+            status: a.status.or(a.state),
         })
         .collect())
 }
@@ -1082,6 +1076,23 @@ mod tests {
         assert!(parse_agents("   ").is_err());
         assert!(parse_agents("not json at all").is_err());
         assert!(parse_agents(r#"{"unexpected":"envelope"}"#).is_err());
+    }
+
+    #[test]
+    fn background_row_with_state_and_status_keeps_the_whole_registry_readable() {
+        let agents = parse_agents(
+            r#"[
+                {"kind":"background","name":"running","state":"blocked"},
+                {"kind":"interactive","name":"chat","status":"busy"},
+                {"kind":"background","name":"finished","state":"done","status":"idle"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(agents[2].status.as_deref(), Some("idle"));
+        let snap = RegistrySnapshot::Available(agents);
+        assert_eq!(snap.names(), ["running", "chat", "finished"]);
+        assert_eq!(snap.liveness("finished"), Liveness::Alive);
+        assert_eq!(snap.liveness("absent"), Liveness::NotListed);
     }
 
     #[test]
