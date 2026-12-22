@@ -3,10 +3,10 @@ use serde::{Deserialize, Serialize};
 
 use super::review::RiskClass;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Minimum review depth, ordered from least to most demanding.
 pub enum Tier {
-    #[default]
     Standard,
     Thorough,
     Deep,
@@ -14,21 +14,37 @@ pub enum Tier {
 
 /// Version covers fixed thresholds, path conventions and content rules.
 pub const POLICY_VERSION: u32 = 1;
+pub(super) const THOROUGH_MAX_FILES: usize = 20;
+const THOROUGH_MAX_LINES: usize = 500;
+const THOROUGH_MAX_BYTES: usize = 256 * 1024;
+const STANDARD_MAX_LINES: usize = 50;
+const STANDARD_MAX_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One rule and the changed paths responsible for it.
 pub struct Trigger {
     pub tier: Tier,
     pub rule: String,
     pub paths: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Monotone review depth with all contributing reasons.
 pub struct Selection {
-    pub tier: Tier,
-    pub triggers: Vec<Trigger>,
+    tier: Tier,
+    triggers: Vec<Trigger>,
 }
 
 impl Selection {
+    /// Highest applicable review floor.
+    pub fn tier(&self) -> Tier {
+        self.tier
+    }
+    /// All observed rules, including reasons for earlier tiers.
+    pub fn triggers(&self) -> &[Trigger] {
+        &self.triggers
+    }
+
     fn record(&mut self, tier: Tier, rule: &str, paths: &[String]) {
         self.tier = self.tier.max(tier);
         self.triggers.push(Trigger {
@@ -56,8 +72,11 @@ impl Selection {
 
 #[derive(Default, Debug)]
 pub(super) struct Change {
+    pub type_change: bool,
+    pub sensitive_context: bool,
     pub paths: Vec<String>,
     pub unusual_mode: bool,
+    pub gitlink: bool,
     pub binary: bool,
     pub exact_rename: bool,
     pub new_file: bool,
@@ -65,10 +84,56 @@ pub(super) struct Change {
     pub removed: Vec<String>,
 }
 
-fn sensitive(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
+pub(super) fn sensitive(value: &str) -> bool {
+    // Keep authService and userAuth visible without matching "author".
+    let plain = value.to_ascii_lowercase();
+    let mut lower = String::with_capacity(value.len());
+    let mut previous_lower = false;
+    for ch in value.chars() {
+        if previous_lower && ch.is_ascii_uppercase() {
+            lower.push('_');
+        }
+        lower.push(ch.to_ascii_lowercase());
+        previous_lower = ch.is_ascii_lowercase();
+    }
     [
-        "auth",
+        "authentication",
+        "authoriz",
+        "authoris",
+        "authentic",
+        "authz",
+        "authn",
+        "refund",
+        "subscription",
+        "pricing",
+        "price",
+        "charge",
+        "checkout",
+        "schema.sql",
+        "schema.prisma",
+        "alembic/",
+        "alter table",
+        "create table",
+        "drop table",
+        "transaction",
+        "spawn(",
+        ".lock(",
+        "async ",
+        "channel(",
+        "unsafe ",
+        "chmod",
+        "sudo ",
+        "hmac",
+        "signature",
+        "crypto",
+        "privilege",
+        "codeowners",
+        "admin",
+        "role_",
+        "roles/",
+        "migrations/",
+        "tokio::",
+        "sso/",
         "billing",
         "invoice",
         "payment",
@@ -83,7 +148,6 @@ fn sensitive(value: &str) -> bool {
         "sign-in",
         "sign in",
         "acl.",
-        "ssn",
         "medical",
         "health_data",
         "customer data",
@@ -105,7 +169,9 @@ fn sensitive(value: &str) -> bool {
         "credential",
         "password",
         "secret",
-        "token",
+        "access_token",
+        "refresh_token",
+        "bearer ",
         "private key",
         "private_key",
         "security",
@@ -117,7 +183,9 @@ fn sensitive(value: &str) -> bool {
         "migration",
         "migrate",
         "concurren",
-        "thread",
+        "thread::",
+        "threading",
+        "std::thread",
         "mutex",
         "semaphore",
         "rwlock",
@@ -146,7 +214,25 @@ fn sensitive(value: &str) -> bool {
         "/.ssh/",
     ]
     .iter()
-    .any(|word| lower.contains(word))
+    .any(|word| plain.contains(word) || lower.contains(word))
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|s| {
+            matches!(
+                s,
+                "auth"
+                    | "ssn"
+                    | "thread"
+                    | "token"
+                    | "tokens"
+                    | "roles"
+                    | "threads"
+                    | "role"
+                    | "async"
+                    | "channel"
+                    | "spawn"
+                    | "ddl"
+                    | "jwt"
+            )
+        })
 }
 
 fn special(path: &str) -> bool {
@@ -170,7 +256,34 @@ fn special(path: &str) -> bool {
             | "pnpm-lock.yaml"
             | "copilot-instructions.md"
             | "manifest.json"
-    ) || name.ends_with(".lock")
+            | "composer.json"
+            | "build.gradle"
+            | "gemfile"
+            | "setup.py"
+            | "npm-shrinkwrap.json"
+            | "cmakelists.txt"
+            | "conftest.py"
+            | "__init__.py"
+    ) || (name.ends_with(".md")
+        && (name.starts_with("agents.") || name.starts_with("claude.") || name.contains("prompt")))
+        || (name.ends_with(".txt")
+            && (name.starts_with("requirements") || name.starts_with("constraints")))
+        || path.split('/').any(|p| {
+            matches!(
+                p,
+                "prompts"
+                    | "prompt"
+                    | "commands"
+                    | "agents"
+                    | "skills"
+                    | "fixtures"
+                    | "snapshots"
+                    | "__snapshots__"
+                    | "goldens"
+                    | "golden"
+            )
+        })
+        || name.ends_with(".lock")
         || name.contains("lockfile")
         || name.contains("-lock.")
         || name.ends_with(".lockb")
@@ -180,10 +293,7 @@ fn special(path: &str) -> bool {
 }
 
 fn docs(p: &str) -> bool {
-    p.ends_with(".md")
-        || p.ends_with(".rst")
-        || p.ends_with(".adoc")
-        || (p.starts_with("docs/") && p.ends_with(".txt"))
+    p.ends_with(".md") || p.ends_with(".rst") || p.ends_with(".adoc")
 }
 fn test(p: &str) -> bool {
     let name = p.rsplit('/').next().unwrap_or(p);
@@ -203,6 +313,10 @@ pub(super) fn select(changes: &[Change], requirements: &str, minimum: Tier) -> S
         tier: Standard,
         triggers: Vec::new(),
     };
+    if changes.is_empty() || changes.iter().any(|c| c.paths.is_empty()) {
+        result.record(Deep, "incomplete change evidence", &[]);
+        return result;
+    }
     if sensitive(requirements) {
         result.record(Deep, "sensitive requirements", &[]);
     }
@@ -223,39 +337,68 @@ pub(super) fn select(changes: &[Change], requirements: &str, minimum: Tier) -> S
         result.record(Thorough, "behavioral requirements", &[]);
     }
     let mut lines = 0;
+    let mut bytes = 0;
     for c in changes {
         let paths = &c.paths;
         lines += c.added.len() + c.removed.len();
+        bytes += c
+            .added
+            .iter()
+            .chain(&c.removed)
+            .map(String::len)
+            .sum::<usize>();
         let names: Vec<_> = paths.iter().map(|p| p.to_ascii_lowercase()).collect();
-        if names.iter().any(|p| sensitive(p)) {
+        if paths.iter().any(|p| sensitive(p)) {
             result.record(Deep, "sensitive path", paths);
+        }
+        if c.sensitive_context {
+            result.record(Deep, "sensitive hunk context or moved content", paths);
         }
         if c.added.iter().chain(&c.removed).any(|line| sensitive(line)) {
             result.record(Deep, "sensitive changed lines", paths);
         }
         if c.binary {
-            result.record(Deep, "binary hides changed lines", paths);
+            result.record(Deep, "binary or non-UTF-8 evidence", paths);
         }
         if c.unusual_mode {
             result.record(Thorough, "nonregular mode", paths);
         }
         if names.iter().any(|p| special(p)) {
             result.record(Thorough, "manifest or instructions", paths);
-        } else if names.iter().all(|p| docs(p)) {
+        } else if names.iter().all(|p| docs(p) && !test(p)) {
             result.record(Standard, "documentation", paths);
         } else if names.iter().all(|p| test(p)) {
-            // Deletions include replacement of a strong assertion with a weaker one.
-            let weakening = !c.new_file
+            // Changes to existing tests can weaken assertions or disable discovery.
+            let test_source = names.iter().all(|p| {
+                let name = p.rsplit('/').next().unwrap_or(p);
+                (p.split('/')
+                    .any(|c| matches!(c, "tests" | "test" | "__tests__"))
+                    && (name.ends_with(".rs")
+                        || name.starts_with("test_") && name.ends_with(".py")))
+                    || name.ends_with("_test.go")
+                    || name.ends_with("_test.py")
+                    || [".test.js", ".test.ts", ".spec.js", ".spec.ts"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            });
+            let weakening = !test_source
+                || !c.new_file
                 || c.added.is_empty()
                 || !c.removed.is_empty()
                 || c.added.iter().any(|s| {
                     let line = s.to_ascii_lowercase();
                     [
+                        "fit(",
+                        "fdescribe(",
+                        "xit(",
+                        "xdescribe(",
+                        ".only",
+                        "pytest_collection",
+                        "filterwarnings",
                         "skip",
                         "ignore",
                         "xfail",
                         "disabled",
-                        ".only(",
                         "todo!",
                         "return",
                         "allow_failure",
@@ -270,8 +413,10 @@ pub(super) fn select(changes: &[Change], requirements: &str, minimum: Tier) -> S
             } else {
                 result.record(Standard, "new test file", paths);
             }
-        } else if c.exact_rename && !names.iter().any(|p| test(p) || docs(p)) {
-            result.record(Standard, "unchanged mechanical rename", paths);
+        } else if c.exact_rename {
+            // Git's R100 only proves byte equality. A new name can enable
+            // execution, for example when a file becomes a Cargo build script.
+            result.record(Thorough, "rename may change runtime behavior", paths);
         } else {
             result.record(Thorough, "runtime or ambiguous", paths);
         }
@@ -280,10 +425,13 @@ pub(super) fn select(changes: &[Change], requirements: &str, minimum: Tier) -> S
         .iter()
         .flat_map(|c| c.paths.iter().cloned())
         .collect();
-    if changes.len() > 20 || lines > 500 {
+    if changes.len() > THOROUGH_MAX_FILES
+        || lines > THOROUGH_MAX_LINES
+        || bytes > THOROUGH_MAX_BYTES
+    {
         result.record(Deep, "broad diff", &paths);
-    } else if changes.len() > 1 || lines > 50 {
-        result.record(Thorough, "multiple files or over 50 changed lines", &paths);
+    } else if changes.len() > 1 || lines > STANDARD_MAX_LINES || bytes > STANDARD_MAX_BYTES {
+        result.record(Thorough, "over Standard size limit", &paths);
     }
     if minimum > Standard {
         result.record(minimum, "configured minimum", &[]);

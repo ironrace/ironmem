@@ -14,13 +14,9 @@ struct Views {
 impl GhRunner for Views {
     fn run(&mut self, args: &[String]) -> Result<GhOutput, MemoryError> {
         self.calls += 1;
-        let json = match args[0].as_str() {
-            "pr" => {
-                serde_json::json!({"baseRefOid":self.base,"baseRefName":self.branch,"headRefOid":self.head})
-            }
-            "issue" => serde_json::json!({"title":"Fix typo","body":self.body}),
-            _ => panic!("unexpected call"),
-        };
+        assert_eq!(&args[..2], ["api", "graphql"]);
+        assert!(args[3].contains("baseRef { target { oid } }"));
+        let json = serde_json::json!({"data":{"repository":{"pullRequest":{"baseRefOid":"stale","baseRef":{"target":{"oid":self.base}},"baseRefName":self.branch,"headRefOid":self.head},"issue":{"title":"Fix typo","body":self.body}}}});
         Ok(GhOutput {
             stdout: json.to_string(),
             stderr: String::new(),
@@ -75,23 +71,23 @@ fn pin_identity_and_raise_only() {
     let (tmp, mut views) = fixture();
     let dir = tmp.path();
     let first = resolve(dir, &mut views).unwrap();
-    assert_eq!(views.calls, 2);
+    assert_eq!(views.calls, 1);
     assert_eq!(first.key().merge_base, views.base);
-    assert_eq!(first.selection().tier, Tier::Standard);
+    assert_eq!(first.selection().tier(), Tier::Standard);
     views.branch = "release".into();
     let retargeted = resolve(dir, &mut views).unwrap();
     assert_ne!(first.key(), retargeted.key());
     views.body = "Audit permissions".into();
     let raised = resolve(dir, &mut views).unwrap();
     assert_ne!(retargeted.key(), raised.key());
-    assert_eq!(raised.selection().tier, Tier::Deep);
+    assert_eq!(raised.selection().tier(), Tier::Deep);
     let mut selection = first.selection().clone();
     selection.reviewer_risk(RiskClass::Logic);
-    assert_eq!(selection.tier, Tier::Thorough);
+    assert_eq!(selection.tier(), Tier::Thorough);
     selection.reviewer_risk(RiskClass::Security);
     selection.reviewer_risk(RiskClass::Documentation);
-    assert_eq!(selection.tier, Tier::Deep);
-    assert_eq!(selection.triggers.len(), 4);
+    assert_eq!(selection.tier(), Tier::Deep);
+    assert_eq!(selection.triggers().len(), 4);
 }
 
 #[test]
@@ -101,23 +97,23 @@ fn full_diff_includes_prior_sensitive_commit_and_old_rename_path() {
     fs::write(dir.join("billing.rs"), "x\n").unwrap();
     views.head = commit(dir);
     assert_eq!(
-        resolve(dir, &mut views).unwrap().selection().tier,
+        resolve(dir, &mut views).unwrap().selection().tier(),
         Tier::Deep
     );
     fs::write(dir.join("README.md"), "new\n").unwrap();
     views.head = commit(dir);
     assert_eq!(
-        resolve(dir, &mut views).unwrap().selection().tier,
+        resolve(dir, &mut views).unwrap().selection().tier(),
         Tier::Deep
     );
     views.base = views.head;
     fs::rename(dir.join("billing.rs"), dir.join("innocent\nname.rs")).unwrap();
     views.head = commit(dir);
     let s = resolve(dir, &mut views).unwrap();
-    assert_eq!(s.selection().tier, Tier::Deep);
+    assert_eq!(s.selection().tier(), Tier::Deep);
     assert!(s
         .selection()
-        .triggers
+        .triggers()
         .iter()
         .any(|t| t.paths == ["billing.rs", "innocent\nname.rs"]));
 }
@@ -185,13 +181,13 @@ fn thresholds_and_paths() {
         new_file: true,
         ..Default::default()
     };
-    let classify = |c: Change| tier::select(&[c], "", Standard).tier;
+    let classify = |c: Change| tier::select(&[c], "", Standard).tier();
     for (lines, expected) in [(50, Standard), (51, Thorough), (500, Thorough), (501, Deep)] {
         assert_eq!(classify(change("README.md", lines)), expected);
     }
     for (count, expected) in [(1, Standard), (2, Thorough), (20, Thorough), (21, Deep)] {
         let changes: Vec<_> = (0..count).map(|i| change(&format!("{i}.md"), 1)).collect();
-        assert_eq!(tier::select(&changes, "", Standard).tier, expected);
+        assert_eq!(tier::select(&changes, "", Standard).tier(), expected);
     }
     for path in [
         "AGENTS.md",
@@ -219,7 +215,10 @@ fn thresholds_and_paths() {
     assert_eq!(classify(change("tests/foo.rs", 1)), Standard);
     c.removed.push("assert!(ok);".into());
     assert_eq!(classify(c), Thorough);
-    assert_eq!(tier::select(&[change("README.md", 1)], "", Deep).tier, Deep);
+    assert_eq!(
+        tier::select(&[change("README.md", 1)], "", Deep).tier(),
+        Deep
+    );
 }
 
 #[test]
@@ -234,7 +233,7 @@ fn git_decodes_binary_mode_and_removed_lines() {
         views.base = views.head;
         fs::write(dir.join("README.md"), content).unwrap();
         views.head = commit(dir);
-        assert_eq!(resolve(dir, &mut views).unwrap().selection().tier, tier);
+        assert_eq!(resolve(dir, &mut views).unwrap().selection().tier(), tier);
     }
     views.base = views.head;
     run(dir, &["update-index", "--chmod=+x", "README.md"]);
@@ -252,7 +251,7 @@ fn git_decodes_binary_mode_and_removed_lines() {
     );
     views.head = run(dir, &["rev-parse", "HEAD"]);
     assert_eq!(
-        resolve(dir, &mut views).unwrap().selection().tier,
+        resolve(dir, &mut views).unwrap().selection().tier(),
         Tier::Thorough
     );
 }
@@ -263,13 +262,13 @@ fn stale_attributes_cannot_hide_sensitive_lines_or_change_tier() {
     let dir = tmp.path();
     fs::write(dir.join(".gitattributes"), "*.md -diff\n").unwrap();
     let s = resolve(dir, &mut views).unwrap();
-    assert_eq!(s.selection().tier, Tier::Standard);
+    assert_eq!(s.selection().tier(), Tier::Standard);
     fs::write(dir.join("README.md"), "billing\n").unwrap();
     views.head = commit(dir);
     let s = resolve(dir, &mut views).unwrap();
     assert!(s
         .selection()
-        .triggers
+        .triggers()
         .iter()
         .any(|t| t.rule == "sensitive changed lines"));
 }
@@ -304,15 +303,249 @@ fn submodule_and_symlink_modes_preclude_standard() {
     );
     views.head = run(dir, &["rev-parse", "HEAD"]);
     let s = resolve(dir, &mut views).unwrap();
-    assert_eq!(s.selection().tier, Tier::Thorough);
+    assert_eq!(s.selection().tier(), Tier::Thorough);
     assert!(s
         .selection()
-        .triggers
+        .triggers()
         .iter()
         .any(|t| t.rule == "nonregular mode"));
     let raw=":000000 120000 0000000 abcdef0 A\0link.md\0\0diff --git a/link.md b/link.md\nnew file mode 120000\n";
     assert_eq!(
-        tier::select(&parse(raw).unwrap(), "", Tier::Standard).tier,
+        tier::select(&parse(raw).unwrap(), "", Tier::Standard).tier(),
         Tier::Thorough
+    );
+}
+
+#[test]
+fn identical_content_does_not_prove_a_runtime_rename_is_mechanical() {
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::write(dir.join("example.txt"), "fn main() {}\n").unwrap();
+    views.base = commit(dir);
+    fs::rename(dir.join("example.txt"), dir.join("build.rs")).unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Thorough
+    );
+}
+
+#[test]
+fn branch_advance_invalidates_evidence_even_without_retarget_or_push() {
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    let initial = resolve(dir, &mut views).unwrap();
+    run(dir, &["switch", "-c", "advanced", &views.base]);
+    fs::write(dir.join("other"), "other").unwrap();
+    views.base = commit(dir);
+    let advanced = resolve(dir, &mut views).unwrap();
+    assert_eq!(initial.key().head, advanced.key().head);
+    assert_eq!(initial.key().merge_base, advanced.key().merge_base);
+    assert_ne!(initial.key().base, advanced.key().base);
+}
+
+#[cfg(unix)]
+#[test]
+fn type_changes_keep_both_patches_and_reject_escaping_links() {
+    use std::os::unix::fs::symlink;
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::write(dir.join("a.md"), "billing\n").unwrap();
+    views.base = commit(dir);
+    fs::remove_file(dir.join("a.md")).unwrap();
+    symlink(dir.join("README.md"), dir.join("a.md")).unwrap();
+    fs::write(dir.join("z.md"), "login\n").unwrap();
+    views.head = commit(dir);
+    let s = resolve(dir, &mut views).unwrap();
+    for name in ["a.md", "z.md"] {
+        assert!(s
+            .selection()
+            .triggers()
+            .iter()
+            .any(|t| t.paths == [name] && t.tier == Tier::Deep));
+    }
+    assert!(matches!(
+        s.checkout(),
+        Err(Incomplete::UnsafeLink(name)) if name=="a.md"
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.join("README.md")).unwrap(),
+        "After\n"
+    );
+    views.base = views.head;
+    fs::remove_file(dir.join("a.md")).unwrap();
+    fs::write(dir.join("a.md"), "invoice\n").unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Deep
+    );
+}
+
+#[test]
+fn ambiguous_documents_and_harness_code_are_not_standard() {
+    for name in [
+        "skills/build/prompts/reviewer.md",
+        "agents/a.md",
+        "commands/merge.md",
+        "AGENTS.override.md",
+        "CLAUDE.local.md",
+        "src/review_prompt.md",
+        "tests/expected.md",
+        "tests/conftest.py",
+        "src/test_helpers.py",
+        "docs/CMakeLists.txt",
+        "tests/composer.json",
+        "docs/requirements-dev.txt",
+    ] {
+        let c = Change {
+            paths: vec![name.into()],
+            new_file: true,
+            added: vec!["hello".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            tier::select(&[c], "", Tier::Standard).tier(),
+            Tier::Thorough,
+            "{name}"
+        );
+    }
+    for term in [
+        "pricing.rs",
+        "authorization.rs",
+        "authService.ts",
+        "roles.rs",
+        "tokens.rs",
+        "db/schema.sql",
+        "tokio::spawn",
+        "CODEOWNERS",
+        "role",
+        "refund",
+        "async",
+        "ALTER TABLE users",
+    ] {
+        assert!(tier::sensitive(term), "{term}");
+    }
+    assert!(!tier::sensitive("author className"));
+    assert_eq!(tier::select(&[], "", Tier::Standard).tier(), Tier::Deep);
+}
+
+#[test]
+fn moved_blob_non_utf8_and_sensitive_hunk_context_are_deep() {
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::write(dir.join("a.rs"), "fn invoice_total() {\n  let x = 1;\n}\n").unwrap();
+    views.base = commit(dir);
+    fs::write(dir.join("a.rs"), "fn invoice_total() {\n  let x = 2;\n}\n").unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Deep
+    );
+    views.base = views.head;
+    fs::rename(dir.join("a.rs"), dir.join("b.rs")).unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Deep
+    );
+    views.base = views.head;
+    fs::write(dir.join("README.md"), b"caf\xe9\n").unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Deep
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_repairs_read_only_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mut views) = fixture();
+    let copy = resolve(tmp.path(), &mut views).unwrap().checkout().unwrap();
+    let path = copy.path().to_path_buf();
+    let nested = path.join("out");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("result"), "ok").unwrap();
+    fs::set_permissions(nested, fs::Permissions::from_mode(0o555)).unwrap();
+    drop(copy);
+    assert!(!path.exists());
+}
+
+#[test]
+fn partial_rename_does_not_hide_unchanged_sensitive_code() {
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    let text = format!("{}\nbilling\n", "neutral\n".repeat(100));
+    fs::write(dir.join("a.rs"), &text).unwrap();
+    views.base = commit(dir);
+    fs::remove_file(dir.join("a.rs")).unwrap();
+    fs::write(dir.join("b.rs"), format!("// additional line\n{text}")).unwrap();
+    views.head = commit(dir);
+    let s = resolve(dir, &mut views).unwrap();
+    assert!(s
+        .selection()
+        .triggers()
+        .iter()
+        .any(|t| t.tier == Tier::Deep && t.paths == ["a.rs", "b.rs"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_link_is_identified_by_name() {
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    std::os::unix::fs::symlink("build/out", dir.join("current")).unwrap();
+    views.head = commit(dir);
+    let s = resolve(dir, &mut views).unwrap();
+    assert!(matches!(s.checkout(),Err(Incomplete::UnsafeLink(name)) if name=="current"));
+}
+
+#[test]
+fn byte_limits_apply_even_to_one_line() {
+    for (size, tier) in [
+        (8192, Tier::Standard),
+        (8193, Tier::Thorough),
+        (262144, Tier::Thorough),
+        (262145, Tier::Deep),
+    ] {
+        let c = Change {
+            paths: vec!["README.md".into()],
+            added: vec!["a".repeat(size)],
+            ..Default::default()
+        };
+        assert_eq!(tier::select(&[c], "", Tier::Standard).tier(), tier);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_move_and_rwlock_are_deep() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    let script = dir.join("run.sh");
+    fs::write(&script, "#!/bin/sh\npassword=$P\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    views.base = commit(dir);
+    fs::rename(&script, dir.join("go.sh")).unwrap();
+    views.head = commit(dir);
+    let s = resolve(dir, &mut views).unwrap();
+    assert!(s
+        .selection()
+        .triggers()
+        .iter()
+        .any(|t| t.tier == Tier::Deep && t.paths == ["run.sh", "go.sh"]));
+    views.base = views.head;
+    fs::write(
+        dir.join("cache.rs"),
+        "static CACHE: std::sync::RwLock<u32> = std::sync::RwLock::new(0);\n",
+    )
+    .unwrap();
+    views.head = commit(dir);
+    assert_eq!(
+        resolve(dir, &mut views).unwrap().selection().tier(),
+        Tier::Deep
     );
 }
