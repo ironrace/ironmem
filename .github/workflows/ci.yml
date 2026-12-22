@@ -133,23 +133,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
 
-      - name: cargo test
-        run: "rustup run stable cargo test --workspace"
+      # Stage the default build outside target so later Cargo invocations
+      # cannot replace the exact CLI tested below and uploaded on both OSes.
+      - name: Build and stage default ironmem CLI
+        run: |
+          rustup run stable cargo build -p ironmem --bin ironmem
+          mkdir "$RUNNER_TEMP/ironmem-artifact"
+          cp target/debug/ironmem "$RUNNER_TEMP/ironmem-artifact/ironmem"
 
-      - name: cargo build ironmem binary for smoke/artifact
-        if: runner.os == 'Linux'
-        run: "rustup run stable cargo build -p ironmem --bin ironmem"
+      - name: cargo test
+        env:
+          IRONMEM_TEST_DEFAULT_CLI: ${{ runner.temp }}/ironmem-artifact/ironmem
+        run: "rustup run stable cargo test --workspace"
 
       - name: Live initialize smoke test
         if: runner.os == 'Linux'
-        run: python3 scripts/mcp_smoke_test.py --binary ./target/debug/ironmem
+        run: python3 scripts/mcp_smoke_test.py --binary "$RUNNER_TEMP/ironmem-artifact/ironmem"
 
-      - name: Upload Linux binary
-        if: runner.os == 'Linux'
+      - name: Upload default binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          name: ironmem-linux
-          path: target/debug/ironmem
+          name: ironmem-${{ runner.os == 'Linux' && 'linux' || 'macos' }}
+          path: ${{ runner.temp }}/ironmem-artifact/ironmem
+          if-no-files-found: error
 
       # `cargo test --workspace` above builds without `headroom-compression`,
       # so it never runs the compressor, and the `--all-features` clippy in
@@ -168,49 +174,13 @@ jobs:
       # Two steps, so each command reports its own exit status. Only the
       # review-diff tests, not `--all-features` over the workspace: the
       # feature gates no other code. Last in the job, after the smoke
-      # test and upload, so `target/debug/ironmem` is the default-feature
-      # binary whenever those steps read it. Cost: the feature build compiles
+      # test and upload. Cost: the feature build compiles
       # `headroom-core`, tree-sitter and eight grammar crates on each runner.
       - name: cargo test review-diff unit tests (headroom-compression)
         run: "rustup run stable cargo test -p ironmem --features headroom-compression --lib review_diff"
 
       - name: cargo test review-diff integration tests (headroom-compression)
         run: "rustup run stable cargo test -p ironmem --features headroom-compression --test review_diff"
-
-  build:
-    name: Build Binary (macos-latest)
-    runs-on: macos-latest
-    needs: test
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
-
-      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9  # stable
-        with:
-          toolchain: stable
-
-      # See the cargo test step in the `test` job for why we call
-      # cargo through `rustup run stable` on macOS.
-      - name: Force stable toolchain default + prepend cargo bin to PATH (macOS rustup-init shim workaround)
-        run: |
-          rustup default stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      # See the same step in the `test` job — macOS Xcode rotation breaks
-      # `clang_rt.osx` linking; pin a present Xcode. (#171)
-      - name: Pin a present Xcode toolchain (macOS clang_rt.osx linker fix, #171)
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/pin-xcode
-
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-
-      - name: cargo build
-        run: "rustup run stable cargo build -p ironmem --bin ironmem"
-
-      - name: Upload binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        with:
-          name: ironmem-macos
-          path: target/debug/ironmem
 
   audit:
     name: Security Audit
