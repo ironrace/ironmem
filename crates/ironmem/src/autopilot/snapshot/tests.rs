@@ -549,3 +549,249 @@ fn executable_move_and_rwlock_are_deep() {
         Tier::Deep
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn focused_rollover_replays_on_fixed_snapshot() {
+    use crate::autopilot::focused::{verify, Check, Outcome, TestFile, Verification};
+    use crate::autopilot::gate_config::GateConfig;
+    // Seed the controller without changing env in the multithreaded test process.
+    if std::env::var_os("FOCUSED_CONTROLLER_SECRET").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("FOCUSED_CONTROLLER_SECRET", "dummy")
+            .env("GH_TOKEN", "dummy")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("src")).unwrap();
+    vendor_fixture_itoa(dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='days'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nitoa={path='vendor/itoa'}\n[workspace]\nexclude=['vendor/itoa']\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn active(start:u32,end:u32)->bool {start==end}",
+    )
+    .unwrap();
+    views.head = commit(dir);
+    let gate: GateConfig = serde_json::from_value(serde_json::json!({
+        "repo":"org/repo", "state":"approved",
+        "gate_commands":["cargo test --workspace"], "proposed_at":"now"
+    }))
+    .unwrap();
+    let check = Check {
+        name: "midnight".into(),
+        file: Some(TestFile {
+            path: "tests/rollover.rs".into(),
+            source: r#"
+#[test]
+fn midnight(){
+    assert!(std::env::var_os("GH_TOKEN").is_none());
+    assert!(std::env::var_os("FOCUSED_CONTROLLER_SECRET").is_none());
+    assert!(!std::path::Path::new(&std::env::var("CARGO_HOME").unwrap()).join("credentials.toml").exists());
+    assert_eq!(itoa::Buffer::new().format(7),"7");
+    assert!(days::active(23,0));
+}"#.into(),
+        }),
+    };
+    let before = resolve(dir, &mut views).unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn active(_:u32,_:u32)->bool {true}",
+    )
+    .unwrap();
+    views.head = commit(dir);
+    let bin = toolchain_bin();
+    let mut unsupported = gate.clone();
+    unsupported.state = crate::autopilot::gate_config::GateConfigState::Pending;
+    assert_eq!(
+        verify(&before, &unsupported, &check, &bin).outcome,
+        Outcome::Skipped
+    );
+    let other: GateConfig = serde_json::from_value(serde_json::json!({
+        "repo":"org/repo", "state":"approved",
+        "gate_commands":["cargo test --all-features","npm test"], "proposed_at":"now"
+    }))
+    .unwrap();
+    assert_eq!(
+        verify(&before, &other, &check, &bin).outcome,
+        Outcome::Skipped
+    );
+    let result = verify(&before, &gate, &check, &bin);
+    assert_eq!(result.outcome, Outcome::Reproduced, "{result:?}");
+    let saved: Verification =
+        serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
+    assert_eq!(saved, result);
+    let after = resolve(dir, &mut views).unwrap();
+    let artifact = saved.artifact.unwrap();
+    assert_eq!(artifact.check, check);
+    assert_eq!(
+        artifact.argv,
+        [
+            "cargo",
+            "test",
+            "--workspace",
+            "--test",
+            "rollover",
+            "--message-format=json",
+            "--no-fail-fast",
+            "midnight",
+            "--",
+            "--exact"
+        ]
+    );
+    let fixed = verify(&after, &gate, &artifact.check, &bin);
+    assert_eq!(fixed.outcome, Outcome::NotReproduced, "{fixed:?}");
+    assert_eq!(fixed.artifact.as_ref(), Some(&artifact));
+    assert!(!dir.join("tests").exists());
+    assert_eq!(run(dir, &["status", "--porcelain"]), "");
+}
+
+#[test]
+#[cfg(unix)]
+fn focused_does_not_credit_a_workspace_members_test() {
+    use crate::autopilot::focused::{verify, Check, Outcome, TestFile};
+    use crate::autopilot::gate_config::GateConfig;
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("member/tests")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\nresolver='2'",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("member/Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\nedition='2021'",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("member/tests/rollover.rs"),
+        "#[test] fn midnight(){}",
+    )
+    .unwrap();
+    views.head = commit(dir);
+    let snapshot = resolve(dir, &mut views).unwrap();
+    let gate:GateConfig=serde_json::from_value(serde_json::json!({
+        "repo":"org/repo","state":"approved","gate_commands":["cargo test --workspace"],"proposed_at":"now"
+    })).unwrap();
+    let check = Check {
+        name: "midnight".into(),
+        file: Some(TestFile {
+            path: "tests/rollover.rs".into(),
+            source: "#[test] fn midnight(){panic!()}".into(),
+        }),
+    };
+    let result = verify(&snapshot, &gate, &check, &toolchain_bin());
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert_eq!(result.outcome, Outcome::Inconclusive);
+}
+
+#[cfg(unix)]
+fn toolchain_bin() -> PathBuf {
+    let rustc = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(rustc.status.success());
+    Path::new(std::str::from_utf8(&rustc.stdout).unwrap().trim()).join("bin")
+}
+
+#[test]
+#[cfg(unix)]
+fn focused_existing_name_cannot_prove_replay_across_packages() {
+    use crate::autopilot::focused::{verify, Check, Outcome};
+    use crate::autopilot::gate_config::GateConfig;
+
+    let (tmp, mut views) = fixture();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers=['a','b']\nresolver='2'",
+    )
+    .unwrap();
+    for member in ["a", "b"] {
+        fs::create_dir_all(dir.join(member).join("src")).unwrap();
+        fs::write(
+            dir.join(member).join("Cargo.toml"),
+            format!("[package]\nname='{member}'\nversion='0.1.0'\nedition='2021'"),
+        )
+        .unwrap();
+    }
+    let gate: GateConfig = serde_json::from_value(serde_json::json!({
+        "repo":"org/repo", "state":"approved",
+        "gate_commands":["cargo test --workspace"], "proposed_at":"now"
+    }))
+    .unwrap();
+    let check = Check {
+        name: "midnight".into(),
+        file: None,
+    };
+    let bin = toolchain_bin();
+    for (a, b, outcome) in [
+        ("#[test] fn midnight(){panic!()}", "", Outcome::Reproduced),
+        ("", "#[test] fn midnight(){}", Outcome::NotReproduced),
+    ] {
+        fs::write(dir.join("a/src/lib.rs"), a).unwrap();
+        fs::write(dir.join("b/src/lib.rs"), b).unwrap();
+        views.head = commit(dir);
+        let result = verify(&resolve(dir, &mut views).unwrap(), &gate, &check, &bin);
+        assert_eq!(result.outcome, outcome, "{result:?}");
+        assert!(result.artifact.is_none(), "{result:?}");
+    }
+}
+
+// Both cold builds use the real dependency already fetched for ironmem.
+// Keep the controller's Cargo home outside the snapshot and avoid a live
+// registry dependency (or two different resolutions) during replay.
+#[cfg(unix)]
+fn vendor_fixture_itoa(dir: &Path) {
+    use std::process::Command;
+
+    let rustc = Command::new("rustc").arg("-vV").output().unwrap();
+    let version = String::from_utf8(rustc.stdout).unwrap();
+    let host = version
+        .lines()
+        .find_map(|s| s.strip_prefix("host: "))
+        .unwrap();
+    let metadata = Command::new("cargo")
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            host,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    let graph: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    let package = graph["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "itoa")
+        .unwrap();
+    let manifest = Path::new(package["manifest_path"].as_str().unwrap());
+    fs::create_dir(dir.join("vendor")).unwrap();
+    assert!(Command::new("cp")
+        .arg("-R")
+        .arg(manifest.parent().unwrap())
+        .arg(dir.join("vendor/itoa"))
+        .status()
+        .unwrap()
+        .success());
+}
