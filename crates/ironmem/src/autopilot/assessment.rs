@@ -7,7 +7,7 @@ use crate::db::schema::Database;
 use crate::error::MemoryError;
 
 use super::focused::{Check, Outcome, Verification};
-use super::review::structured::{ReviewerResult, Slot};
+use super::review::structured::{ReviewerResult, Slot, OPUS_MODEL};
 use super::snapshot::SnapshotKey;
 use super::tier::{Tier, Trigger};
 
@@ -27,9 +27,31 @@ pub struct ReviewRequest {
     /// A distinct session identity, even when two sessions have the same slot.
     pub role: String,
     pub slot: Slot,
-    pub prompt: String,
+    prompt_fingerprint: String,
     pub model: String,
-    pub config: String,
+    config_fingerprint: String,
+}
+
+impl ReviewRequest {
+    /// Prompt and configuration are fingerprinted before they can reach storage.
+    pub fn new(role: &str, slot: Slot, prompt: &str, model: &str, config: &str) -> Self {
+        Self {
+            role: role.into(),
+            slot,
+            model: model.into(),
+            prompt_fingerprint: format!("{:x}", Sha256::digest(prompt.as_bytes())),
+            config_fingerprint: format!("{:x}", Sha256::digest(config.as_bytes())),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let fingerprint = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        !self.role.is_empty()
+            && !self.model.is_empty()
+            && fingerprint(&self.prompt_fingerprint)
+            && fingerprint(&self.config_fingerprint)
+            && (self.slot != Slot::Opus || self.model == OPUS_MODEL)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +80,8 @@ pub struct CheckEvidence {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
     pub version: u32,
+    /// Monotonic concurrency token; settlement requires the last observed revision.
+    pub revision: u64,
     pub round: u64,
     pub key: SnapshotKey,
     pub tier: Tier,
@@ -83,6 +107,7 @@ impl Assessment {
     ) -> Self {
         Self {
             version: VERSION,
+            revision: 0,
             round,
             key,
             tier,
@@ -151,6 +176,22 @@ fn put(
     super::write_current_tx(tx, key, &serde_json::to_string(value)?)?;
     Ok(())
 }
+fn safe_check(check: &Check) -> bool {
+    !super::scrub::scrub_secrets(&check.name).1
+        && check.file.as_ref().is_none_or(|file| {
+            !super::scrub::scrub_secrets(&file.path).1
+                && !super::scrub::scrub_secrets(&file.source).1
+        })
+}
+
+fn save(tx: &rusqlite::Transaction<'_>, key: &str, a: &mut Assessment) -> Result<(), MemoryError> {
+    a.revision = a
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("assessment revision overflow"))?;
+    put(tx, key, a)
+}
+
 fn mutable(a: &Assessment) -> bool {
     matches!(a.state, State::Incomplete | State::DeferredBudget)
 }
@@ -159,6 +200,7 @@ fn mutable(a: &Assessment) -> bool {
 pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
     if a.required_roles.is_empty()
         || a.version != VERSION
+        || a.revision != 0
         || a.round == 0
         || a.state != State::Incomplete
         || a.decision.is_some()
@@ -173,19 +215,14 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         return Err(invalid("invalid initial assessment"));
     }
     for (i, req) in a.required_roles.iter().enumerate() {
-        if req.role.is_empty()
-            || req.prompt.is_empty()
-            || req.model.is_empty()
-            || req.config.is_empty()
-            || a.required_roles[..i].iter().any(|r| r.role == req.role)
-        {
+        if !req.valid() || a.required_roles[..i].iter().any(|r| r.role == req.role) {
             return Err(invalid("invalid or duplicate review role"));
         }
     }
     if a.required_checks
         .iter()
         .enumerate()
-        .any(|(i, c)| a.required_checks[..i].contains(c))
+        .any(|(i, c)| !safe_check(c) || a.required_checks[..i].contains(c))
     {
         return Err(invalid("duplicate check"));
     }
@@ -252,6 +289,8 @@ pub fn record_review(
         || e.result.reviewed_sha != key.head
         || e.result.slot != e.request.slot
         || e.result.requested_model != e.request.model
+        || (e.request.slot == Slot::Opus
+            && (e.request.model != OPUS_MODEL || e.result.actual_model != OPUS_MODEL))
         || e.source.provider.is_empty()
         || e.source.review_id.is_empty()
     {
@@ -278,7 +317,7 @@ pub fn record_review(
         put(tx, &evidence, &scrub_review(e))?;
         a.reviews.push(evidence);
         a.state = State::Incomplete;
-        put(tx, &rk, &a)
+        save(tx, &rk, &mut a)
     })
 }
 
@@ -288,7 +327,15 @@ pub fn record_check(
     round: u64,
     e: &CheckEvidence,
 ) -> Result<(), MemoryError> {
-    if e.verification.key != *key
+    if !safe_check(&e.check)
+        || e.verification.artifact.as_ref().is_some_and(|artifact| {
+            !safe_check(&artifact.check)
+                || artifact
+                    .argv
+                    .iter()
+                    .any(|arg| super::scrub::scrub_secrets(arg).1)
+        })
+        || e.verification.key != *key
         || e.verification
             .artifact
             .as_ref()
@@ -327,7 +374,7 @@ pub fn record_check(
             a.checks.push(evidence);
         }
         a.state = State::Incomplete;
-        put(tx, &rk, &a)
+        save(tx, &rk, &mut a)
     })
 }
 
@@ -373,6 +420,9 @@ pub fn settle(
         if !mutable(&a) {
             return Err(invalid("assessment already settled"));
         }
+        if supplied.revision != a.revision {
+            return Err(invalid("assessment changed since it was observed"));
+        }
         if state == State::Complete
             && (a.reviews.len() != a.required_roles.len()
                 || a.checks.len() != a.required_checks.len()
@@ -396,7 +446,7 @@ pub fn settle(
         }
         a.state = state;
         a.decision = Some(clean(&decision));
-        put(tx, &rk, &a)
+        save(tx, &rk, &mut a)
     })
 }
 
@@ -437,7 +487,7 @@ fn set_pending(
         }
         a.state = state;
         a.missing_or_skipped = missing.iter().map(|s| clean(s)).collect();
-        put(tx, &rk, &a)
+        save(tx, &rk, &mut a)
     })
 }
 
@@ -489,18 +539,13 @@ pub fn extend_requirements(
             ));
         }
         for req in &roles {
-            if req.role.is_empty()
-                || req.prompt.is_empty()
-                || req.model.is_empty()
-                || req.config.is_empty()
-                || a.required_roles.iter().any(|r| r.role == req.role)
-            {
+            if !req.valid() || a.required_roles.iter().any(|r| r.role == req.role) {
                 return Err(invalid("invalid or duplicate review role"));
             }
             a.required_roles.push(req.clone());
         }
         for check in &checks {
-            if a.required_checks.contains(check) {
+            if !safe_check(check) || a.required_checks.contains(check) {
                 return Err(invalid("duplicate check"));
             }
             a.required_checks.push(check.clone());
@@ -508,6 +553,6 @@ pub fn extend_requirements(
         a.tier = tier;
         a.reasons.extend(reasons);
         a.state = State::Incomplete;
-        put(tx, &rk, &a)
+        save(tx, &rk, &mut a)
     })
 }

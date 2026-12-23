@@ -34,7 +34,15 @@ fn latest_incomplete_round_hides_older_complete_round_after_restart() {
     );
     assessment::create(&db, &first).unwrap();
     assessment::record_review(&db, &first.key, 1, &evidence(&first.key)).unwrap();
-    assessment::settle(&db, &first, State::Complete, "pass".into()).unwrap();
+    assessment::settle(
+        &db,
+        &assessment::latest(&db, &first.key.repo, first.key.issue, first.key.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into(),
+    )
+    .unwrap();
     let second = Assessment::new(
         2,
         key("head2"),
@@ -55,13 +63,13 @@ fn latest_incomplete_round_hides_older_complete_round_after_restart() {
 }
 
 fn request() -> assessment::ReviewRequest {
-    assessment::ReviewRequest {
-        role: "independent".into(),
-        slot: super::review::structured::Slot::Codex,
-        prompt: "prompt hash".into(),
-        model: "model".into(),
-        config: "config hash".into(),
-    }
+    assessment::ReviewRequest::new(
+        "independent",
+        super::review::structured::Slot::Codex,
+        "prompt hash",
+        "model",
+        "config hash",
+    )
 }
 
 fn evidence(key: &SnapshotKey) -> assessment::ReviewEvidence {
@@ -124,13 +132,26 @@ fn review_identity_and_snapshot_are_bound_across_rounds_and_restart() {
         assessment::reusable_review(&db, &k, 1, &request()).unwrap(),
         Some(e.clone())
     );
-    let mut changed = request();
-    changed.config = "changed".into();
+    let changed = assessment::ReviewRequest::new(
+        "independent",
+        super::review::structured::Slot::Codex,
+        "prompt hash",
+        "model",
+        "changed",
+    );
     assert!(assessment::reusable_review(&db, &k, 1, &changed)
         .unwrap()
         .is_none());
     assert!(assessment::record_review(&db, &k, 1, &e).is_err());
-    assessment::settle(&db, &first, State::Held, "human review".into()).unwrap();
+    assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Held,
+        "human review".into(),
+    )
+    .unwrap();
     assert!(assessment::reusable_review(&db, &k, 1, &request())
         .unwrap()
         .is_none());
@@ -162,7 +183,15 @@ fn budget_deferral_and_missing_evidence_are_durable_and_cannot_pass() {
         vec![],
     );
     assessment::create(&db, &a).unwrap();
-    assert!(assessment::settle(&db, &a, State::Complete, "pass".into()).is_err());
+    assert!(assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into()
+    )
+    .is_err());
     assessment::defer(&db, &k, 1, vec!["budget exhausted".into()]).unwrap();
     let current = assessment::latest(&db, &k.repo, k.issue, k.pr)
         .unwrap()
@@ -171,7 +200,15 @@ fn budget_deferral_and_missing_evidence_are_durable_and_cannot_pass() {
     assert_eq!(current.missing_or_skipped, vec!["budget exhausted"]);
     assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
     assessment::mark_incomplete(&db, &k, 1, vec![]).unwrap();
-    assessment::settle(&db, &a, State::Complete, "pass".into()).unwrap();
+    assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -209,8 +246,24 @@ fn skipped_check_cannot_be_settled_as_complete() {
     ev.verification.key = k.clone();
     assessment::record_check(&db, &k, 1, &ev).unwrap();
     assert_eq!(assessment::check_results(&db, &k, 1).unwrap(), vec![ev]);
-    assert!(assessment::settle(&db, &a, State::Complete, "pass".into()).is_err());
-    assessment::settle(&db, &a, State::Held, "check skipped".into()).unwrap();
+    assert!(assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into()
+    )
+    .is_err());
+    assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Held,
+        "check skipped".into(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -403,6 +456,7 @@ fn escalation_preserves_finished_evidence_and_adds_required_role() {
     let mut opus = request();
     opus.role = "opus".into();
     opus.slot = Slot::Opus;
+    opus.model = super::review::structured::OPUS_MODEL.into();
     assessment::extend_requirements(
         &db,
         &k,
@@ -421,7 +475,15 @@ fn escalation_preserves_finished_evidence_and_adds_required_role() {
         .unwrap();
     assert_eq!(current.tier, Tier::Thorough);
     assert!(current.required_roles.contains(&opus));
-    assert!(assessment::settle(&db, &a, State::Complete, "pass".into()).is_err());
+    assert!(assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into()
+    )
+    .is_err());
 }
 
 #[test]
@@ -458,5 +520,309 @@ fn unfinished_round_can_retry_skipped_check() {
     e.verification.reason = "passed".into();
     assessment::record_check(&db, &k, 1, &e).unwrap();
     assert_eq!(assessment::check_results(&db, &k, 1).unwrap(), vec![e]);
-    assessment::settle(&db, &a, State::Complete, "pass".into()).unwrap();
+    assessment::settle(
+        &db,
+        &assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap(),
+        State::Complete,
+        "pass".into(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn stale_settlement_after_escalation_and_new_review_is_rejected() {
+    use super::review::structured::{Slot, OPUS_MODEL};
+    use super::review::ReviewVerdict;
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
+    let stale = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    let mut opus = request();
+    opus.role = "opus".into();
+    opus.slot = Slot::Opus;
+    opus.model = OPUS_MODEL.into();
+    assessment::extend_requirements(
+        &db,
+        &k,
+        1,
+        Tier::Thorough,
+        vec![],
+        vec![opus.clone()],
+        vec![],
+    )
+    .unwrap();
+    let mut additional = evidence(&k);
+    additional.request = opus;
+    additional.source.review_id = "second".into();
+    additional.result.slot = Slot::Opus;
+    additional.result.requested_model = OPUS_MODEL.into();
+    additional.result.actual_model = OPUS_MODEL.into();
+    additional.result.judgment.verdict = ReviewVerdict::NeedsChanges;
+    assessment::record_review(&db, &k, 1, &additional).unwrap();
+    assert!(assessment::settle(&db, &stale, State::Complete, "pass".into()).is_err());
+    assert_eq!(
+        assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Incomplete
+    );
+}
+
+#[test]
+fn secret_bearing_checks_and_artifacts_are_rejected_before_storage() {
+    use super::focused::{Artifact, Check, Outcome, TestFile, Verification};
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let fixture = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    let unsafe_check = Check {
+        name: "test".into(),
+        file: Some(TestFile {
+            path: "tests/fixture.rs".into(),
+            source: fixture.clone(),
+        }),
+    };
+    let invalid = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![unsafe_check.clone()],
+    );
+    assert!(assessment::create(&db, &invalid).is_err());
+    let safe = Check {
+        name: "test".into(),
+        file: Some(TestFile {
+            path: "tests/fixture.rs".into(),
+            source: "#[test] fn test() {}".into(),
+        }),
+    };
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![safe.clone()],
+    );
+    assessment::create(&db, &a).unwrap();
+    assert!(assessment::extend_requirements(
+        &db,
+        &k,
+        1,
+        Tier::Standard,
+        vec![],
+        vec![],
+        vec![unsafe_check]
+    )
+    .is_err());
+    let ev = assessment::CheckEvidence {
+        check: safe.clone(),
+        verification: Verification {
+            key: k.clone(),
+            outcome: Outcome::NotReproduced,
+            reason: "ok".into(),
+            exit_code: Some(0),
+            artifact: Some(Artifact {
+                check: safe,
+                argv: vec![fixture.clone()],
+            }),
+        },
+    };
+    assert!(assessment::record_check(&db, &k, 1, &ev).is_err());
+    let mut safe_ev = ev.clone();
+    safe_ev.verification.artifact.as_mut().unwrap().argv = vec!["cargo".into(), "test".into()];
+    assessment::record_check(&db, &k, 1, &safe_ev).unwrap();
+    assert_eq!(
+        assessment::check_results(&db, &k, 1).unwrap(),
+        vec![safe_ev]
+    );
+    let rows = db
+        .get_drawers(Some(super::WING), Some(super::ROOM), usize::MAX)
+        .unwrap();
+    assert!(rows.iter().all(|row| !row.content.contains(&fixture)));
+}
+
+#[test]
+fn opus_requires_both_requested_and_attested_pinned_model() {
+    use super::review::structured::{Slot, OPUS_MODEL, UNREPORTED_MODEL};
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let mut req = request();
+    req.slot = Slot::Opus;
+    let bad = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Thorough,
+        vec![],
+        vec![req.clone()],
+        vec![],
+    );
+    assert!(assessment::create(&db, &bad).is_err());
+    req.model = OPUS_MODEL.into();
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Thorough,
+        vec![],
+        vec![req.clone()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    let mut bad_extra = req.clone();
+    bad_extra.role = "other".into();
+    bad_extra.model = "wrong".into();
+    assert!(assessment::extend_requirements(
+        &db,
+        &k,
+        1,
+        Tier::Thorough,
+        vec![],
+        vec![bad_extra],
+        vec![]
+    )
+    .is_err());
+    let mut e = evidence(&k);
+    e.request = req;
+    e.result.slot = Slot::Opus;
+    e.result.requested_model = OPUS_MODEL.into();
+    e.result.actual_model = UNREPORTED_MODEL.into();
+    assert!(assessment::record_review(&db, &k, 1, &e).is_err());
+    e.result.actual_model = OPUS_MODEL.into();
+    assessment::record_review(&db, &k, 1, &e).unwrap();
+}
+
+#[test]
+fn prompt_and_config_are_stored_as_fingerprints() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let prompt = "private prompt content";
+    let config = "private config content";
+    let req = assessment::ReviewRequest::new(
+        "role",
+        super::review::structured::Slot::Codex,
+        prompt,
+        "model",
+        config,
+    );
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![req.clone()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    let rows = db
+        .get_drawers(Some(super::WING), Some(super::ROOM), usize::MAX)
+        .unwrap();
+    assert!(rows
+        .iter()
+        .all(|row| !row.content.contains(prompt) && !row.content.contains(config)));
+    assert_ne!(
+        req,
+        assessment::ReviewRequest::new(
+            "role",
+            super::review::structured::Slot::Codex,
+            "changed",
+            "model",
+            config
+        )
+    );
+}
+
+#[test]
+fn unreported_non_opus_model_is_accepted() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    let mut e = evidence(&k);
+    e.result.actual_model = super::review::structured::UNREPORTED_MODEL.into();
+    assessment::record_review(&db, &k, 1, &e).unwrap();
+    assert_eq!(
+        assessment::review_results(&db, &k, 1).unwrap()[0]
+            .result
+            .actual_model,
+        super::review::structured::UNREPORTED_MODEL
+    );
+}
+
+#[test]
+fn every_mutation_advances_revision_including_check_retry() {
+    use super::focused::{Check, Outcome, Verification};
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let check = Check {
+        name: "regression".into(),
+        file: None,
+    };
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![check.clone()],
+    );
+    assessment::create(&db, &a).unwrap();
+    let current = || {
+        assessment::latest(&db, &k.repo, k.issue, k.pr)
+            .unwrap()
+            .unwrap()
+    };
+    let mut rev = current().revision;
+    assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    assessment::defer(&db, &k, 1, vec!["budget".into()]).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    assessment::mark_incomplete(&db, &k, 1, vec![]).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    let mut e = assessment::CheckEvidence {
+        check,
+        verification: Verification {
+            key: k.clone(),
+            outcome: Outcome::Skipped,
+            reason: "not run".into(),
+            exit_code: None,
+            artifact: None,
+        },
+    };
+    assessment::record_check(&db, &k, 1, &e).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    e.verification.outcome = Outcome::NotReproduced;
+    assessment::record_check(&db, &k, 1, &e).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    assessment::extend_requirements(&db, &k, 1, Tier::Thorough, vec![], vec![], vec![]).unwrap();
+    assert_eq!(current().revision, rev + 1);
+    rev += 1;
+    assessment::settle(&db, &current(), State::Held, "hold".into()).unwrap();
+    assert_eq!(current().revision, rev + 1);
 }
