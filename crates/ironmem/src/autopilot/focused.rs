@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::gate_config::{GateConfig, GateConfigState};
@@ -45,6 +46,9 @@ pub enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
     pub key: SnapshotKey,
+    /// Identity of the exact check passed to verify. Absent on legacy evidence.
+    #[serde(default)]
+    pub check_digest: Option<String>,
     pub outcome: Outcome,
     pub reason: String,
     pub exit_code: Option<i32>,
@@ -66,6 +70,12 @@ fn ident(s: &str) -> bool {
 }
 
 impl Check {
+    /// Stable identity, including a generated test's path and exact source.
+    pub fn fingerprint(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("check serialization cannot fail");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
     fn target(&self) -> Result<Option<&str>, ()> {
         if self.name.len() > 256 || !self.name.split("::").all(ident) {
             return Err(());
@@ -106,6 +116,7 @@ impl TestFile {
 pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path) -> Verification {
     let mut result = Verification {
         key: snapshot.key().clone(),
+        check_digest: Some(check.fingerprint()),
         outcome: Outcome::Skipped,
         reason: "unsupported or unapproved gate".into(),
         exit_code: None,

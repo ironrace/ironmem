@@ -1,0 +1,667 @@
+//! Durable evidence for the future review coordinator. This module is not
+//! consulted by the existing review or merge paths.
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::db::schema::Database;
+use crate::error::MemoryError;
+
+use super::focused::{Check, Outcome, Verification};
+use super::review::structured::{ReviewerResult, Slot, OPUS_MODEL};
+use super::snapshot::SnapshotKey;
+use super::tier::{Tier, Trigger};
+
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Incomplete,
+    DeferredBudget,
+    Complete,
+    Held,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    /// A distinct session identity, even when two sessions have the same slot.
+    pub role: String,
+    pub slot: Slot,
+    prompt_fingerprint: String,
+    pub model: String,
+    config_fingerprint: String,
+}
+
+impl ReviewRequest {
+    /// Prompt and configuration are fingerprinted before they can reach storage.
+    pub fn new(role: &str, slot: Slot, prompt: &str, model: &str, config: &str) -> Self {
+        Self {
+            role: role.into(),
+            slot,
+            model: model.into(),
+            prompt_fingerprint: format!("{:x}", Sha256::digest(prompt.as_bytes())),
+            config_fingerprint: format!("{:x}", Sha256::digest(config.as_bytes())),
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let fingerprint = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        !self.role.is_empty()
+            && !self.model.is_empty()
+            && fingerprint(&self.prompt_fingerprint)
+            && fingerprint(&self.config_fingerprint)
+            && (self.slot != Slot::Opus || self.model == OPUS_MODEL)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    pub provider: String,
+    pub repo: String,
+    pub pr: u64,
+    pub review_id: String,
+    pub commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewEvidence {
+    pub key: SnapshotKey,
+    pub request: ReviewRequest,
+    pub source: SourceIdentity,
+    pub result: ReviewerResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckEvidence {
+    pub check: Check,
+    pub verification: Verification,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub version: u32,
+    /// Monotonic concurrency token; settlement requires the last observed revision.
+    pub revision: u64,
+    pub round: u64,
+    pub key: SnapshotKey,
+    pub tier: Tier,
+    pub reasons: Vec<Trigger>,
+    pub required_roles: Vec<ReviewRequest>,
+    pub required_checks: Vec<Check>,
+    pub state: State,
+    pub decision: Option<String>,
+    pub missing_or_skipped: Vec<String>,
+    /// Keys point to separately committed records, not copied judgments.
+    pub reviews: Vec<String>,
+    pub checks: Vec<String>,
+}
+
+impl Assessment {
+    pub fn new(
+        round: u64,
+        key: SnapshotKey,
+        tier: Tier,
+        reasons: Vec<Trigger>,
+        required_roles: Vec<ReviewRequest>,
+        required_checks: Vec<Check>,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            revision: 0,
+            round,
+            key,
+            tier,
+            reasons,
+            required_roles,
+            required_checks,
+            state: State::Incomplete,
+            decision: None,
+            missing_or_skipped: vec![],
+            reviews: vec![],
+            checks: vec![],
+        }
+    }
+}
+
+fn clean(text: &str) -> String {
+    super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
+}
+
+fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
+    let mut e = e.clone();
+    e.result.actual_model = clean(&e.result.actual_model);
+    e.result.judgment.reason = clean(&e.result.judgment.reason);
+    for finding in &mut e.result.judgment.findings {
+        finding.location = clean(&finding.location);
+        finding.expected = clean(&finding.expected);
+        finding.observed = clean(&finding.observed);
+        finding.reproduction_steps = finding
+            .reproduction_steps
+            .iter()
+            .map(|s| clean(s))
+            .collect();
+        finding.proposed_checks = finding.proposed_checks.iter().map(|s| clean(s)).collect();
+    }
+    e
+}
+
+fn invalid(message: &str) -> MemoryError {
+    MemoryError::Validation(message.into())
+}
+fn digest(value: &impl Serialize) -> Result<String, MemoryError> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+}
+fn round_key(key: &SnapshotKey, round: u64) -> Result<String, MemoryError> {
+    Ok(format!(
+        "assessment:v1:round:{}",
+        digest(&(&key.repo, key.issue, key.pr, round))?
+    ))
+}
+fn latest_key(repo: &str, issue: u64, pr: u64) -> Result<String, MemoryError> {
+    Ok(format!(
+        "assessment:v1:latest:{}",
+        digest(&(repo, issue, pr))?
+    ))
+}
+fn get<T: DeserializeOwned>(db: &Database, key: &str) -> Result<Option<T>, MemoryError> {
+    super::read_current(db, key)?
+        .map(|d| serde_json::from_str(&d.content).map_err(Into::into))
+        .transpose()
+}
+fn put(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value: &impl Serialize,
+) -> Result<(), MemoryError> {
+    super::write_current_tx(tx, key, &serde_json::to_string(value)?)?;
+    Ok(())
+}
+fn safe_check(check: &Check) -> bool {
+    !super::scrub::scrub_secrets(&check.name).1
+        && check.file.as_ref().is_none_or(|file| {
+            !super::scrub::scrub_secrets(&file.path).1
+                && !super::scrub::scrub_secrets(&file.source).1
+        })
+}
+
+fn save(tx: &rusqlite::Transaction<'_>, key: &str, a: &mut Assessment) -> Result<(), MemoryError> {
+    a.revision = a
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("assessment revision overflow"))?;
+    put(tx, key, a)
+}
+
+fn mutable(a: &Assessment) -> bool {
+    matches!(a.state, State::Incomplete | State::DeferredBudget)
+}
+
+/// Create exactly one assessment for a monotonically increasing PR round.
+pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
+    if a.required_roles.is_empty()
+        || a.version != VERSION
+        || a.revision != 0
+        || a.round == 0
+        || a.state != State::Incomplete
+        || a.decision.is_some()
+        || !a.missing_or_skipped.is_empty()
+        || !a.reviews.is_empty()
+        || !a.checks.is_empty()
+        || a.key.repo.is_empty()
+        || a.key.head.is_empty()
+        || a.key.pr == 0
+        || a.key.issue == 0
+        || a.tier < a.key.minimum
+    {
+        return Err(invalid("invalid initial assessment"));
+    }
+    for (i, req) in a.required_roles.iter().enumerate() {
+        if !req.valid() || a.required_roles[..i].iter().any(|r| r.role == req.role) {
+            return Err(invalid("invalid or duplicate review role"));
+        }
+    }
+    if a.required_checks
+        .iter()
+        .enumerate()
+        .any(|(i, c)| !safe_check(c) || a.required_checks[..i].contains(c))
+    {
+        return Err(invalid("duplicate check"));
+    }
+    let rk = round_key(&a.key, a.round)?;
+    let lk = latest_key(&a.key.repo, a.key.issue, a.key.pr)?;
+    db.with_immediate_transaction(|tx| {
+        if get::<Assessment>(db, &rk)?.is_some()
+            || get::<u64>(db, &lk)?.is_some_and(|n| n >= a.round)
+        {
+            return Err(invalid("assessment round already exists or is stale"));
+        }
+        put(tx, &rk, a)?;
+        put(tx, &lk, &a.round)
+    })
+}
+
+/// Read the latest round, including an incomplete or deferred one. Legacy
+/// reviews are intentionally never converted into assessments.
+pub fn latest(
+    db: &Database,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+) -> Result<Option<Assessment>, MemoryError> {
+    db.with_transaction(|_| {
+        let Some(round) = get::<u64>(db, &latest_key(repo, issue, pr)?)? else {
+            return Ok(None);
+        };
+        let rk = format!("assessment:v1:round:{}", digest(&(repo, issue, pr, round))?);
+        let a: Assessment = get(db, &rk)?.ok_or_else(|| invalid("missing latest assessment"))?;
+        if a.version != VERSION
+            || a.round != round
+            || a.key.repo != repo
+            || a.key.issue != issue
+            || a.key.pr != pr
+        {
+            return Err(invalid("invalid latest assessment"));
+        }
+        validate_evidence(db, &a)?;
+        Ok(Some(a))
+    })
+}
+
+/// Read an exact historical round without knowing its snapshot in advance.
+pub fn by_round(
+    db: &Database,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    round: u64,
+) -> Result<Option<Assessment>, MemoryError> {
+    db.with_transaction(|_| {
+        let rk = format!("assessment:v1:round:{}", digest(&(repo, issue, pr, round))?);
+        let Some(a) = get::<Assessment>(db, &rk)? else {
+            return Ok(None);
+        };
+        if a.version != VERSION
+            || a.round != round
+            || a.key.repo != repo
+            || a.key.issue != issue
+            || a.key.pr != pr
+        {
+            return Err(invalid("invalid assessment identity"));
+        }
+        validate_evidence(db, &a)?;
+        Ok(Some(a))
+    })
+}
+
+fn validate_evidence(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
+    if a.required_roles.is_empty()
+        || a.tier < a.key.minimum
+        || a.required_roles.iter().enumerate().any(|(i, role)| {
+            !role.valid() || a.required_roles[..i].iter().any(|r| r.role == role.role)
+        })
+        || a.required_checks
+            .iter()
+            .enumerate()
+            .any(|(i, check)| !safe_check(check) || a.required_checks[..i].contains(check))
+        || (mutable(a) && a.decision.is_some())
+        || (!mutable(a) && a.decision.as_ref().is_none_or(|d| d.trim().is_empty()))
+        || (a.state == State::Complete
+            && (a.reviews.len() != a.required_roles.len()
+                || a.checks.len() != a.required_checks.len()
+                || !a.missing_or_skipped.is_empty()))
+    {
+        return Err(invalid("invalid assessment state or requirements"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &a.reviews {
+        let e: ReviewEvidence = get(db, id)?.ok_or_else(|| invalid("missing review evidence"))?;
+        let expected = format!(
+            "assessment:v1:review:{}",
+            digest(&(&a.key.repo, a.key.issue, a.key.pr, a.round, &e.request.role))?
+        );
+        let claim = format!("assessment:v1:source:{}", digest(&e.source)?);
+        if !seen.insert(id)
+            || *id != expected
+            || !a.required_roles.contains(&e.request)
+            || !e.request.valid()
+            || e.key != a.key
+            || e.source.repo != a.key.repo
+            || e.source.pr != a.key.pr
+            || e.source.commit != a.key.head
+            || e.source.provider.is_empty()
+            || e.source.review_id.is_empty()
+            || e.result.reviewed_sha != a.key.head
+            || e.result.slot != e.request.slot
+            || e.result.requested_model != e.request.model
+            || (e.request.slot == Slot::Opus && e.result.actual_model != OPUS_MODEL)
+            || get::<String>(db, &claim)?.as_deref() != Some(id.as_str())
+        {
+            return Err(invalid("invalid review evidence or source claim"));
+        }
+    }
+    seen.clear();
+    for id in &a.checks {
+        let e: CheckEvidence = get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
+        let expected = format!(
+            "assessment:v1:check:{}",
+            digest(&(&a.key.repo, a.key.issue, a.key.pr, a.round, &e.check))?
+        );
+        if !seen.insert(id)
+            || *id != expected
+            || !a.required_checks.contains(&e.check)
+            || !safe_check(&e.check)
+            || e.verification.key != a.key
+            || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
+            || (a.state == State::Complete
+                && matches!(
+                    e.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                ))
+            || e.verification.artifact.as_ref().is_some_and(|artifact| {
+                artifact.check != e.check
+                    || !safe_check(&artifact.check)
+                    || artifact
+                        .argv
+                        .iter()
+                        .any(|arg| super::scrub::scrub_secrets(arg).1)
+            })
+        {
+            return Err(invalid("invalid check evidence"));
+        }
+    }
+    Ok(())
+}
+
+fn load(db: &Database, key: &SnapshotKey, round: u64) -> Result<Assessment, MemoryError> {
+    let a: Assessment =
+        get(db, &round_key(key, round)?)?.ok_or_else(|| invalid("assessment not found"))?;
+    if a.version != VERSION || a.key != *key || a.round != round {
+        return Err(invalid("assessment snapshot mismatch"));
+    }
+    validate_evidence(db, &a)?;
+    Ok(a)
+}
+
+/// Store a finished result and claim its source identity atomically, globally
+/// across rounds. A role can be filled only once.
+pub fn record_review(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    e: &ReviewEvidence,
+) -> Result<(), MemoryError> {
+    if e.key != *key
+        || e.source.repo != key.repo
+        || e.source.pr != key.pr
+        || e.source.commit != key.head
+        || e.result.reviewed_sha != key.head
+        || e.result.slot != e.request.slot
+        || e.result.requested_model != e.request.model
+        || (e.request.slot == Slot::Opus
+            && (e.request.model != OPUS_MODEL || e.result.actual_model != OPUS_MODEL))
+        || e.source.provider.is_empty()
+        || e.source.review_id.is_empty()
+    {
+        return Err(invalid("review evidence mismatch"));
+    }
+    let rk = round_key(key, round)?;
+    let source = format!("assessment:v1:source:{}", digest(&e.source)?);
+    let evidence = format!(
+        "assessment:v1:review:{}",
+        digest(&(&key.repo, key.issue, key.pr, round, &e.request.role))?
+    );
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        if !mutable(&a)
+            || !a.required_roles.contains(&e.request)
+            || get::<String>(db, &source)?.is_some()
+            || get::<ReviewEvidence>(db, &evidence)?.is_some()
+        {
+            return Err(invalid(
+                "review is duplicate, unrequested, or assessment settled",
+            ));
+        }
+        put(tx, &source, &evidence)?;
+        put(tx, &evidence, &scrub_review(e))?;
+        a.reviews.push(evidence);
+        a.state = State::Incomplete;
+        save(tx, &rk, &mut a)
+    })
+}
+
+pub fn record_check(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    e: &CheckEvidence,
+) -> Result<(), MemoryError> {
+    if !safe_check(&e.check)
+        || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
+        || e.verification.artifact.as_ref().is_some_and(|artifact| {
+            !safe_check(&artifact.check)
+                || artifact
+                    .argv
+                    .iter()
+                    .any(|arg| super::scrub::scrub_secrets(arg).1)
+        })
+        || e.verification.key != *key
+        || e.verification
+            .artifact
+            .as_ref()
+            .is_some_and(|a| a.check != e.check)
+    {
+        return Err(invalid("verification snapshot or check mismatch"));
+    }
+    let rk = round_key(key, round)?;
+    let evidence = format!(
+        "assessment:v1:check:{}",
+        digest(&(&key.repo, key.issue, key.pr, round, &e.check))?
+    );
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        let previous = get::<CheckEvidence>(db, &evidence)?;
+        if !mutable(&a)
+            || !a.required_checks.contains(&e.check)
+            || previous.as_ref().is_some_and(|old| {
+                !matches!(
+                    old.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                )
+            })
+        {
+            return Err(invalid(
+                "check is duplicate, unrequested, or assessment settled",
+            ));
+        }
+        if previous.is_some() != a.checks.contains(&evidence) {
+            return Err(invalid("inconsistent check record"));
+        }
+        let mut stored = e.clone();
+        stored.verification.reason = clean(&stored.verification.reason);
+        put(tx, &evidence, &stored)?;
+        if previous.is_none() {
+            a.checks.push(evidence);
+        }
+        a.state = State::Incomplete;
+        save(tx, &rk, &mut a)
+    })
+}
+
+/// Results are reusable only from this unfinished assessment and the exact request.
+pub fn reusable_review(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    request: &ReviewRequest,
+) -> Result<Option<ReviewEvidence>, MemoryError> {
+    db.with_transaction(|_| {
+        let a = load(db, key, round)?;
+        if !mutable(&a) || !a.required_roles.contains(request) {
+            return Ok(None);
+        }
+        let id = format!(
+            "assessment:v1:review:{}",
+            digest(&(&key.repo, key.issue, key.pr, round, &request.role))?
+        );
+        if !a.reviews.contains(&id) {
+            return Ok(None);
+        }
+        let e: ReviewEvidence = get(db, &id)?.ok_or_else(|| invalid("missing review evidence"))?;
+        if e.key != *key || e.request != *request {
+            return Err(invalid("invalid review evidence"));
+        }
+        Ok(Some(e))
+    })
+}
+
+pub fn settle(
+    db: &Database,
+    supplied: &Assessment,
+    state: State,
+    decision: String,
+) -> Result<(), MemoryError> {
+    if !matches!(state, State::Complete | State::Held) || decision.trim().is_empty() {
+        return Err(invalid("invalid final decision"));
+    }
+    let rk = round_key(&supplied.key, supplied.round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, &supplied.key, supplied.round)?;
+        if !mutable(&a) {
+            return Err(invalid("assessment already settled"));
+        }
+        if supplied.revision != a.revision {
+            return Err(invalid("assessment changed since it was observed"));
+        }
+        if state == State::Complete
+            && (a.reviews.len() != a.required_roles.len()
+                || a.checks.len() != a.required_checks.len()
+                || !a.missing_or_skipped.is_empty())
+        {
+            return Err(invalid("required evidence missing"));
+        }
+        if state == State::Complete {
+            for id in &a.checks {
+                let evidence: CheckEvidence =
+                    get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
+                if evidence.verification.key != a.key
+                    || matches!(
+                        evidence.verification.outcome,
+                        Outcome::Skipped | Outcome::Inconclusive
+                    )
+                {
+                    return Err(invalid("check was skipped or inconclusive"));
+                }
+            }
+        }
+        a.state = state;
+        a.decision = Some(clean(&decision));
+        save(tx, &rk, &mut a)
+    })
+}
+
+/// Record why work remains or is deferred without treating the round as judged.
+pub fn mark_incomplete(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    missing: Vec<String>,
+) -> Result<(), MemoryError> {
+    set_pending(db, key, round, State::Incomplete, missing)
+}
+
+pub fn defer(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    missing: Vec<String>,
+) -> Result<(), MemoryError> {
+    if missing.is_empty() {
+        return Err(invalid("budget deferral requires a reason"));
+    }
+    set_pending(db, key, round, State::DeferredBudget, missing)
+}
+
+fn set_pending(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    state: State,
+    missing: Vec<String>,
+) -> Result<(), MemoryError> {
+    let rk = round_key(key, round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        if !mutable(&a) {
+            return Err(invalid("assessment already settled"));
+        }
+        a.state = state;
+        a.missing_or_skipped = missing.iter().map(|s| clean(s)).collect();
+        save(tx, &rk, &mut a)
+    })
+}
+
+pub fn check_results(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+) -> Result<Vec<CheckEvidence>, MemoryError> {
+    db.with_transaction(|_| {
+        let a = load(db, key, round)?;
+        a.checks
+            .iter()
+            .map(|id| get(db, id)?.ok_or_else(|| invalid("missing check evidence")))
+            .collect()
+    })
+}
+
+pub fn review_results(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+) -> Result<Vec<ReviewEvidence>, MemoryError> {
+    db.with_transaction(|_| {
+        let a = load(db, key, round)?;
+        a.reviews
+            .iter()
+            .map(|id| get(db, id)?.ok_or_else(|| invalid("missing review evidence")))
+            .collect()
+    })
+}
+
+/// Escalate an unfinished round without discarding its completed evidence.
+/// Existing roles and checks cannot be removed or changed.
+pub fn extend_requirements(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    tier: Tier,
+    reasons: Vec<Trigger>,
+    roles: Vec<ReviewRequest>,
+    checks: Vec<Check>,
+) -> Result<(), MemoryError> {
+    let rk = round_key(key, round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        if !mutable(&a) || tier < a.tier {
+            return Err(invalid(
+                "assessment cannot be downgraded or changed after settlement",
+            ));
+        }
+        for req in &roles {
+            if !req.valid() || a.required_roles.iter().any(|r| r.role == req.role) {
+                return Err(invalid("invalid or duplicate review role"));
+            }
+            a.required_roles.push(req.clone());
+        }
+        for check in &checks {
+            if !safe_check(check) || a.required_checks.contains(check) {
+                return Err(invalid("duplicate check"));
+            }
+            a.required_checks.push(check.clone());
+        }
+        a.tier = tier;
+        a.reasons.extend(reasons);
+        a.state = State::Incomplete;
+        save(tx, &rk, &mut a)
+    })
+}

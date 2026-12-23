@@ -211,6 +211,7 @@ fn exact_entry(dir: &std::path::Path, name: &str) -> Result<Option<std::path::Pa
 
 pub mod advance;
 pub mod advise;
+pub mod assessment;
 pub mod blocked;
 pub mod budget;
 pub mod ci_evidence;
@@ -684,3 +685,6 @@ mod tests {
         assert_ne!(id_a, id_b);
     }
 }
+
+#[cfg(test)]
+mod assessment_tests;
