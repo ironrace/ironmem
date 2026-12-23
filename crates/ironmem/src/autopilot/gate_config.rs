@@ -274,8 +274,8 @@ impl BrokenGateConfig {
         &self.storage_key[GATE_CONFIG_KEY_PREFIX.len()..]
     }
 
-    /// The row's own `repo`, when recoverable from a structurally valid config
-    /// or from a JSON object that holds it as a string. `None` otherwise.
+    /// The row's own `repo`, when recoverable as a string from the config,
+    /// including an object field or the first element of a sequence.
     pub fn repo(&self) -> Option<&str> {
         self.repo.as_deref()
     }
@@ -421,18 +421,21 @@ fn parse_stored(slug: &str, content: &str) -> Result<GateConfig, BrokenGateConfi
         .map_err(|error| BrokenGateConfig::new(slug, content, error))
 }
 
-/// Recover an owner without applying the gate validation guard. A structurally
-/// valid sequence can carry an invalid gate; damaged objects may still carry
-/// a repo even when other required fields cannot be decoded.
+/// Recover an owner without applying the gate validation guard. Damaged
+/// objects and sequences may still carry a repo even when other fields cannot
+/// be decoded.
 fn held_repo(content: &str) -> Option<String> {
     if let Ok(shadow) = serde_json::from_str::<GateConfigShadow>(content) {
         return Some(shadow.repo);
     }
-    serde_json::from_str::<serde_json::Value>(content)
-        .ok()?
-        .get("repo")?
-        .as_str()
-        .map(str::to_string)
+    let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
+    match &value {
+        serde_json::Value::Object(map) => map.get("repo"),
+        serde_json::Value::Array(items) => items.first(),
+        _ => None,
+    }?
+    .as_str()
+    .map(str::to_string)
 }
 
 fn check_owner(repo: &str, content: &str) -> Result<(), MemoryError> {
@@ -804,6 +807,31 @@ mod tests {
         );
         let broken = parse_stored(&repo_slug(owner), raw).unwrap_err();
         assert_eq!(broken.repo(), Some(owner));
+    }
+
+    #[test]
+    fn positional_config_with_bad_field_type_still_preserves_owner() {
+        let db = Database::open_in_memory().unwrap();
+        let raw = r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#;
+        write_current(&db, &gate_config_key("foo-bar/baz"), raw).unwrap();
+        let err =
+            propose_gate_config(&db, "foo/bar-baz", vec!["other".into()], vec![]).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::GateConfigRepoMismatch { ref owner, .. } if owner == "foo-bar/baz")
+        );
+        assert_eq!(
+            parse_stored(&repo_slug("foo-bar/baz"), raw)
+                .unwrap_err()
+                .repo(),
+            Some("foo-bar/baz")
+        );
+        assert_eq!(
+            read_current(&db, &gate_config_key("foo-bar/baz"))
+                .unwrap()
+                .unwrap()
+                .content,
+            raw
+        );
     }
 
     #[test]

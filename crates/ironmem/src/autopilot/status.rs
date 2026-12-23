@@ -2818,6 +2818,17 @@ mod tests {
     }
 
     #[test]
+    fn positional_bad_field_type_reports_collision_owner() {
+        let raw = r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#;
+        let (_dir, path) = db_with_raw_config("foo-bar/baz", raw);
+        let err = read_gate_config_status(&path, &repo("foo/bar-baz")).unwrap_err();
+        assert!(
+            matches!(&err, StatusError::BrokenKeyCollision { row, .. } if row.repo() == Some("foo-bar/baz")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn a_broken_row_under_another_spelling_gets_no_command_for_a_name_stored_under_another_key() {
         // The row is under `gate-config:Owner-Repo` and holds
         // `github.com/owner/repo`, whose own key is

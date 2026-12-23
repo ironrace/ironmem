@@ -847,6 +847,32 @@ mod tests {
             .contains("foo-bar/baz"));
     }
 
+    #[test]
+    fn damaged_positional_owner_is_reported_and_other_repo_continues() {
+        let db = approved(&["foo-bar/baz", OTHER]);
+        gate_config::testing::store_raw_gate_config(
+            &db,
+            "foo-bar/baz",
+            r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#,
+        );
+        let plan = plan_queue(
+            &db,
+            &[
+                backlog("foo/bar-baz", vec![ready(1)]),
+                backlog(OTHER, vec![ready(2)]),
+            ],
+            &empty_registry(),
+            &config(),
+        )
+        .unwrap();
+        assert_eq!(plan.dispatch.len(), 1);
+        assert_eq!(plan.dispatch[0].issue.repo, OTHER);
+        assert_eq!(plan.deferred.len(), 1);
+        assert!(serde_json::to_string(&plan.deferred[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
+    }
+
     fn config() -> QueueConfig {
         QueueConfig::default()
     }

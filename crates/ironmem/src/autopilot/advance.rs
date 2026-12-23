@@ -2057,6 +2057,36 @@ mod tests {
             .contains("foo-bar/baz"));
     }
 
+    #[test]
+    fn damaged_positional_owner_is_reported_and_other_repo_continues() {
+        let db = approved_db();
+        gate_config::propose_gate_config(&db, "foo-bar/baz", vec!["test".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, "foo-bar/baz").unwrap();
+        gate_config::testing::store_raw_gate_config(
+            &db,
+            "foo-bar/baz",
+            r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#,
+        );
+        record_success(&db, &issue(), Some(GREEN));
+        let root = tempfile::tempdir().unwrap();
+        let mut backlogs = backlog(vec![listing(283, &["agent:ready"])]);
+        backlogs.insert(
+            0,
+            queue::RepoBacklog {
+                repo: "foo/bar-baz".into(),
+                issues: vec![listing(1, &["agent:ready"])],
+            },
+        );
+        let (candidates, skipped) =
+            plan_advance(&db, &backlogs, &config(root.path(), root.path())).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].issue, issue());
+        assert_eq!(skipped.len(), 1);
+        assert!(serde_json::to_string(&skipped[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
+    }
+
     // ── plan_advance: who is a candidate ────────────────────────────────
 
     #[test]
