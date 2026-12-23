@@ -427,8 +427,7 @@ pub enum StatusError {
     /// The row under the asked name's storage key does not parse, and the
     /// `repo` it holds names another repo: one with an owner and a name, or
     /// one stored under this key. The message gives no command that onboards
-    /// the asked name, because that command would overwrite a row that is
-    /// another repo's, or whose owner is not known.
+    /// the asked name, because it refuses a row naming a different repo.
     #[error("{}", broken_key_collision(.asked, .db, .row))]
     BrokenKeyCollision {
         asked: RepoName,
@@ -593,17 +592,15 @@ fn key_collision(asked: &RepoName, stored: &str, storage_key: &str, db: &DbPath)
             "the gate config stored under the key '{storage_key}' in {db} names '{stored}' as its \
              `repo`, not '{asked}' — '{stored}' is not a name stored under this key, so `onboard` \
              did not write this config as it stands, and this status cannot be reported. Check \
-             where the config came from before anything replaces it: if it is no repo's config, \
-             onboarding '{asked}' into this database replaces it; otherwise use a separate \
-             database (`--db`) for '{asked}'"
+             where the config came from and repair it before onboarding '{asked}', or use a \
+             separate database (`--db`) for '{asked}'"
         );
     }
     format!(
         "the gate config stored under the key '{storage_key}' in {db} belongs to '{stored}', not \
          '{asked}' — two repo names that reduce to the same storage key share one config, so \
-         this status cannot be reported. Do not onboard '{asked}' into this database: that \
-         would replace the config of '{stored}' (#421); use a separate database (`--db`) for \
-         one of the two"
+         this status cannot be reported. Do not onboard '{asked}' into this database: onboard \
+         refuses the mismatch with '{stored}'; use a separate database (`--db`) for one of the two"
     )
 }
 
@@ -626,6 +623,12 @@ fn stored_config_does_not_parse(repo: &RepoName, db: &DbPath, row: &BrokenGateCo
         ),
         None => "It holds no `repo`, so it does not say which repo it was written for".to_string(),
     };
+    let remedy = if row.repo().is_some() {
+        "onboard refuses the mismatched `repo`; investigate and repair the row before onboarding"
+            .to_string()
+    } else {
+        format!("To replace it as '{repo}', {replace}")
+    };
     // Every name shares its key with another: `onboard` stores `owner-repo`
     // under the key of `owner/repo` (#422). So the warning is not left out
     // for any name.
@@ -634,7 +637,7 @@ fn stored_config_does_not_parse(repo: &RepoName, db: &DbPath, row: &BrokenGateCo
          {says_nothing}, and this key is shared by every name that reduces to it (a name is \
          stored with each character other than a letter, a digit, `.`, `_` and `-` written as \
          `-`), so it may belong to another repo: check which repo was onboarded into this \
-         database before replacing it (#421). To replace it as '{repo}', {replace}"
+         database before replacing it (#421). {remedy}"
     )
 }
 
@@ -654,9 +657,8 @@ fn broken_key_collision(asked: &RepoName, db: &DbPath, row: &BrokenGateConfig) -
         return format!(
             "{opening} — {held:?} is not a name stored under this key, so `onboard` did not write \
              this row as it stands, and this status cannot be reported. Check where the row came \
-             from before anything replaces it: if it is no repo's config, onboarding '{asked}' \
-             into this database replaces it; otherwise use a separate database (`--db`) for \
-             '{asked}'."
+             from and repair it before onboarding '{asked}', or use a separate database (`--db`) \
+             for '{asked}'."
         );
     }
     // Onboarding the held name replaces this row, which is that name's own.
@@ -676,8 +678,8 @@ fn broken_key_collision(asked: &RepoName, db: &DbPath, row: &BrokenGateConfig) -
         .unwrap_or_default();
     format!(
         "{opening} — two repo names that reduce to the same storage key share one config, so \
-         this status cannot be reported. Do not onboard '{asked}' into this database: that would \
-         replace the config of {held:?} (#421); use a separate database (`--db`) for one of the \
+         this status cannot be reported. Do not onboard '{asked}' into this database: onboard \
+         refuses the mismatch with {held:?}; use a separate database (`--db`) for one of the \
          two.{repair}"
     )
 }
@@ -2330,7 +2332,7 @@ mod tests {
             message.contains("its `repo` is \"foo-bar/baz\", not 'foo/bar-baz'"),
             "{message}"
         );
-        // Following an `onboard foo/bar-baz` would overwrite the row of
+        // Following an `onboard foo/bar-baz` refuses the row of
         // `foo-bar/baz`, so the error must not print one.
         assert!(!message.contains("onboard foo/bar-baz"), "{message}");
         assert!(
@@ -2408,7 +2410,7 @@ mod tests {
                 message.contains("Do not onboard 'owner/repo' into this database"),
                 "{held:?}: {message}"
             );
-            // Following an `onboard owner/repo` would overwrite the row of
+            // Following an `onboard owner/repo` refuses the row of
             // the held name, and the held name is not one `status` could
             // print a command for.
             assert!(
@@ -2452,15 +2454,14 @@ mod tests {
         );
         assert!(!message.contains("two repo names"), "{message}");
         // An `onboard someone/else` would write `gate-config:someone-else`,
-        // another repo's row, and an `onboard foo/bar-baz` would replace a
-        // row whose owner is not known: neither command is printed.
+        // another repo's row, and `onboard foo/bar-baz` refuses the row:
+        // neither command is printed.
         assert!(!message.contains("autopilot onboard"), "{message}");
         // What the reader can do is said in words.
         assert!(
             message.ends_with(
-                "Check where the row came from before anything replaces it: if it is no repo's \
-                 config, onboarding 'foo/bar-baz' into this database replaces it; otherwise use \
-                 a separate database (`--db`) for 'foo/bar-baz'."
+                "Check where the row came from and repair it before onboarding 'foo/bar-baz', \
+                 or use a separate database (`--db`) for 'foo/bar-baz'."
             ),
             "{message}"
         );
@@ -2527,10 +2528,21 @@ mod tests {
                 let warned = message
                     .find(warning)
                     .unwrap_or_else(|| panic!("{asked} / {content}: no warning in: {message}"));
-                let remedy = message
-                    .find(&format!("ironmem autopilot onboard {asked}"))
-                    .unwrap_or_else(|| panic!("{asked} / {content}: no remedy in: {message}"));
-                assert!(warned < remedy, "{asked} / {content}: {message}");
+                if held.is_some() {
+                    assert!(
+                        message.contains("onboard refuses the mismatched `repo`"),
+                        "{message}"
+                    );
+                    assert!(
+                        !message.contains(&format!("ironmem autopilot onboard {asked}")),
+                        "{message}"
+                    );
+                } else {
+                    let remedy = message
+                        .find(&format!("ironmem autopilot onboard {asked}"))
+                        .unwrap_or_else(|| panic!("{asked} / {content}: no remedy in: {message}"));
+                    assert!(warned < remedy, "{asked} / {content}: {message}");
+                }
                 let shown = MemoryError::from(err);
                 assert_eq!(shown.to_string(), format!("JSON error: {message}"));
             }
@@ -2864,9 +2876,8 @@ mod tests {
         assert!(!message.contains("autopilot onboard"), "{message}");
         assert!(
             message.ends_with(
-                "Check where the config came from before anything replaces it: if it is no \
-                 repo's config, onboarding 'foo/bar-baz' into this database replaces it; \
-                 otherwise use a separate database (`--db`) for 'foo/bar-baz'"
+                "Check where the config came from and repair it before onboarding 'foo/bar-baz', \
+                 or use a separate database (`--db`) for 'foo/bar-baz'"
             ),
             "{message}"
         );
@@ -3590,11 +3601,16 @@ mod tests {
             )),
             "{message}"
         );
+        // The reported remedy describes the current fail-closed write behavior.
+        assert!(
+            message.contains("onboard refuses the mismatch"),
+            "{message}"
+        );
         // What the reader must not do next, and no command that does it.
         assert!(
             message.ends_with(
-                "Do not onboard 'foo/bar-baz' into this database: that would replace the config \
-                 of 'foo-bar/baz' (#421); use a separate database (`--db`) for one of the two"
+                "Do not onboard 'foo/bar-baz' into this database: onboard refuses the mismatch \
+                 with 'foo-bar/baz'; use a separate database (`--db`) for one of the two"
             ),
             "{message}"
         );

@@ -75,6 +75,9 @@ pub enum MemoryError {
     #[error("Embedding error: {0}")]
     Embed(#[from] anyhow::Error),
 
+    #[error("gate config requested for '{requested}' belongs to repo '{owner}'")]
+    GateConfigRepoMismatch { requested: String, owner: String },
+
     #[error("Validation error: {0}")]
     Validation(String),
 

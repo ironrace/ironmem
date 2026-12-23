@@ -15,7 +15,7 @@ use crate::error::MemoryError;
 
 use super::{
     logical_drawer_id, read_current, read_current_read_only, repo_slug, validate_repo,
-    write_current, EMPTY_GATE_COMMANDS_MSG,
+    write_current_tx, EMPTY_GATE_COMMANDS_MSG,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +431,18 @@ fn held_repo(content: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn check_owner(repo: &str, content: &str) -> Result<(), MemoryError> {
+    if let Some(owner) = held_repo(content) {
+        if owner != repo {
+            return Err(MemoryError::GateConfigRepoMismatch {
+                requested: repo.to_owned(),
+                owner,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Write a fresh `pending` proposal for `repo`, as the Onboarder would after
 /// inspecting its build manifests. Always writes `pending`, even if an
 /// `approved` config already exists — a re-run onboard is a new proposal a
@@ -466,92 +478,104 @@ pub fn propose_gate_config(
     // a silent `.ok()` destroys both the bound and the evidence it ever
     // existed, and the operator approves a normal-looking gate whose
     // dispatches are now unbounded.
-    let existing = match read_current(db, &gate_config_key(repo))? {
-        None => None,
-        Some(drawer) => match serde_json::from_str::<GateConfig>(&drawer.content) {
-            Ok(config) => Some(config),
-            Err(err) => {
-                manifest_warnings.push(format!(
-                    "the stored gate config for '{repo}' could not be read ({err}) and is being                      replaced — any per-dispatch wall-clock bound it carried is lost; re-set it                      before approving"
+    db.with_immediate_transaction(|tx| {
+        let existing = match read_current(db, &gate_config_key(repo))? {
+            None => None,
+            Some(drawer) => {
+                check_owner(repo, &drawer.content)?;
+                match serde_json::from_str::<GateConfig>(&drawer.content) {
+                    Ok(config) => Some(config),
+                    Err(err) => {
+                        manifest_warnings.push(format!(
+                    "the stored gate config for '{repo}' could not be read ({err}) and is being \
+                     replaced — any per-dispatch wall-clock bound it carried is lost; re-set it \
+                     before approving"
                 ));
-                None
+                        None
+                    }
+                }
             }
-        },
-    };
-    let carried = existing
-        .as_ref()
-        .and_then(|existing| existing.wall_clock_timeout_secs);
-    // Carrying it forward silently is only safe while the gate it was
-    // calibrated against is the gate it now bounds. A human sets the bound
-    // from recorded dispatch durations; once re-inference changes what the
-    // gate executes — a check command inference did not used to propose, say
-    // — those durations measured something else, and a bound that is now too
-    // tight kills dispatches mid-gate as "wedged". Nothing else in the
-    // proposal would say so.
-    // Only meaningful alongside a bound: a calibration record with nothing to
-    // calibrate is stale data, and carrying it forward would keep it alive
-    // through every future proposal.
-    let calibrated_for = carried.and_then(|_| {
-        existing.as_ref().and_then(|existing| {
-            existing
-                .wall_clock_timeout_commands
-                .clone()
-                .or_else(|| Some(existing.gate_commands().to_vec()))
-        })
-    });
-    if let (Some(secs), Some(calibrated_for)) = (carried, calibrated_for.as_ref()) {
-        if calibrated_for != &gate_commands {
-            manifest_warnings.push(format!(
+        };
+        let carried = existing
+            .as_ref()
+            .and_then(|existing| existing.wall_clock_timeout_secs);
+        // Carrying it forward silently is only safe while the gate it was
+        // calibrated against is the gate it now bounds. A human sets the bound
+        // from recorded dispatch durations; once re-inference changes what the
+        // gate executes — a check command inference did not used to propose, say
+        // — those durations measured something else, and a bound that is now too
+        // tight kills dispatches mid-gate as "wedged". Nothing else in the
+        // proposal would say so.
+        // Only meaningful alongside a bound: a calibration record with nothing to
+        // calibrate is stale data, and carrying it forward would keep it alive
+        // through every future proposal.
+        let calibrated_for = carried.and_then(|_| {
+            existing.as_ref().and_then(|existing| {
+                existing
+                    .wall_clock_timeout_commands
+                    .clone()
+                    .or_else(|| Some(existing.gate_commands().to_vec()))
+            })
+        });
+        if let (Some(secs), Some(calibrated_for)) = (carried, calibrated_for.as_ref()) {
+            if calibrated_for != &gate_commands {
+                manifest_warnings.push(format!(
                 "the {secs}s per-dispatch wall-clock bound was calibrated against `{}`, not the \
                  gate proposed here — re-check it before approving",
                 calibrated_for.join(" && ")
             ));
+            }
         }
-    }
-    let config = GateConfig {
-        repo: repo.to_string(),
-        state: GateConfigState::Pending,
-        gate_commands,
-        manifest_warnings,
-        wall_clock_timeout_commands: calibrated_for,
-        proposed_at: chrono::Utc::now().to_rfc3339(),
-        approved_at: None,
-        wall_clock_timeout_secs: carried,
-    };
-    let content = serde_json::to_string(&config)?;
-    write_current(db, &gate_config_key(repo), &content)?;
-    Ok(config)
+        let config = GateConfig {
+            repo: repo.to_string(),
+            state: GateConfigState::Pending,
+            gate_commands,
+            manifest_warnings,
+            wall_clock_timeout_commands: calibrated_for,
+            proposed_at: chrono::Utc::now().to_rfc3339(),
+            approved_at: None,
+            wall_clock_timeout_secs: carried,
+        };
+        let content = serde_json::to_string(&config)?;
+        write_current_tx(tx, &gate_config_key(repo), &content)?;
+        Ok(config)
+    })
 }
 
 /// Flip `repo`'s config from `pending` to `approved`. Idempotent if it's
 /// already approved. Errors if no config has ever been proposed — there is
 /// nothing for a human to be approving.
 pub fn approve_gate_config(db: &Database, repo: &str) -> Result<GateConfig, MemoryError> {
-    let key = gate_config_key(repo);
-    let mut config = match read_current(db, &key)? {
-        Some(drawer) => serde_json::from_str::<GateConfig>(&drawer.content)?,
-        None => {
-            return Err(MemoryError::NotFound(format!(
-                "no gate config has been proposed for repo '{repo}'"
-            )))
-        }
-    };
+    db.with_immediate_transaction(|tx| {
+        let key = gate_config_key(repo);
+        let mut config = match read_current(db, &key)? {
+            Some(drawer) => {
+                check_owner(repo, &drawer.content)?;
+                serde_json::from_str::<GateConfig>(&drawer.content)?
+            }
+            None => {
+                return Err(MemoryError::NotFound(format!(
+                    "no gate config has been proposed for repo '{repo}'"
+                )))
+            }
+        };
 
-    if config.state != GateConfigState::Approved {
-        config.state = GateConfigState::Approved;
-        config.approved_at = Some(chrono::Utc::now().to_rfc3339());
-        // Approving is a human saying this bound is right for *this* gate, so
-        // it re-calibrates the record. Without this the carried-bound warning
-        // is level-triggered against a gate two proposals ago and re-fires on
-        // every future re-onboard, long after the human checked it — which is
-        // how an approver learns to skim warnings.
-        if config.wall_clock_timeout_secs.is_some() {
-            config.wall_clock_timeout_commands = Some(config.gate_commands().to_vec());
+        if config.state != GateConfigState::Approved {
+            config.state = GateConfigState::Approved;
+            config.approved_at = Some(chrono::Utc::now().to_rfc3339());
+            // Approving is a human saying this bound is right for *this* gate, so
+            // it re-calibrates the record. Without this the carried-bound warning
+            // is level-triggered against a gate two proposals ago and re-fires on
+            // every future re-onboard, long after the human checked it — which is
+            // how an approver learns to skim warnings.
+            if config.wall_clock_timeout_secs.is_some() {
+                config.wall_clock_timeout_commands = Some(config.gate_commands().to_vec());
+            }
+            let content = serde_json::to_string(&config)?;
+            write_current_tx(tx, &key, &content)?;
         }
-        let content = serde_json::to_string(&config)?;
-        write_current(db, &key, &content)?;
-    }
-    Ok(config)
+        Ok(config)
+    })
 }
 
 /// Set (or clear, with `None`) `repo`'s per-dispatch wall-clock bound.
@@ -568,23 +592,28 @@ pub fn set_wall_clock_timeout(
 ) -> Result<GateConfig, MemoryError> {
     validate_repo(repo)?;
     validate_wall_clock_timeout(secs).map_err(MemoryError::Validation)?;
-    let key = gate_config_key(repo);
-    let mut config = match read_current(db, &key)? {
-        Some(drawer) => serde_json::from_str::<GateConfig>(&drawer.content)?,
-        None => {
-            return Err(MemoryError::NotFound(format!(
-                "no gate config has been proposed for repo '{repo}'"
-            )))
-        }
-    };
-    config.wall_clock_timeout_secs = secs;
-    // What the bound was calibrated against, recorded at the moment it is
-    // set. A later re-onboard compares against this rather than against the
-    // last proposal, so the warning survives being re-proposed.
-    config.wall_clock_timeout_commands = secs.map(|_| config.gate_commands().to_vec());
-    let content = serde_json::to_string(&config)?;
-    write_current(db, &key, &content)?;
-    Ok(config)
+    db.with_immediate_transaction(|tx| {
+        let key = gate_config_key(repo);
+        let mut config = match read_current(db, &key)? {
+            Some(drawer) => {
+                check_owner(repo, &drawer.content)?;
+                serde_json::from_str::<GateConfig>(&drawer.content)?
+            }
+            None => {
+                return Err(MemoryError::NotFound(format!(
+                    "no gate config has been proposed for repo '{repo}'"
+                )))
+            }
+        };
+        config.wall_clock_timeout_secs = secs;
+        // What the bound was calibrated against, recorded at the moment it is
+        // set. A later re-onboard compares against this rather than against the
+        // last proposal, so the warning survives being re-proposed.
+        config.wall_clock_timeout_commands = secs.map(|_| config.gate_commands().to_vec());
+        let content = serde_json::to_string(&config)?;
+        write_current_tx(tx, &key, &content)?;
+        Ok(config)
+    })
 }
 
 /// The approved per-dispatch wall-clock bound for `repo`, if one is set.
@@ -601,7 +630,10 @@ pub fn wall_clock_timeout(db: &Database, repo: &str) -> Result<Option<u64>, Memo
 pub fn get_gate_config(db: &Database, repo: &str) -> Result<Option<GateConfig>, MemoryError> {
     match read_current(db, &gate_config_key(repo))? {
         None => Ok(None),
-        Some(drawer) => Ok(Some(serde_json::from_str(&drawer.content)?)),
+        Some(drawer) => {
+            check_owner(repo, &drawer.content)?;
+            Ok(Some(serde_json::from_str(&drawer.content)?))
+        }
     }
 }
 
@@ -642,7 +674,7 @@ pub(super) mod testing {
     /// every check a proposal goes through, so a test can read back a row no
     /// writer would produce.
     pub(in crate::autopilot) fn store_raw_gate_config(db: &Database, repo: &str, content: &str) {
-        write_current(db, &gate_config_key(repo), content).unwrap();
+        super::super::write_current(db, &gate_config_key(repo), content).unwrap();
     }
 
     /// Store a parseable gate config for each of `count` repos, named
@@ -672,6 +704,7 @@ pub(super) mod testing {
 mod tests {
     use super::*;
     use crate::autopilot::testing::on_disk_db;
+    use crate::autopilot::write_current;
 
     #[test]
     fn a_state_is_named_as_it_is_serialized() {
@@ -681,6 +714,79 @@ mod tests {
                 serde_json::json!(state.as_str())
             );
         }
+    }
+
+    #[test]
+    fn colliding_repo_cannot_read_or_change_another_repos_config() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = "foo-bar/baz";
+        let collision = "foo/bar-baz";
+        propose_gate_config(&db, owner, vec!["owner command".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, owner, Some(30)).unwrap();
+        approve_gate_config(&db, owner).unwrap();
+        for error in [
+            get_gate_config(&db, collision).unwrap_err(),
+            is_gate_config_approved(&db, collision).unwrap_err(),
+            super::super::run::approved_gate_commands(&db, collision).unwrap_err(),
+            wall_clock_timeout(&db, collision).unwrap_err(),
+            approve_gate_config(&db, collision).unwrap_err(),
+            set_wall_clock_timeout(&db, collision, Some(60)).unwrap_err(),
+            propose_gate_config(&db, collision, vec!["other".into()], vec![]).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(owner), "{error}");
+        }
+        let config = get_gate_config(&db, owner).unwrap().unwrap();
+        assert_eq!(config.state, GateConfigState::Approved);
+        assert_eq!(config.gate_commands(), &["owner command"]);
+        assert_eq!(config.wall_clock_timeout_secs, Some(30));
+    }
+
+    #[test]
+    fn concurrent_colliding_proposals_cannot_overwrite_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path).unwrap();
+        db.migrate().unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = ["foo-bar/baz", "foo/bar-baz"]
+            .into_iter()
+            .map(|repo| {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let db = Database::open(&path).unwrap();
+                    barrier.wait();
+                    (
+                        repo,
+                        propose_gate_config(&db, repo, vec![repo.into()], vec![]),
+                    )
+                })
+            })
+            .collect();
+        let outcomes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let (owner, _) = outcomes.iter().find(|(_, result)| result.is_ok()).unwrap();
+        let (_, refused) = outcomes.iter().find(|(_, result)| result.is_err()).unwrap();
+        assert!(refused.as_ref().unwrap_err().to_string().contains(owner));
+        assert_eq!(
+            get_gate_config(&db, owner)
+                .unwrap()
+                .unwrap()
+                .gate_commands(),
+            &[*owner]
+        );
+    }
+
+    #[test]
+    fn broken_config_with_known_other_owner_cannot_be_replaced() {
+        let db = Database::open_in_memory().unwrap();
+        write_current(
+            &db,
+            &gate_config_key("foo-bar/baz"),
+            r#"{"repo":"foo-bar/baz","gate_commands":[]}"#,
+        )
+        .unwrap();
+        let err = propose_gate_config(&db, "foo/bar-baz", vec!["test".into()], vec![]).unwrap_err();
+        assert!(err.to_string().contains("foo-bar/baz"));
     }
 
     // ── rung 7: the per-repo wall-clock bound ───────────────────────────
