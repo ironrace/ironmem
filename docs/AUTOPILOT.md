@@ -984,10 +984,12 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   (`Owner-Repo`, asked about as `owner/repo`; #422), the error prints no
   command line: it says to run `onboard` with that name and `--db <db>` from
   that repo's checkout, then to ask with the name first asked about again,
-  because `status` cannot be asked about the other. For any other, it is
-  `onboard` with the name the repo was onboarded under, which the key gives
-  only as `gate-config:` followed by that name with each `/` written as `-`,
-  then `status` with that name.
+  because `status` cannot be asked about the other. If the row holds a `repo`
+  that cannot be used to replace it under that key, investigate and repair
+  the row first. If it holds no `repo` string, use `onboard` with the name
+  the repo was onboarded under, which the key gives only as `gate-config:`
+  followed by that name with each `/` written as `-`, then `status` with
+  that name.
 - **A config is stored under another spelling of the name**: one that differs
   only in letter case, or in whether it names a host. Like the error above,
   this is one only when no config is stored under the asked name's own key.

@@ -742,9 +742,14 @@ fn broken_under_another_name(asked: &RepoName, db: &DbPath, rows: &[BrokenGateCo
                      again ({held:?} is not a name `status` accepts, #422)"
                 ),
             },
-            // The row holds no name it could have been onboarded under, and
-            // a key cannot be turned back into a name, so the reader is told
-            // how the two relate.
+            // A mismatched or unusable held name prevents onboarding the
+            // original name too. Do not suggest a command that will refuse.
+            None if row.repo().is_some() => format!(
+                "investigate and repair the config under '{}' before onboarding; its held \
+                 `repo` cannot identify a usable owner for that key",
+                row.storage_key()
+            ),
+            // With no held owner, a key cannot be turned back into a name.
             None => format!(
                 "run `ironmem autopilot onboard` with the name it was onboarded under and `--db \
                  {quoted_db}` (its key is `gate-config:` followed by that name with each `/` \
@@ -2801,6 +2806,18 @@ mod tests {
     }
 
     #[test]
+    fn damaged_positional_config_reports_its_owner_as_collision() {
+        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01",null,30]"#;
+        let (_dir, path) = db_with_raw_config("foo-bar/baz", raw);
+        let err = read_gate_config_status(&path, &repo("foo/bar-baz")).unwrap_err();
+        assert!(
+            matches!(&err, StatusError::BrokenKeyCollision { row, .. } if row.repo() == Some("foo-bar/baz")),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("foo-bar/baz"));
+    }
+
+    #[test]
     fn a_broken_row_under_another_spelling_gets_no_command_for_a_name_stored_under_another_key() {
         // The row is under `gate-config:Owner-Repo` and holds
         // `github.com/owner/repo`, whose own key is
@@ -2819,9 +2836,9 @@ mod tests {
             "{err:?}"
         );
         let message = err.to_string();
+        assert!(message.contains("investigate and repair"), "{message}");
         assert!(
-            message
-                .contains("run `ironmem autopilot onboard` with the name it was onboarded under"),
+            !message.contains("with the name it was onboarded under"),
             "{message}"
         );
         assert!(
@@ -3087,11 +3104,9 @@ mod tests {
             !message.contains("with the name that config holds"),
             "{message}"
         );
+        assert!(message.contains("investigate and repair"), "{message}");
         assert!(
-            message.ends_with(
-                "(its key is `gate-config:` followed by that name with each `/` written as `-`), \
-                 then ask with that name"
-            ),
+            !message.contains("with the name it was onboarded under"),
             "{message}"
         );
     }

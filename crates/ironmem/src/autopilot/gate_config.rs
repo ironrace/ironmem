@@ -274,8 +274,8 @@ impl BrokenGateConfig {
         &self.storage_key[GATE_CONFIG_KEY_PREFIX.len()..]
     }
 
-    /// The row's own `repo`, when its content is a JSON object that holds one
-    /// as a string. `None` otherwise.
+    /// The row's own `repo`, when recoverable from a structurally valid config
+    /// or from a JSON object that holds it as a string. `None` otherwise.
     pub fn repo(&self) -> Option<&str> {
         self.repo.as_deref()
     }
@@ -421,9 +421,13 @@ fn parse_stored(slug: &str, content: &str) -> Result<GateConfig, BrokenGateConfi
         .map_err(|error| BrokenGateConfig::new(slug, content, error))
 }
 
-/// The `repo` that row content holds, read without [`GateConfig`]'s guard:
-/// `Some` when the content is a JSON object whose `repo` is a string.
+/// Recover an owner without applying the gate validation guard. A structurally
+/// valid sequence can carry an invalid gate; damaged objects may still carry
+/// a repo even when other required fields cannot be decoded.
 fn held_repo(content: &str) -> Option<String> {
+    if let Ok(shadow) = serde_json::from_str::<GateConfigShadow>(content) {
+        return Some(shadow.repo);
+    }
     serde_json::from_str::<serde_json::Value>(content)
         .ok()?
         .get("repo")?
@@ -433,8 +437,8 @@ fn held_repo(content: &str) -> Option<String> {
 
 fn check_owner(repo: &str, content: &str) -> Result<(), MemoryError> {
     // A valid config may deserialize from a JSON sequence as well as an
-    // object. Prefer its typed repo; inspect the raw object only when parsing
-    // fails, so damaged rows with a known owner remain protected too.
+    // object. Prefer its typed repo; recover the owner when validation fails
+    // so damaged rows with a known owner remain protected too.
     let owner = serde_json::from_str::<GateConfig>(content)
         .map(|config| config.repo)
         .ok()
@@ -777,6 +781,42 @@ mod tests {
                 .unwrap()
                 .content,
             raw
+        );
+    }
+
+    #[test]
+    fn damaged_positional_config_preserves_its_owner() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = "foo-bar/baz";
+        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01",null,30]"#;
+        write_current(&db, &gate_config_key(owner), raw).unwrap();
+        let err =
+            propose_gate_config(&db, "foo/bar-baz", vec!["other".into()], vec![]).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::GateConfigRepoMismatch { ref owner, .. } if owner == "foo-bar/baz")
+        );
+        assert_eq!(
+            read_current(&db, &gate_config_key(owner))
+                .unwrap()
+                .unwrap()
+                .content,
+            raw
+        );
+        let broken = parse_stored(&repo_slug(owner), raw).unwrap_err();
+        assert_eq!(broken.repo(), Some(owner));
+    }
+
+    #[test]
+    fn mismatch_error_escapes_control_characters_in_both_names() {
+        let err = MemoryError::GateConfigRepoMismatch {
+            requested: "foo\nbar".into(),
+            owner: "foo\u{7}bar".into(),
+        }
+        .to_string();
+        assert!(!err.contains('\n') && !err.contains('\u{7}'), "{err:?}");
+        assert!(
+            err.contains(r"foo\nbar") && err.contains(r"foo\u{7}bar"),
+            "{err:?}"
         );
     }
 
