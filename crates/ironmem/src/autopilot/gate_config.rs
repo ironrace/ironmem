@@ -432,7 +432,14 @@ fn held_repo(content: &str) -> Option<String> {
 }
 
 fn check_owner(repo: &str, content: &str) -> Result<(), MemoryError> {
-    if let Some(owner) = held_repo(content) {
+    // A valid config may deserialize from a JSON sequence as well as an
+    // object. Prefer its typed repo; inspect the raw object only when parsing
+    // fails, so damaged rows with a known owner remain protected too.
+    let owner = serde_json::from_str::<GateConfig>(content)
+        .map(|config| config.repo)
+        .ok()
+        .or_else(|| held_repo(content));
+    if let Some(owner) = owner {
         if owner != repo {
             return Err(MemoryError::GateConfigRepoMismatch {
                 requested: repo.to_owned(),
@@ -739,6 +746,38 @@ mod tests {
         assert_eq!(config.state, GateConfigState::Approved);
         assert_eq!(config.gate_commands(), &["owner command"]);
         assert_eq!(config.wall_clock_timeout_secs, Some(30));
+    }
+
+    #[test]
+    fn positional_config_rejects_colliding_repo_on_reads_and_writes() {
+        let db = Database::open_in_memory().unwrap();
+        let owner = "foo-bar/baz";
+        let collision = "foo/bar-baz";
+        let raw = r#"["foo-bar/baz","approved",["owner command"],[],["owner command"],"2026-01-01",null,30]"#;
+        let parsed: GateConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.repo, owner);
+        write_current(&db, &gate_config_key(owner), raw).unwrap();
+        for error in [
+            get_gate_config(&db, collision).unwrap_err(),
+            is_gate_config_approved(&db, collision).unwrap_err(),
+            super::super::run::approved_gate_commands(&db, collision).unwrap_err(),
+            wall_clock_timeout(&db, collision).unwrap_err(),
+            approve_gate_config(&db, collision).unwrap_err(),
+            set_wall_clock_timeout(&db, collision, Some(60)).unwrap_err(),
+            propose_gate_config(&db, collision, vec!["other".into()], vec![]).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, MemoryError::GateConfigRepoMismatch { ref owner, .. } if owner == "foo-bar/baz"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            read_current(&db, &gate_config_key(owner))
+                .unwrap()
+                .unwrap()
+                .content,
+            raw
+        );
     }
 
     #[test]
