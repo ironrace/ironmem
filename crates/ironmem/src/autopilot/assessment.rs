@@ -204,6 +204,7 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.round == 0
         || a.state != State::Incomplete
         || a.decision.is_some()
+        || !a.missing_or_skipped.is_empty()
         || !a.reviews.is_empty()
         || !a.checks.is_empty()
         || a.key.repo.is_empty()

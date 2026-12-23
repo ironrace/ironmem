@@ -1064,3 +1064,17 @@ fn completed_assessment_missing_a_reference_fails_closed() {
     super::write_current(&db, &id, &serde_json::to_string(&damaged).unwrap()).unwrap();
     assert!(assessment::latest(&db, &k.repo, k.issue, k.pr).is_err());
 }
+
+#[test]
+fn initial_missing_steps_cannot_persist_unscrubbed_text() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let mut a = Assessment::new(1, k, Tier::Standard, vec![], vec![request()], vec![]);
+    let fixture = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyz");
+    a.missing_or_skipped.push(fixture.clone());
+    assert!(assessment::create(&db, &a).is_err());
+    let rows = db
+        .get_drawers(Some(super::WING), Some(super::ROOM), usize::MAX)
+        .unwrap();
+    assert!(rows.iter().all(|row| !row.content.contains(&fixture)));
+}
