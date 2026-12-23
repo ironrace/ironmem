@@ -491,8 +491,15 @@ pub fn plan_queue(
                     deferred.push(Deferred {
                         issue: IssueRef::new(backlog.repo.clone(), listing.number),
                         priority: Priority::of(&listing.labels),
-                        reason: DeferReason::GateConfigRepoMismatch {
-                            owner: owner.clone(),
+                        reason: if budget_exhausted {
+                            DeferReason::DailyBudgetExhausted {
+                                spent_usd: spent_today_usd,
+                                budget_usd: config.daily_budget_usd,
+                            }
+                        } else {
+                            DeferReason::GateConfigRepoMismatch {
+                                owner: owner.clone(),
+                            }
                         },
                     });
                 }
@@ -845,6 +852,30 @@ mod tests {
         assert!(serde_json::to_string(&plan.deferred[0].reason)
             .unwrap()
             .contains("foo-bar/baz"));
+    }
+
+    #[test]
+    fn exhausted_daily_budget_takes_precedence_over_colliding_repo() {
+        let db = approved(&["foo-bar/baz"]);
+        let mut cfg = config();
+        cfg.daily_budget_usd = 10.0;
+        cfg.max_budget_usd = 2.5;
+        budget::accumulate_daily_spend(&db, &today_utc(), 8.0).unwrap();
+        let plan = plan_queue(
+            &db,
+            &[backlog("foo/bar-baz", vec![ready(1)])],
+            &empty_registry(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(plan.dispatch.is_empty());
+        assert_eq!(
+            reason_for(&plan, 1),
+            DeferReason::DailyBudgetExhausted {
+                spent_usd: 8.0,
+                budget_usd: 10.0
+            }
+        );
     }
 
     #[test]
