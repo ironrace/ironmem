@@ -431,7 +431,9 @@ fn held_repo(content: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(content).ok()?;
     match &value {
         serde_json::Value::Object(map) => map.get("repo"),
-        serde_json::Value::Array(items) => items.first(),
+        // A positional config has at least six fields through proposed_at.
+        // Short unrelated arrays do not establish an owner.
+        serde_json::Value::Array(items) if items.len() >= 6 => items.first(),
         _ => None,
     }?
     .as_str()
