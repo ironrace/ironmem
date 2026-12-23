@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, master]
 
+# PR refs are unique per pull request, including same-named fork branches.
+# A late retry must never cancel a newer running build.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -22,6 +28,9 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
+
+      - name: macOS allocation retry self-test
+        run: python3 scripts/test_retry_macos.py
 
       - name: collab template lint
         run: python3 scripts/check_collab_turn_templates.py

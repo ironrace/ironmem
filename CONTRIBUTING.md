@@ -52,6 +52,19 @@ Notes:
 - `scripts/mcp_smoke_test.py` starts a real `ironmem serve` process in noop-embedder mode and sends a live `initialize` call over stdio.
 - The smoke test uses an isolated temp DB and disables auto-bootstrap/migration so it stays fast and deterministic.
 
+## CI retries
+
+New CI runs cancel older runs for the same pull request or pushed branch.
+A retry does not cancel a newer running build. Release workflows are separate.
+
+If GitHub reports that no hosted runner acquired the macOS job, the default
+branch's retry workflow can rerun that job and its dependents, up to three
+total attempts including manual reruns. It requires zero executed steps,
+no other job failure, and a matching branch or open PR head. Ambiguous or
+missing PR metadata skips retry. Test failures, build failures and cancelled
+workflows need separate investigation. Run `python3 scripts/test_retry_macos.py`
+to check the retry rules locally.
+
 ## Quick Binary Build
 
 For a local release-style binary:
