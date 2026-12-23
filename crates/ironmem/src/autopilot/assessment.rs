@@ -261,8 +261,114 @@ pub fn latest(
         {
             return Err(invalid("invalid latest assessment"));
         }
+        validate_evidence(db, &a)?;
         Ok(Some(a))
     })
+}
+
+/// Read an exact historical round without knowing its snapshot in advance.
+pub fn by_round(
+    db: &Database,
+    repo: &str,
+    issue: u64,
+    pr: u64,
+    round: u64,
+) -> Result<Option<Assessment>, MemoryError> {
+    db.with_transaction(|_| {
+        let rk = format!("assessment:v1:round:{}", digest(&(repo, issue, pr, round))?);
+        let Some(a) = get::<Assessment>(db, &rk)? else {
+            return Ok(None);
+        };
+        if a.version != VERSION
+            || a.round != round
+            || a.key.repo != repo
+            || a.key.issue != issue
+            || a.key.pr != pr
+        {
+            return Err(invalid("invalid assessment identity"));
+        }
+        validate_evidence(db, &a)?;
+        Ok(Some(a))
+    })
+}
+
+fn validate_evidence(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
+    if a.required_roles.is_empty()
+        || a.tier < a.key.minimum
+        || a.required_roles.iter().enumerate().any(|(i, role)| {
+            !role.valid() || a.required_roles[..i].iter().any(|r| r.role == role.role)
+        })
+        || a.required_checks
+            .iter()
+            .enumerate()
+            .any(|(i, check)| !safe_check(check) || a.required_checks[..i].contains(check))
+        || (mutable(a) && a.decision.is_some())
+        || (!mutable(a) && a.decision.as_ref().is_none_or(|d| d.trim().is_empty()))
+        || (a.state == State::Complete
+            && (a.reviews.len() != a.required_roles.len()
+                || a.checks.len() != a.required_checks.len()
+                || !a.missing_or_skipped.is_empty()))
+    {
+        return Err(invalid("invalid assessment state or requirements"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &a.reviews {
+        let e: ReviewEvidence = get(db, id)?.ok_or_else(|| invalid("missing review evidence"))?;
+        let expected = format!(
+            "assessment:v1:review:{}",
+            digest(&(&a.key.repo, a.key.issue, a.key.pr, a.round, &e.request.role))?
+        );
+        let claim = format!("assessment:v1:source:{}", digest(&e.source)?);
+        if !seen.insert(id)
+            || *id != expected
+            || !a.required_roles.contains(&e.request)
+            || !e.request.valid()
+            || e.key != a.key
+            || e.source.repo != a.key.repo
+            || e.source.pr != a.key.pr
+            || e.source.commit != a.key.head
+            || e.source.provider.is_empty()
+            || e.source.review_id.is_empty()
+            || e.result.reviewed_sha != a.key.head
+            || e.result.slot != e.request.slot
+            || e.result.requested_model != e.request.model
+            || (e.request.slot == Slot::Opus && e.result.actual_model != OPUS_MODEL)
+            || get::<String>(db, &claim)?.as_deref() != Some(id.as_str())
+        {
+            return Err(invalid("invalid review evidence or source claim"));
+        }
+    }
+    seen.clear();
+    for id in &a.checks {
+        let e: CheckEvidence = get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
+        let expected = format!(
+            "assessment:v1:check:{}",
+            digest(&(&a.key.repo, a.key.issue, a.key.pr, a.round, &e.check))?
+        );
+        if !seen.insert(id)
+            || *id != expected
+            || !a.required_checks.contains(&e.check)
+            || !safe_check(&e.check)
+            || e.verification.key != a.key
+            || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
+            || (a.state == State::Complete
+                && matches!(
+                    e.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                ))
+            || e.verification.artifact.as_ref().is_some_and(|artifact| {
+                artifact.check != e.check
+                    || !safe_check(&artifact.check)
+                    || artifact
+                        .argv
+                        .iter()
+                        .any(|arg| super::scrub::scrub_secrets(arg).1)
+            })
+        {
+            return Err(invalid("invalid check evidence"));
+        }
+    }
+    Ok(())
 }
 
 fn load(db: &Database, key: &SnapshotKey, round: u64) -> Result<Assessment, MemoryError> {
@@ -271,6 +377,7 @@ fn load(db: &Database, key: &SnapshotKey, round: u64) -> Result<Assessment, Memo
     if a.version != VERSION || a.key != *key || a.round != round {
         return Err(invalid("assessment snapshot mismatch"));
     }
+    validate_evidence(db, &a)?;
     Ok(a)
 }
 
@@ -328,6 +435,7 @@ pub fn record_check(
     e: &CheckEvidence,
 ) -> Result<(), MemoryError> {
     if !safe_check(&e.check)
+        || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
         || e.verification.artifact.as_ref().is_some_and(|artifact| {
             !safe_check(&artifact.check)
                 || artifact

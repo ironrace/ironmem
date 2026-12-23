@@ -2,6 +2,7 @@ use super::assessment::{self, Assessment, State};
 use super::snapshot::SnapshotKey;
 use super::tier::Tier;
 use crate::db::schema::Database;
+use sha2::Digest;
 
 fn key(head: &str) -> SnapshotKey {
     SnapshotKey {
@@ -233,8 +234,9 @@ fn skipped_check_cannot_be_settled_as_complete() {
     let mut bad_key = k.clone();
     bad_key.base = "different".into();
     let mut ev = assessment::CheckEvidence {
-        check,
+        check: check.clone(),
         verification: Verification {
+            check_digest: Some(check.fingerprint()),
             key: bad_key,
             outcome: Outcome::Skipped,
             reason: "not run".into(),
@@ -366,8 +368,9 @@ fn empty_round_and_mismatched_check_artifact_are_rejected() {
         file: None,
     };
     let e = assessment::CheckEvidence {
-        check,
+        check: check.clone(),
         verification: Verification {
+            check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::NotReproduced,
             reason: "ok".into(),
@@ -506,8 +509,9 @@ fn unfinished_round_can_retry_skipped_check() {
     assessment::create(&db, &a).unwrap();
     assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
     let mut e = assessment::CheckEvidence {
-        check,
+        check: check.clone(),
         verification: Verification {
+            check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::Skipped,
             reason: "offline".into(),
@@ -633,6 +637,7 @@ fn secret_bearing_checks_and_artifacts_are_rejected_before_storage() {
     let ev = assessment::CheckEvidence {
         check: safe.clone(),
         verification: Verification {
+            check_digest: Some(safe.fingerprint()),
             key: k.clone(),
             outcome: Outcome::NotReproduced,
             reason: "ok".into(),
@@ -804,8 +809,9 @@ fn every_mutation_advances_revision_including_check_retry() {
     assert_eq!(current().revision, rev + 1);
     rev += 1;
     let mut e = assessment::CheckEvidence {
-        check,
+        check: check.clone(),
         verification: Verification {
+            check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::Skipped,
             reason: "not run".into(),
@@ -825,4 +831,236 @@ fn every_mutation_advances_revision_including_check_retry() {
     rev += 1;
     assessment::settle(&db, &current(), State::Held, "hold".into()).unwrap();
     assert_eq!(current().revision, rev + 1);
+}
+
+#[test]
+fn deleted_and_substituted_reviews_fail_closed_on_read_reuse_and_settle() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    let e = evidence(&k);
+    assessment::record_review(&db, &k, 1, &e).unwrap();
+    let observed = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    let id = observed.reviews[0].clone();
+    let mut substituted = e.clone();
+    substituted.result.reviewed_sha = "other".into();
+    super::write_current(&db, &id, &serde_json::to_string(&substituted).unwrap()).unwrap();
+    assert!(assessment::latest(&db, &k.repo, k.issue, k.pr).is_err());
+    assert!(assessment::review_results(&db, &k, 1).is_err());
+    assert!(assessment::reusable_review(&db, &k, 1, &request()).is_err());
+    assert!(assessment::settle(&db, &observed, State::Complete, "pass".into()).is_err());
+    super::write_current(&db, &id, &serde_json::to_string(&e).unwrap()).unwrap();
+    db.delete_drawer(&super::logical_drawer_id(&id)).unwrap();
+    assert!(assessment::latest(&db, &k.repo, k.issue, k.pr).is_err());
+    assert!(assessment::settle(&db, &observed, State::Complete, "pass".into()).is_err());
+}
+
+#[test]
+fn missing_source_claim_cannot_reuse_or_complete_review() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    let e = evidence(&k);
+    assessment::record_review(&db, &k, 1, &e).unwrap();
+    let observed = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    let source_key = format!(
+        "assessment:v1:source:{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(&e.source).unwrap())
+    );
+    db.delete_drawer(&super::logical_drawer_id(&source_key))
+        .unwrap();
+    assert!(assessment::reusable_review(&db, &k, 1, &request()).is_err());
+    assert!(assessment::settle(&db, &observed, State::Complete, "pass".into()).is_err());
+}
+
+#[test]
+fn previous_round_and_check_are_readable_after_restart_and_new_head() {
+    use super::focused::{Check, Outcome, Verification};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Database::open(&path).unwrap();
+    db.migrate().unwrap();
+    let k = key("head1");
+    let check = Check {
+        name: "old_test".into(),
+        file: None,
+    };
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![check.clone()],
+    );
+    assessment::create(&db, &a).unwrap();
+    assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
+    let e = assessment::CheckEvidence {
+        check: check.clone(),
+        verification: Verification {
+            key: k.clone(),
+            check_digest: Some(check.fingerprint()),
+            outcome: Outcome::NotReproduced,
+            reason: "ok".into(),
+            exit_code: Some(0),
+            artifact: None,
+        },
+    };
+    assessment::record_check(&db, &k, 1, &e).unwrap();
+    let current = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    assessment::settle(&db, &current, State::Held, "human".into()).unwrap();
+    let next = Assessment::new(
+        2,
+        key("head2"),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &next).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let old = assessment::by_round(&db, &k.repo, k.issue, k.pr, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.key, k);
+    assert_eq!(old.decision.as_deref(), Some("human"));
+    assert_eq!(
+        assessment::check_results(&db, &old.key, 1).unwrap(),
+        vec![e]
+    );
+}
+
+#[test]
+fn named_check_result_cannot_be_assigned_to_a_different_check() {
+    use super::focused::{Check, Outcome, Verification};
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let first = Check {
+        name: "first".into(),
+        file: None,
+    };
+    let second = Check {
+        name: "second".into(),
+        file: None,
+    };
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![first.clone(), second.clone()],
+    );
+    assessment::create(&db, &a).unwrap();
+    let ev = assessment::CheckEvidence {
+        check: second,
+        verification: Verification {
+            key: k.clone(),
+            check_digest: Some(first.fingerprint()),
+            outcome: Outcome::NotReproduced,
+            reason: "passed first".into(),
+            exit_code: Some(0),
+            artifact: None,
+        },
+    };
+    assert!(assessment::record_check(&db, &k, 1, &ev).is_err());
+}
+
+#[test]
+fn substituted_check_result_cannot_be_read_or_settled() {
+    use super::focused::{Check, Outcome, Verification};
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let check = Check {
+        name: "first".into(),
+        file: None,
+    };
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![check.clone()],
+    );
+    assessment::create(&db, &a).unwrap();
+    assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
+    let mut e = assessment::CheckEvidence {
+        check: check.clone(),
+        verification: Verification {
+            key: k.clone(),
+            check_digest: Some(check.fingerprint()),
+            outcome: Outcome::NotReproduced,
+            reason: "ok".into(),
+            exit_code: Some(0),
+            artifact: None,
+        },
+    };
+    assessment::record_check(&db, &k, 1, &e).unwrap();
+    let observed = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    e.check.name = "different".into();
+    super::write_current(
+        &db,
+        &observed.checks[0],
+        &serde_json::to_string(&e).unwrap(),
+    )
+    .unwrap();
+    assert!(assessment::check_results(&db, &k, 1).is_err());
+    assert!(assessment::latest(&db, &k.repo, k.issue, k.pr).is_err());
+    assert!(assessment::settle(&db, &observed, State::Complete, "pass".into()).is_err());
+}
+
+#[test]
+fn completed_assessment_missing_a_reference_fails_closed() {
+    let db = Database::open_in_memory().unwrap();
+    let k = key("head");
+    let a = Assessment::new(
+        1,
+        k.clone(),
+        Tier::Standard,
+        vec![],
+        vec![request()],
+        vec![],
+    );
+    assessment::create(&db, &a).unwrap();
+    assessment::record_review(&db, &k, 1, &evidence(&k)).unwrap();
+    let current = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    assessment::settle(&db, &current, State::Complete, "pass".into()).unwrap();
+    let mut damaged = assessment::latest(&db, &k.repo, k.issue, k.pr)
+        .unwrap()
+        .unwrap();
+    damaged.reviews.clear();
+    let id = format!(
+        "assessment:v1:round:{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(&(&k.repo, k.issue, k.pr, 1_u64)).unwrap())
+    );
+    super::write_current(&db, &id, &serde_json::to_string(&damaged).unwrap()).unwrap();
+    assert!(assessment::latest(&db, &k.repo, k.issue, k.pr).is_err());
 }

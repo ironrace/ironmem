@@ -795,3 +795,31 @@ fn vendor_fixture_itoa(dir: &Path) {
         .unwrap()
         .success());
 }
+
+#[test]
+fn focused_verify_stamps_named_check_even_without_replay_artifact() {
+    use crate::autopilot::focused::{self, Check, Outcome};
+    use crate::autopilot::gate_config::GateConfig;
+    let (tmp, mut views) = fixture();
+    let snapshot = resolve(tmp.path(), &mut views).unwrap();
+    let gate: GateConfig = serde_json::from_value(serde_json::json!({"repo":"org/repo", "state":"pending", "gate_commands":["cargo test"], "proposed_at":"now", "approved_at":null})).unwrap();
+    let a = Check {
+        name: "first".into(),
+        file: None,
+    };
+    let b = Check {
+        name: "second".into(),
+        file: None,
+    };
+    let first = focused::verify(&snapshot, &gate, &a, Path::new("/unused"));
+    let second = focused::verify(&snapshot, &gate, &b, Path::new("/unused"));
+    assert_eq!(first.outcome, Outcome::Skipped);
+    assert!(first.artifact.is_none());
+    assert_eq!(first.check_digest, Some(a.fingerprint()));
+    assert_eq!(second.check_digest, Some(b.fingerprint()));
+    assert_ne!(first.check_digest, second.check_digest);
+    let mut old = serde_json::to_value(&first).unwrap();
+    old.as_object_mut().unwrap().remove("check_digest");
+    let legacy: focused::Verification = serde_json::from_value(old).unwrap();
+    assert!(legacy.check_digest.is_none());
+}
