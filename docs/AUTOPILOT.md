@@ -949,8 +949,8 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
     names the key, the database, the parse error and that `repo`, and gives
     no command for the name asked about. When the `repo` is a name stored
     under that key, the error says not to onboard the name asked about into
-    this database, because that would replace the other repo's config
-    (#421); when it is also a name `status` accepts, the error ends with the
+    this database, because onboard refuses the mismatch; when it is also a
+    name `status` accepts, the error ends with the
     `onboard` and `approve` commands that replace the config under that
     name, to be run from that repo's checkout and not the asked repo's. When
     the `repo` is not a name stored under that key (`someone/else` under the
@@ -960,12 +960,11 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   - It names no repo: the config is not JSON, holds no `repo` string, or
     holds one that has no owner and name (`baz`, `/repo`, `owner/`) and is
     not a name stored under that key. The error names the key and the
-    database and shows the `repo` the config holds, if any. It then says
-    that the config may belong to another repo and to check which repo was
-    onboarded into this database before replacing it (#421), and after that
-    gives the `onboard` and `approve` commands for the name asked about. The
-    warning is given for every name, because every name shares its key with
-    another.
+    database and shows the `repo` the config holds, if any. It says the
+    config may belong to another repo and to check which repo was onboarded
+    before replacing it. If the row holds a different `repo` string, onboard
+    refuses it and the row must be investigated and repaired first. If it
+    holds no string, the report gives `onboard` and `approve` commands.
 - **A config that does not parse could be this repo's under another spelling
   of its name.** This is an error when no config is stored under the asked
   name's own key. It names each such config by the key it is stored under,
@@ -985,10 +984,12 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   (`Owner-Repo`, asked about as `owner/repo`; #422), the error prints no
   command line: it says to run `onboard` with that name and `--db <db>` from
   that repo's checkout, then to ask with the name first asked about again,
-  because `status` cannot be asked about the other. For any other, it is
-  `onboard` with the name the repo was onboarded under, which the key gives
-  only as `gate-config:` followed by that name with each `/` written as `-`,
-  then `status` with that name.
+  because `status` cannot be asked about the other. If the row holds a `repo`
+  that cannot be used to replace it under that key, investigate and repair
+  the row first. If it holds no `repo` string, use `onboard` with the name
+  the repo was onboarded under, which the key gives only as `gate-config:`
+  followed by that name with each `/` written as `-`, then `status` with
+  that name.
 - **A config is stored under another spelling of the name**: one that differs
   only in letter case, or in whether it names a host. Like the error above,
   this is one only when no config is stored under the asked name's own key.
@@ -1004,10 +1005,10 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   asked name's key parses, and its `repo` is not the name asked about. When
   that `repo` is a name stored under the key, the two names share it. The
   error names the key, the database and the repo the config belongs to, and
-  says not to onboard the name asked about into this database, because that
-  would replace the other repo's config (#421); use a separate database
-  (`--db`) for one of the two. When the `repo` is not a name stored under
-  the key, no `onboard` wrote the config as it stands: the error says so and
+  says to use a separate database (`--db`) for one of the two. Onboard,
+  approve, timeout and dispatch refuse the mismatched name; queue and advance
+  report the affected issues and continue with other repos. When the `repo`
+  is not a name stored under the key, no `onboard` wrote the config as it stands: the error says so and
   says to check where the config came from before anything replaces it.
   Neither error gives a command, and both show the `repo` with any control
   character in it escaped. A config under that key that does not parse and

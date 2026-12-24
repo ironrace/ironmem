@@ -272,6 +272,8 @@ pub enum SkipReason {
     /// review prompt from. Named here so the operator reads "onboard this
     /// repo" rather than a per-issue error.
     RepoNotApproved,
+    /// A different repo owns this gate config storage key.
+    GateConfigRepoMismatch { owner: String },
     /// Rung 6's label eligibility said no. An `agent:exhausted` or
     /// `agent:blocked` issue is one a human has taken back.
     NotEligible { eligibility: DispatchEligibility },
@@ -569,7 +571,21 @@ pub fn plan_advance(
 
     for backlog in backlogs {
         validate_repo(&backlog.repo)?;
-        let repo_approved = gate_config::is_gate_config_approved(db, &backlog.repo)?;
+        let repo_approved = match gate_config::is_gate_config_approved(db, &backlog.repo) {
+            Ok(approved) => approved,
+            Err(MemoryError::GateConfigRepoMismatch { owner, .. }) => {
+                for listing in &backlog.issues {
+                    skipped.push(Skipped {
+                        issue: IssueRef::new(backlog.repo.clone(), listing.number),
+                        reason: SkipReason::GateConfigRepoMismatch {
+                            owner: owner.clone(),
+                        },
+                    });
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let repo_path = config
             .targets
             .iter()
@@ -2014,6 +2030,61 @@ mod tests {
         let roots = tempfile::tempdir().unwrap();
         worktree::ensure_worktree(repo.path(), roots.path(), &issue(), "HEAD").unwrap();
         (repo, roots)
+    }
+
+    #[test]
+    fn collision_is_reported_and_other_repo_advances() {
+        let db = approved_db();
+        gate_config::propose_gate_config(&db, "foo-bar/baz", vec!["test".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, "foo-bar/baz").unwrap();
+        record_success(&db, &issue(), Some(GREEN));
+        let root = tempfile::tempdir().unwrap();
+        let mut backlogs = backlog(vec![listing(283, &["agent:ready"])]);
+        backlogs.insert(
+            0,
+            queue::RepoBacklog {
+                repo: "foo/bar-baz".into(),
+                issues: vec![listing(1, &["agent:ready"])],
+            },
+        );
+        let (candidates, skipped) =
+            plan_advance(&db, &backlogs, &config(root.path(), root.path())).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].issue, issue());
+        assert_eq!(skipped.len(), 1);
+        assert!(serde_json::to_string(&skipped[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
+    }
+
+    #[test]
+    fn damaged_positional_owner_is_reported_and_other_repo_continues() {
+        let db = approved_db();
+        gate_config::propose_gate_config(&db, "foo-bar/baz", vec!["test".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, "foo-bar/baz").unwrap();
+        gate_config::testing::store_raw_gate_config(
+            &db,
+            "foo-bar/baz",
+            r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#,
+        );
+        record_success(&db, &issue(), Some(GREEN));
+        let root = tempfile::tempdir().unwrap();
+        let mut backlogs = backlog(vec![listing(283, &["agent:ready"])]);
+        backlogs.insert(
+            0,
+            queue::RepoBacklog {
+                repo: "foo/bar-baz".into(),
+                issues: vec![listing(1, &["agent:ready"])],
+            },
+        );
+        let (candidates, skipped) =
+            plan_advance(&db, &backlogs, &config(root.path(), root.path())).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].issue, issue());
+        assert_eq!(skipped.len(), 1);
+        assert!(serde_json::to_string(&skipped[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
     }
 
     // ── plan_advance: who is a candidate ────────────────────────────────

@@ -307,6 +307,8 @@ pub enum DeferReason {
     /// dispatchable. `run_issue` refuses too; naming it here means the
     /// operator reads "onboard this repo" instead of a per-issue error.
     RepoNotApproved,
+    /// A different repo owns this gate config storage key.
+    GateConfigRepoMismatch { owner: String },
     /// Rung 6's label eligibility said no.
     NotEligible { eligibility: DispatchEligibility },
     /// Lineage already records a success, and no reviewer has asked for
@@ -482,7 +484,29 @@ pub fn plan_queue(
     let mut deferred: Vec<Deferred> = Vec::new();
 
     for backlog in backlogs {
-        let repo_approved = gate_config::is_gate_config_approved(db, &backlog.repo)?;
+        let repo_approved = match gate_config::is_gate_config_approved(db, &backlog.repo) {
+            Ok(approved) => approved,
+            Err(MemoryError::GateConfigRepoMismatch { owner, .. }) => {
+                for listing in &backlog.issues {
+                    deferred.push(Deferred {
+                        issue: IssueRef::new(backlog.repo.clone(), listing.number),
+                        priority: Priority::of(&listing.labels),
+                        reason: if budget_exhausted {
+                            DeferReason::DailyBudgetExhausted {
+                                spent_usd: spent_today_usd,
+                                budget_usd: config.daily_budget_usd,
+                            }
+                        } else {
+                            DeferReason::GateConfigRepoMismatch {
+                                owner: owner.clone(),
+                            }
+                        },
+                    });
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         for listing in &backlog.issues {
             let issue = IssueRef::new(backlog.repo.clone(), listing.number);
             let priority = Priority::of(&listing.labels);
@@ -807,6 +831,77 @@ mod tests {
             gate_config::approve_gate_config(&db, repo).unwrap();
         }
         db
+    }
+
+    #[test]
+    fn collision_is_reported_and_other_repo_is_queued() {
+        let db = approved(&["foo-bar/baz", OTHER]);
+        let plan = plan_queue(
+            &db,
+            &[
+                backlog("foo/bar-baz", vec![ready(1)]),
+                backlog(OTHER, vec![ready(2)]),
+            ],
+            &empty_registry(),
+            &config(),
+        )
+        .unwrap();
+        assert_eq!(plan.dispatch.len(), 1);
+        assert_eq!(plan.dispatch[0].issue.repo, OTHER);
+        assert_eq!(plan.deferred.len(), 1);
+        assert!(serde_json::to_string(&plan.deferred[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
+    }
+
+    #[test]
+    fn exhausted_daily_budget_takes_precedence_over_colliding_repo() {
+        let db = approved(&["foo-bar/baz"]);
+        let mut cfg = config();
+        cfg.daily_budget_usd = 10.0;
+        cfg.max_budget_usd = 2.5;
+        budget::accumulate_daily_spend(&db, &today_utc(), 8.0).unwrap();
+        let plan = plan_queue(
+            &db,
+            &[backlog("foo/bar-baz", vec![ready(1)])],
+            &empty_registry(),
+            &cfg,
+        )
+        .unwrap();
+        assert!(plan.dispatch.is_empty());
+        assert_eq!(
+            reason_for(&plan, 1),
+            DeferReason::DailyBudgetExhausted {
+                spent_usd: 8.0,
+                budget_usd: 10.0
+            }
+        );
+    }
+
+    #[test]
+    fn damaged_positional_owner_is_reported_and_other_repo_continues() {
+        let db = approved(&["foo-bar/baz", OTHER]);
+        gate_config::testing::store_raw_gate_config(
+            &db,
+            "foo-bar/baz",
+            r#"["foo-bar/baz","approved",["test"],[],null,"2026-01-01",null,"30"]"#,
+        );
+        let plan = plan_queue(
+            &db,
+            &[
+                backlog("foo/bar-baz", vec![ready(1)]),
+                backlog(OTHER, vec![ready(2)]),
+            ],
+            &empty_registry(),
+            &config(),
+        )
+        .unwrap();
+        assert_eq!(plan.dispatch.len(), 1);
+        assert_eq!(plan.dispatch[0].issue.repo, OTHER);
+        assert_eq!(plan.deferred.len(), 1);
+        assert!(serde_json::to_string(&plan.deferred[0].reason)
+            .unwrap()
+            .contains("foo-bar/baz"));
     }
 
     fn config() -> QueueConfig {

@@ -1369,6 +1369,23 @@ mod tests {
     }
 
     #[test]
+    fn onboard_refuses_a_colliding_repo_without_overwriting_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "Cargo.toml", "[workspace]\nmembers = []\n");
+        let db = Database::open_in_memory().unwrap();
+        onboard_repo(&db, "foo-bar/baz", dir.path()).unwrap();
+        let error = onboard_repo(&db, "foo/bar-baz", dir.path()).unwrap_err();
+        assert!(error.to_string().contains("foo-bar/baz"));
+        assert_eq!(
+            super::super::gate_config::get_gate_config(&db, "foo-bar/baz")
+                .unwrap()
+                .unwrap()
+                .repo,
+            "foo-bar/baz"
+        );
+    }
+
+    #[test]
     fn onboard_repo_propagates_inference_failure_without_writing_anything() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
