@@ -1672,3 +1672,50 @@ fn later_review_quotes_objection_ahead_of_long_deep_pass() {
     assert!(prompt.contains("muse independent"));
     assert!(!prompt.contains("All checks approved."));
 }
+
+#[test]
+fn deep_remediation_uses_whole_objections_and_links_omitted_ones() {
+    for repeats in [30, 60] {
+        let f = Fixture::new("billing.rs");
+        for name in ["claude", "muse"] {
+            f.reviewer(name, "documentation", "needs_changes");
+            let path = f.bin.join(name);
+            let script = fs::read_to_string(&path).unwrap();
+            let objection = format!(
+                "{}End of {name} objection.",
+                "Double charge. ".repeat(repeats)
+            );
+            executable(
+                &path,
+                &script.replace(&format!("{name} independent"), &objection),
+            );
+        }
+        let mut args = f.check().to_vec();
+        args.extend(["--remediate", "--merge"]);
+        let a = f.full(true, &args);
+        let brief =
+            ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+                .unwrap()
+                .unwrap()
+                .findings
+                .unwrap();
+        assert!(
+            brief.chars().count() <= 1200 && !brief.contains("reason truncated"),
+            "{brief}"
+        );
+        assert!(brief.contains("End of claude objection."));
+        if repeats == 30 {
+            assert!(brief.contains("End of muse objection."));
+        } else {
+            let id = a["merge"]["evidence"]["drawer_id"].as_str().unwrap();
+            assert!(brief.contains("get_drawer") && brief.contains(id));
+            assert!(f
+                .database()
+                .get_drawer(id)
+                .unwrap()
+                .unwrap()
+                .content
+                .contains("End of muse objection."));
+        }
+    }
+}

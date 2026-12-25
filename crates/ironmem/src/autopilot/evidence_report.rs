@@ -422,14 +422,29 @@ pub(super) fn remediation_reason(
     use super::remediate::MAX_FINDINGS_CHARS;
     // Rebuild the fixing agent's brief independently of the later-review
     // excerpt. Reproductions have first claim on its entire budget.
+    let mut objections = Vec::new();
     let structured = if a.hosted.is_none() {
         let (report, _) = Report::load(db, a, selected, Decision::Remediate)?;
-        let raw = evidence::review_reasons(
+        for reviewer in &report.reviewers {
+            if reviewer.verdict == ReviewVerdict::NeedsChanges {
+                objections.push(if report.reviewers.len() == 1 {
+                    reviewer.reason.clone()
+                } else {
+                    format!("{:?}: {}", reviewer.slot, reviewer.reason)
+                });
+            }
+        }
+        let raw = if objections.is_empty() {
+            // A reproduced defect can override unanimous passes.
             report
                 .reviewers
                 .iter()
-                .map(|r| (r.slot, r.verdict, r.reason.as_str())),
-        );
+                .map(|r| r.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            objections.join("\n")
+        };
         report.brief(Some(&raw))
     } else {
         None
@@ -444,10 +459,21 @@ pub(super) fn remediation_reason(
     let reference = super::read_current(db, &storage_key(a))?
         .map(|d| format!(r#"Evidence: get_drawer({{"id":"{}"}})"#, d.id))
         .unwrap_or_else(|| format!("See PR assessment round {}", a.round));
-    if !hosted {
-        return Ok(reference);
-    }
     let limit = MAX_FINDINGS_CHARS.saturating_sub(reference.chars().count() + 1);
+    if !hosted {
+        let mut remaining = limit;
+        let mut out = String::new();
+        for objection in objections {
+            let size = objection.chars().count() + 1;
+            if size <= remaining {
+                remaining -= size;
+                out.push_str(&objection);
+                out.push('\n');
+            }
+        }
+        out.push_str(&reference);
+        return Ok(out);
+    }
     let comments = assessment::hosted_reason(reason, a.key.pr, limit);
     Ok(format!("{comments}\n{reference}"))
 }
