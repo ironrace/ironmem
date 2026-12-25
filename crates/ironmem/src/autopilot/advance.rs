@@ -869,11 +869,15 @@ pub fn advance_pass(
     reviewer: &mut dyn ReviewRunner,
     config: &AdvanceConfig,
 ) -> Result<AdvanceReport, MemoryError> {
-    advance_with(db, gh_runner, reviewer, config, merge::execute_merge)
+    advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)
 }
 
-type UnconfiguredMerge =
-    fn(&Database, &mut dyn GhRunner, &MergeRequest) -> Result<MergeExecution, MemoryError>;
+#[derive(Clone, Copy)]
+enum UnconfiguredMerge {
+    Hold,
+    #[cfg(test)]
+    GuardChain,
+}
 
 fn advance_with(
     db: &Database,
@@ -892,70 +896,19 @@ fn advance_with(
     // A human merge can close both the PR and its issue. Neither appears
     // in the ready listing. Reconcile only known Deep holds, never dispatch.
     for target in &config.targets {
-        for (issue, pr_number) in merge::deep_holds(db, &target.repo)? {
-            if !advance_would_track(db, &issue)? {
-                continue;
-            }
-            let Some(head_sha) =
-                lineage::get_issue_status(db, &issue)?.and_then(|s| s.best_commit_sha)
-            else {
-                continue;
-            };
-            let lock = if config.dry_run {
-                None
-            } else {
-                match super::issue_lock::try_lock_issue(&target.path, &issue)? {
-                    super::issue_lock::IssueLockAttempt::Acquired(lock) => Some(lock),
-                    super::issue_lock::IssueLockAttempt::Held { .. } => continue,
-                }
-            };
-            if dispatch_state::get_dispatch_state(db, &issue)?.is_some_and(|s| {
-                s.phase() == Some(dispatch_state::DispatchPhase::PausedCompletionUnproven)
-            }) {
+        let holds = match merge::deep_holds(db, &target.repo) {
+            Ok(holds) => holds,
+            Err(e) => {
                 problems.push(AdvanceProblem {
-                    what: format!("reconcile {}", issue.canonical()),
-                    detail: "dispatch completion is unproven, waiting for operator clearance"
-                        .into(),
+                    what: format!("list Deep holds for {}", target.repo),
+                    detail: e.to_string(),
                 });
                 continue;
             }
-            let request = MergeRequest {
-                issue: &issue,
-                pr_number,
-                gate_green: true,
-                strategy: config.strategy,
-                delete_branch: false,
-                dry_run: config.dry_run || !config.merge,
-                round_limit: None,
-            };
-            let reconciled = merge::reconcile_deep(db, gh_runner, &request, &head_sha);
-            drop(lock);
-            match reconciled {
-                Ok(Some(execution)) => {
-                    let candidate = Candidate {
-                        issue: issue.clone(),
-                        issue_title: String::new(),
-                        repo_path: target.path.clone(),
-                        risk_label: None,
-                        green_commit_sha: Some(head_sha.clone()),
-                    };
-                    let cleanup = (!request.dry_run && execution.label_error.is_none())
-                        .then(|| clean_up(db, &candidate, config));
-                    advanced.push(Advanced {
-                        issue,
-                        dispatch_class: "unclassified".into(),
-                        step: AdvanceStep::Merge {
-                            pr_number,
-                            head_sha,
-                            gate_green: true,
-                        },
-                        review: None,
-                        follow_up_retries: vec![],
-                        remediation: None,
-                        merge: Some(execution),
-                        cleanup,
-                    });
-                }
+        };
+        for (issue, pr_number) in holds {
+            match reconcile_held(db, gh_runner, config, target, &issue, pr_number) {
+                Ok(Some(step)) => advanced.push(step),
                 Ok(None) => {}
                 Err(e) => problems.push(AdvanceProblem {
                     what: format!("reconcile {}", issue.canonical()),
@@ -1008,6 +961,77 @@ fn advance_with(
         skipped,
         problems,
     })
+}
+
+/// Reconcile just one tracked PR. Isolate setup and GitHub errors so they
+/// cannot strand another issue or repo in this pass.
+fn reconcile_held(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    config: &AdvanceConfig,
+    target: &super::lead::RepoTarget,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<Option<Advanced>, MemoryError> {
+    let lock = if config.dry_run {
+        None
+    } else {
+        match super::issue_lock::try_lock_issue(&target.path, issue)? {
+            super::issue_lock::IssueLockAttempt::Acquired(lock) => Some(lock),
+            super::issue_lock::IssueLockAttempt::Held { .. } => return Ok(None),
+        }
+    };
+    if !advance_would_track(db, issue)? {
+        return Ok(None);
+    }
+    let Some(green) = lineage::get_issue_status(db, issue)?.and_then(|s| s.best_commit_sha) else {
+        return Ok(None);
+    };
+    if dispatch_state::get_dispatch_state(db, issue)?
+        .is_some_and(|s| s.phase() == Some(dispatch_state::DispatchPhase::PausedCompletionUnproven))
+    {
+        return Err(MemoryError::Validation(
+            "dispatch completion is unproven, waiting for operator clearance".into(),
+        ));
+    }
+    let request = MergeRequest {
+        issue,
+        pr_number,
+        gate_green: true,
+        strategy: config.strategy,
+        delete_branch: false,
+        dry_run: config.dry_run || !config.merge,
+        round_limit: None,
+    };
+    let Some((execution, head_sha, gate_green)) =
+        merge::reconcile_deep(db, gh_runner, &request, &green)?
+    else {
+        return Ok(None);
+    };
+    drop(lock);
+    let candidate = Candidate {
+        issue: issue.clone(),
+        issue_title: String::new(),
+        repo_path: target.path.clone(),
+        risk_label: None,
+        green_commit_sha: Some(green),
+    };
+    let cleanup = (!request.dry_run && gate_green && execution.label_error.is_none())
+        .then(|| clean_up(db, &candidate, config));
+    Ok(Some(Advanced {
+        issue: issue.clone(),
+        dispatch_class: "unclassified".into(),
+        step: AdvanceStep::Merge {
+            pr_number,
+            head_sha,
+            gate_green,
+        },
+        review: None,
+        follow_up_retries: vec![],
+        remediation: None,
+        merge: Some(execution),
+        cleanup,
+    }))
 }
 
 /// Whether this pass actually carried the issue forward, as against
@@ -1462,7 +1486,31 @@ fn advance_issue_with(
                     .as_deref()
                     .is_some_and(|sha| sha.eq_ignore_ascii_case(&head_sha))
         });
-        if let Some(objection) = objection {
+        // A reviewer can take minutes. Before persisting a re-dispatch,
+        // re-read both the PR state and the entire snapshot under this lock.
+        // A mismatch still reaches the terminal and stale merge guards.
+        let current = match (&objection, &snapshot, reviewer.settings()) {
+            (Some(_), Some(expected), Some(settings)) => {
+                let pr = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
+                pr.state.eq_ignore_ascii_case("open")
+                    && pr.head_ref_oid == expected.key().head
+                    && pr.base_ref_name == expected.key().base_branch
+                    && pr.head_ref_name == branch
+                    && super::coordinator::resolve(
+                        gh_runner,
+                        &candidate.repo_path,
+                        &candidate.issue,
+                        pr_number,
+                        settings,
+                    )?
+                    .key()
+                        == expected.key()
+            }
+            #[cfg(test)]
+            (_, None, None) if matches!(unconfigured, UnconfiguredMerge::GuardChain) => true,
+            _ => false,
+        };
+        if let Some(objection) = objection.filter(|_| current) {
             remediation = Some(remediate::arm_remediation(
                 db,
                 &ArmRequest {
@@ -1547,10 +1595,19 @@ fn advance_issue_with(
         round_limit,
     };
     let execution = match reviewer.settings() {
-        Some(settings) => {
-            merge::execute_live(db, gh_runner, &request, &candidate.repo_path, settings)?
-        }
-        None => unconfigured(db, gh_runner, &request)?,
+        Some(settings) => merge::execute_live(
+            db,
+            gh_runner,
+            &request,
+            &candidate.repo_path,
+            settings,
+            snapshot.as_ref().map(|s| s.key()),
+        )?,
+        None => match unconfigured {
+            UnconfiguredMerge::Hold => merge::execute_merge(db, gh_runner, &request)?,
+            #[cfg(test)]
+            UnconfiguredMerge::GuardChain => merge::exercise_guard_chain(db, gh_runner, &request)?,
+        },
     };
 
     // Released before cleanup, which takes the same lock itself.
@@ -1989,7 +2046,7 @@ mod tests {
         reviewer: &mut dyn ReviewRunner,
         config: &AdvanceConfig,
     ) -> Result<AdvanceReport, MemoryError> {
-        advance_with(db, gh, reviewer, config, merge::exercise_guard_chain)
+        advance_with(db, gh, reviewer, config, UnconfiguredMerge::GuardChain)
     }
     fn advance_issue(
         db: &Database,
@@ -2004,7 +2061,7 @@ mod tests {
             reviewer,
             candidate,
             config,
-            merge::exercise_guard_chain,
+            UnconfiguredMerge::GuardChain,
         )
     }
     use super::*;
@@ -2036,6 +2093,59 @@ mod tests {
         .unwrap();
         gate_config::approve_gate_config(&db, REPO).unwrap();
         db
+    }
+
+    #[test]
+    fn broken_deep_lock_does_not_abort_other_candidates() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        let blocked = IssueRef::new("other/repo", 284);
+        gate_config::propose_gate_config(&db, &blocked.repo, vec!["true".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, &blocked.repo).unwrap();
+        let (other, _) = checkout_with_worktree();
+        cfg.targets.insert(
+            0,
+            super::super::lead::RepoTarget {
+                repo: blocked.repo.clone(),
+                path: other.path().into(),
+                base: "HEAD".into(),
+            },
+        );
+        record_success(&db, &blocked, Some(GREEN));
+        record_success(&db, &issue(), Some(GREEN));
+        merge::record_merge(
+            &db,
+            &merge::MergeRecord {
+                issue: blocked.clone(),
+                pr_number: 324,
+                gate_green: true,
+                dry_run: false,
+                outcome: MergeOutcome::Held(merge::MergeHold::DeepHumanRequired),
+                base_branch: Some("main".into()),
+                head_sha: Some(GREEN.into()),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        let path = super::super::issue_lock::lock_path(other.path(), &blocked).unwrap();
+        std::fs::create_dir_all(path).unwrap();
+        let listing = pr_list_json(322, GREEN).replace("]", ",") + &pr_list_json(323, GREEN)[1..];
+        let mut gh = ScriptedGh::new(vec![
+            ok("[]"),
+            ok(&issue_list_json(issue().number, &["agent:ready"])),
+            ok(&listing),
+        ]);
+        let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+        assert_eq!(report.problems.len(), 1);
+        assert!(report.problems[0].what.contains(&blocked.canonical()));
+        assert!(report.problems[0].detail.contains("lock"));
+        assert_eq!(report.advanced.len(), 1);
+        assert_eq!(report.advanced[0].issue, issue());
+        assert!(matches!(
+            report.advanced[0].step,
+            AdvanceStep::Stalled(Stall::AmbiguousPr { .. })
+        ));
     }
 
     #[test]
@@ -3453,6 +3563,30 @@ mod tests {
     }
 
     // ── advance_pass: the pass itself ───────────────────────────────────
+
+    #[test]
+    fn public_advance_requires_a_live_snapshot_before_arming() {
+        let db = approved_db();
+        record_success(&db, &issue(), Some(GREEN));
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        cfg.remediate = true;
+        let mut gh = ScriptedGh::new(vec![
+            ok(&issue_list_json(
+                283,
+                &["agent:ready", "risk:documentation"],
+            )),
+            ok(&pr_list_json(322, GREEN)),
+            ok(&pr_view_json(GREEN)),
+        ]);
+        let pass = super::advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+        assert!(pass.advanced[0].remediation.is_none());
+        assert!(remediate::get_remediation(&db, &issue()).unwrap().is_none());
+        assert_eq!(
+            pass.advanced[0].merge.as_ref().unwrap().outcome.hold(),
+            Some(&merge::MergeHold::MissingEvidence)
+        );
+    }
 
     #[test]
     fn public_advance_requires_configuration_even_with_a_pass() {

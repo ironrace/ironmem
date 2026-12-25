@@ -1354,3 +1354,151 @@ fn enforce_reproduced_defect_outweighs_an_inconclusive_check_even_when_held() {
         .unwrap()
         .contains("pr merge"));
 }
+
+#[test]
+fn enforce_revalidates_before_arming_after_review() {
+    for change in ["push", "merged", "closed", "requirements", "unreadable"] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        let path = f.bin.join("muse");
+        let mut reviewer = fs::read_to_string(&path).unwrap();
+        let view = fs::read_to_string(f.bin.join("view")).unwrap();
+        let body = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+        let new_view = match change {
+            "push" => view.replace(
+                &worktree::resolve_commit(
+                    &worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)),
+                    "HEAD",
+                )
+                .unwrap(),
+                &"a".repeat(40),
+            ),
+            "merged" | "closed" => view.replace("OPEN", &change.to_uppercase()),
+            _ => view,
+        };
+        fs::write(f.bin.join("changed"), new_view).unwrap();
+        fs::write(
+            f.bin.join("changed_snapshot"),
+            match change {
+                "unreadable" => String::new(),
+                "requirements" => body.replace("text", "billing"),
+                _ => body,
+            },
+        )
+        .unwrap();
+        reviewer.push_str("cat \"$dir/changed\" > \"$dir/view\"\ncat \"$dir/changed_snapshot\" > \"$dir/snapshot\"\n");
+        executable(&path, &reviewer);
+        let out = f
+            .command(true, &["--merge", "--remediate"])
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+                .unwrap()
+                .is_none(),
+            "{change} {result}"
+        );
+        assert_eq!(f.log(), "muse\n");
+        if change == "unreadable" {
+            assert!(!result["problems"].as_array().unwrap().is_empty());
+            assert!(!f.bin.join("blocked").exists());
+        } else {
+            assert_eq!(result["problems"], json!([]));
+            assert_eq!(
+                result["advanced"][0]["merge"]["outcome"],
+                if change == "merged" {
+                    "already_merged"
+                } else {
+                    "held"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn enforce_deep_reconciles_different_landed_head_without_touching_checkout() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    let view = f.bin.join("view");
+    let mut merged: Value = serde_json::from_slice(&fs::read(&view).unwrap()).unwrap();
+    merged["state"] = json!("MERGED");
+    merged["headRefOid"] = json!("c".repeat(40));
+    fs::write(&view, merged.to_string()).unwrap();
+    // Another open PR for this branch must keep its issue labels.
+    assert!(f.full(true, &args).is_null());
+    assert!(f.bin.join("blocked").exists());
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let a = f.full(true, &args);
+    assert_eq!(a["merge"]["outcome"], "already_merged");
+    assert!(a["cleanup"].is_null());
+    assert!(!f.bin.join("blocked").exists());
+    let issue = IssueRef::new(REPO, 17);
+    let records = ironmem::autopilot::merge::merges_for_issue(&f.database(), &issue).unwrap();
+    let record = records.last().unwrap();
+    assert!(!record.gate_green);
+    assert_eq!(record.head_sha.as_deref(), merged["headRefOid"].as_str());
+    assert!(worktree::worktree_path(&f.trees, &issue).is_dir());
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
+}
+
+#[test]
+fn enforce_deep_retires_closed_marker() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    let view = f.bin.join("view");
+    fs::write(
+        &view,
+        fs::read_to_string(&view).unwrap().replace("OPEN", "CLOSED"),
+    )
+    .unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    assert!(f.full(true, &args).is_null());
+    let before = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(f.full(true, &args).is_null());
+    let after = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(!after[before.len()..].contains("pr view"));
+    assert!(f.bin.join("blocked").exists());
+}
+
+#[test]
+fn enforce_moving_base_leaves_issue_ready_to_review_again() {
+    let f = Fixture::new("README.md");
+    git(&f.repo, &["commit", "--allow-empty", "-qm", "advance main"]);
+    let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
+    let body = fs::read_to_string(f.bin.join("snapshot"))
+        .unwrap()
+        .replace(&f.base, &base);
+    fs::write(f.bin.join("new_snapshot"), body).unwrap();
+    let path = f.bin.join("muse");
+    let mut reviewer = fs::read_to_string(&path).unwrap();
+    reviewer.push_str("cat \"$dir/new_snapshot\" > \"$dir/snapshot\"\n");
+    executable(&path, &reviewer);
+    let out = f
+        .command(true, &["--merge"])
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!f.bin.join("blocked").exists(), "{result}");
+    assert!(result["problems"].to_string().contains("base"));
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
+    assert_eq!(f.full(true, &["--merge"])["merge"]["outcome"], "merged");
+    assert_eq!(f.log(), "muse\nmuse\n");
+}

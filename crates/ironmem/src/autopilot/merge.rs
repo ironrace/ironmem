@@ -580,7 +580,7 @@ pub fn standalone(
     settings: &super::coordinator::Settings,
 ) -> Result<MergeExecution, MemoryError> {
     let _lock = super::issue_lock::lock_for_run(source, request.issue)?;
-    execute_live(db, gh, request, source, settings)
+    execute_live(db, gh, request, source, settings, None)
 }
 
 pub(super) fn execute_live(
@@ -589,6 +589,7 @@ pub(super) fn execute_live(
     request: &MergeRequest,
     source: &std::path::Path,
     settings: &super::coordinator::Settings,
+    advance_snapshot: Option<&super::snapshot::SnapshotKey>,
 ) -> Result<MergeExecution, MemoryError> {
     use super::{assessment, coordinator, evidence};
     execute_guarded(db, gh, request, |gh, pr| {
@@ -626,6 +627,19 @@ pub(super) fn execute_live(
         let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
             .map_err(|err| MemoryError::NotReady(err.to_string()))?;
         if live.key() != &a.key {
+            // Only advance can buy a replacement review next pass. A base
+            // tip moving under that pass must not remove agent:ready.
+            if advance_snapshot == Some(&a.key) && a.key.base != live.key().base {
+                let mut updated = a.key.clone();
+                updated.base.clone_from(&live.key().base);
+                updated.merge_base.clone_from(&live.key().merge_base);
+                if &updated == live.key() {
+                    return Err(MemoryError::NotReady(
+                        "PR base changed during review. Retry advance for a fresh assessment"
+                            .into(),
+                    ));
+                }
+            }
             return Ok((report, missing));
         }
         let reviews = assessment::review_results(db, &a.key, a.round)?;
@@ -1933,14 +1947,14 @@ pub(super) fn deep_holds(db: &Database, repo: &str) -> Result<Vec<(IssueRef, u64
     Ok(pending)
 }
 
-/// Only a confirmed human merge can change anything during reconciliation.
-/// This path never executes a merge, launches a review or re-blocks an issue.
+/// A closed PR retires the watch. Only a confirmed human merge of the
+/// same branch with no open successor may touch labels. Never merge here.
 pub(super) fn reconcile_deep(
     db: &Database,
     gh: &mut dyn GhRunner,
     request: &MergeRequest,
     green: &str,
-) -> Result<Option<MergeExecution>, MemoryError> {
+) -> Result<Option<(MergeExecution, String, bool)>, MemoryError> {
     let Some(previous) = last_record_for_pr(db, request.issue, request.pr_number, false)? else {
         return Ok(None);
     };
@@ -1950,17 +1964,37 @@ pub(super) fn reconcile_deep(
         return Ok(None);
     }
     let pr = gh::pr_snapshot(gh, &request.issue.repo, request.pr_number)?;
-    if green != pr.head_ref_oid
-        || !pr.state.eq_ignore_ascii_case("merged")
-        || previous.head_sha.as_ref() != Some(&pr.head_ref_oid)
-        || pr.head_ref_name != super::worktree::branch_name(request.issue)
+    if pr.head_ref_name != super::worktree::branch_name(request.issue) {
+        return Ok(None);
+    }
+    if pr.state.eq_ignore_ascii_case("closed") && !request.dry_run {
+        let key = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
+        db.delete_drawer(&super::logical_drawer_id(&key))?;
+        return Ok(None);
+    }
+    if !pr.state.eq_ignore_ascii_case("merged")
+        || pr.head_ref_oid.is_empty()
+        || !matches!(
+            gh::open_pr_for_branch(gh, &request.issue.repo, &pr.head_ref_name)?,
+            gh::PrLookup::None
+        )
     {
         return Ok(None);
     }
-    let outcome = MergeOutcome::AlreadyMerged {
-        head_sha: pr.head_ref_oid.clone(),
+    let head_sha = pr.head_ref_oid.clone();
+    let gate_green = green == head_sha
+        && previous.head_sha.as_ref() == Some(&head_sha)
+        && (previous.gate_green || !matches!(previous.outcome, MergeOutcome::AlreadyMerged { .. }));
+    let confirmed = MergeRequest {
+        gate_green,
+        ..*request
     };
-    finish(db, gh, request, outcome, Some(pr), previous.evidence).map(Some)
+    let outcome = MergeOutcome::AlreadyMerged {
+        head_sha: head_sha.clone(),
+    };
+    let evidence = if gate_green { previous.evidence } else { None };
+    let execution = finish(db, gh, &confirmed, outcome, Some(pr), evidence)?;
+    Ok(Some((execution, head_sha, gate_green)))
 }
 
 /// Append a merge record to the issue's lineage.

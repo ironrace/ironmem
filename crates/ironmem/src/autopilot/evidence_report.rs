@@ -321,6 +321,7 @@ impl Report {
                 c.evidence_id.clone(),
             ));
         }
+        let reproduced = items.len();
         for f in self.reviewers.iter().flat_map(|r| &r.findings) {
             if f.category != super::review::structured::Category::Other
                 && !self.checks.iter().any(|c| {
@@ -344,12 +345,22 @@ impl Report {
             .unwrap_or_else(|| format!("See PR assessment round {}", self.round));
         let mut out = String::new();
         let mut remaining = MAX_FINDINGS_CHARS.saturating_sub(link.chars().count() + 1);
-        let count = items.len();
+        // Spend the budget in priority order. Reserve references for
+        // later items, never an equal share for an unverified finding.
+        let reference_size = |id: &str| "Evidence ".len() + id.chars().count() + 1;
+        let mut reserved: usize = items
+            .iter()
+            .take(reproduced)
+            .map(|(_, _, id)| reference_size(id))
+            .sum();
         for (index, (item, compact, id)) in items.into_iter().enumerate() {
-            let allowance = remaining / (count - index);
+            if index < reproduced {
+                reserved -= reference_size(&id);
+            }
+            let allowance = remaining.saturating_sub(reserved);
             let text = if item.chars().count() < allowance {
                 item
-            } else if compact.chars().count() < remaining {
+            } else if compact.chars().count() < allowance {
                 compact
             } else {
                 format!("Evidence {id}")
@@ -448,5 +459,26 @@ mod tests {
             assert!(brief.contains(token), "{token}");
         }
         assert!(brief.chars().count() <= super::super::remediate::MAX_FINDINGS_CHARS);
+
+        let mut defect = report.checks[0].replayed_findings[0].clone();
+        defect.expected = "count days ".repeat(27);
+        let mut unverified = defect.clone();
+        unverified.expected = "observe ".repeat(10);
+        unverified.proposed_checks.clear();
+        report.checks.truncate(1);
+        report.checks[0].replayed_findings = vec![defect.clone()];
+        report.reviewers = vec![Reviewer {
+            slot: Slot::Claude,
+            requested_model: String::new(),
+            actual_model: String::new(),
+            reviewed_sha: String::new(),
+            verdict: ReviewVerdict::NeedsChanges,
+            risk_class: RiskClass::Logic,
+            total_cost_usd: None,
+            findings: vec![unverified.clone(), unverified.clone()],
+        }];
+        let brief = report.brief(None).unwrap();
+        assert!(brief.starts_with(&finding(&defect)), "{brief}");
+        assert_eq!(brief.matches(&finding(&unverified)).count(), 2);
     }
 }
