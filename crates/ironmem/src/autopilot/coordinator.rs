@@ -241,20 +241,10 @@ fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>
     }
     // A missing artifact is an evidence hold, never permission to recreate a
     // check from its name. Settlement independently revalidates the history.
-    let pending = evidence::replay_requirements(&rounds).unwrap_or_default();
-    let mut artifacts = vec![];
-    for r in pending.into_iter().filter(|r| r.unresolved) {
-        for prior in rounds.iter().flatten().filter(|c| {
-            c.check == r.check && c.verification.outcome == focused::Outcome::Reproduced
-        }) {
-            let artifact = prior
-                .verification
-                .artifact
-                .as_ref()
-                .ok_or_else(|| MemoryError::Validation("missing replay artifact".into()))?;
-            if !artifacts.contains(artifact) {
-                artifacts.push(artifact.clone());
-            }
+    let mut artifacts: Vec<Artifact> = vec![];
+    for r in evidence::replay_requirements(&rounds).unwrap_or_default() {
+        if r.unresolved && !artifacts.iter().any(|old| old.check == r.check) {
+            artifacts.push(r.artifact);
         }
     }
     Ok(artifacts)
