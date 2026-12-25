@@ -1,4 +1,7 @@
-//! Rung 10 — **the loop closes.**
+//! Advance an issue through PR creation, tiered review, remediation and merge.
+//! Settled assessments are reused only at the identical snapshot. Real
+//! evidence holds notify once, and repeated holds leave burst capacity
+//! for the next issue.
 //!
 //! Rung 8's queue names ten reasons an issue is not dispatched. Nine of them
 //! are transient or terminal-by-design: a budget rolls over, a cap frees, a
@@ -855,12 +858,19 @@ pub fn advance_pass(
     reviewer: &mut dyn ReviewRunner,
     config: &AdvanceConfig,
 ) -> Result<AdvanceReport, MemoryError> {
-    advance_with(db,gh_runner,reviewer,config,merge::execute_merge)
+    advance_with(db, gh_runner, reviewer, config, merge::execute_merge)
 }
 
-type UnconfiguredMerge=fn(&Database,&mut dyn GhRunner,&MergeRequest)->Result<MergeExecution,MemoryError>;
+type UnconfiguredMerge =
+    fn(&Database, &mut dyn GhRunner, &MergeRequest) -> Result<MergeExecution, MemoryError>;
 
-fn advance_with(db:&Database,gh_runner:&mut dyn GhRunner,reviewer:&mut dyn ReviewRunner,config:&AdvanceConfig,unconfigured:UnconfiguredMerge)->Result<AdvanceReport,MemoryError>{
+fn advance_with(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    reviewer: &mut dyn ReviewRunner,
+    config: &AdvanceConfig,
+    unconfigured: UnconfiguredMerge,
+) -> Result<AdvanceReport, MemoryError> {
     config.validate()?;
     let mut problems = Vec::new();
 
@@ -886,7 +896,7 @@ fn advance_with(db:&Database,gh_runner:&mut dyn GhRunner,reviewer:&mut dyn Revie
             });
             continue;
         }
-        match advance_issue_with(db, gh_runner, reviewer, &candidate, config,unconfigured) {
+        match advance_issue_with(db, gh_runner, reviewer, &candidate, config, unconfigured) {
             Ok(step) => {
                 if took_a_step(&step) {
                     carried += 1;
@@ -965,9 +975,16 @@ fn took_a_step(advanced: &Advanced) -> bool {
     if advanced.review.is_none()
         && advanced.merge.as_ref().is_some_and(|m| {
             !m.record_appended
-                && m.outcome
-                    .hold()
-                    .is_some_and(merge::MergeHold::awaits_approval)
+                && m.outcome.hold().is_some_and(|h| {
+                    h.awaits_approval()
+                        || matches!(
+                            h,
+                            merge::MergeHold::DeepHumanRequired
+                                | merge::MergeHold::ReviewersDisagree
+                                | merge::MergeHold::VerificationInconclusive
+                                | merge::MergeHold::MissingEvidence
+                        )
+                })
         })
     {
         return false;
@@ -1019,7 +1036,7 @@ fn advance_issue_with(
     reviewer: &mut dyn ReviewRunner,
     candidate: &Candidate,
     config: &AdvanceConfig,
-    unconfigured:UnconfiguredMerge,
+    unconfigured: UnconfiguredMerge,
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
@@ -1064,14 +1081,59 @@ fn advance_issue_with(
         step = open_pull_request(db, gh_runner, candidate, &branch, config)?;
         // A human merge removes the PR from the open listing. Reconcile
         // only one prior, assessed PR for this branch and green head.
-        if let AdvanceStep::Stalled(Stall::NoOpenPr{reason:NoPrReason::PriorPr{numbers},..})=&step {
-            if let ([pr],Some(settings))=(numbers.as_slice(),reviewer.settings()) {
-                if let Some(a)=super::assessment::latest(db,&candidate.issue.repo,candidate.issue.number,*pr)? {
-                    let landed=gh::pr_snapshot(gh_runner,&candidate.issue.repo,*pr)?;
-                    if landed.state.eq_ignore_ascii_case("merged") && landed.head_ref_name==branch && landed.head_ref_oid==a.key.head && candidate.green_commit_sha.as_ref()==Some(&a.key.head) {
-                        let execution=merge::execute_live(db,gh_runner,&MergeRequest{issue:&candidate.issue,pr_number:*pr,gate_green:true,strategy:config.strategy,delete_branch:false,dry_run:config.dry_run||!config.merge,round_limit:None},&candidate.repo_path,settings)?;
-                        let cleanup=if execution.outcome.landed() && config.merge && !config.dry_run {Some(clean_up(db,candidate,config))} else {None};
-                        return Ok(Advanced{issue:candidate.issue.clone(),dispatch_class:class,step:AdvanceStep::Merge{pr_number:*pr,head_sha:a.key.head,gate_green:true},review:None,follow_up_retries:vec![],remediation:None,merge:Some(execution),cleanup});
+        if let AdvanceStep::Stalled(Stall::NoOpenPr {
+            reason: NoPrReason::PriorPr { numbers },
+            ..
+        }) = &step
+        {
+            if let ([pr], Some(settings)) = (numbers.as_slice(), reviewer.settings()) {
+                if let Some(a) = super::assessment::latest(
+                    db,
+                    &candidate.issue.repo,
+                    candidate.issue.number,
+                    *pr,
+                )? {
+                    let landed = gh::pr_snapshot(gh_runner, &candidate.issue.repo, *pr)?;
+                    if landed.state.eq_ignore_ascii_case("merged")
+                        && landed.head_ref_name == branch
+                        && landed.head_ref_oid == a.key.head
+                        && candidate.green_commit_sha.as_ref() == Some(&a.key.head)
+                    {
+                        let execution = merge::execute_live(
+                            db,
+                            gh_runner,
+                            &MergeRequest {
+                                issue: &candidate.issue,
+                                pr_number: *pr,
+                                gate_green: true,
+                                strategy: config.strategy,
+                                delete_branch: false,
+                                dry_run: config.dry_run || !config.merge,
+                                round_limit: None,
+                            },
+                            &candidate.repo_path,
+                            settings,
+                        )?;
+                        let cleanup =
+                            if execution.outcome.landed() && config.merge && !config.dry_run {
+                                Some(clean_up(db, candidate, config))
+                            } else {
+                                None
+                            };
+                        return Ok(Advanced {
+                            issue: candidate.issue.clone(),
+                            dispatch_class: class,
+                            step: AdvanceStep::Merge {
+                                pr_number: *pr,
+                                head_sha: a.key.head,
+                                gate_green: true,
+                            },
+                            review: None,
+                            follow_up_retries: vec![],
+                            remediation: None,
+                            merge: Some(execution),
+                            cleanup,
+                        });
                     }
                 }
             }
@@ -1250,7 +1312,7 @@ fn advance_issue_with(
 
     // Only a settled assessment can reach the merge guards. A hold
     // needs a real disposition even when it has no legacy projection.
-    let mut current_evidence=None;
+    let mut current_evidence = None;
     // No legacy drawer represents an incomplete or held assessment.
     // Never fall through to an older verdict, even after a retarget back.
     if let Some(snapshot) = &snapshot {
@@ -1260,7 +1322,13 @@ fn advance_issue_with(
             candidate.issue.number,
             pr_number,
         )?;
-        let Some(a)=current.filter(|a|a.key==*snapshot.key() && matches!(a.state,super::assessment::State::Complete|super::assessment::State::Held)) else {
+        let Some(a) = current.filter(|a| {
+            a.key == *snapshot.key()
+                && matches!(
+                    a.state,
+                    super::assessment::State::Complete | super::assessment::State::Held
+                )
+        }) else {
             return Ok(Advanced {
                 issue: candidate.issue.clone(),
                 dispatch_class: class,
@@ -1272,9 +1340,9 @@ fn advance_issue_with(
                 cleanup: None,
             });
         };
-        if let Some(settings)=reviewer.settings(){
-            let decision=super::evidence::decide_stored(db,&a.key,settings.selected())?;
-            current_evidence=Some((decision,super::evidence_report::Report::load(db,&a,settings.selected(),decision)?.0));
+        if let Some(settings) = reviewer.settings() {
+            let decision = super::evidence::decide_stored(db, &a.key, settings.selected())?;
+            current_evidence = Some(decision);
         }
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
@@ -1306,9 +1374,10 @@ fn advance_issue_with(
     // review the attempt cap exists to bound. Below the cap the pass
     // stops here and leaves the issue ready; at the cap, `next_step`
     // re-derives the Merge step and the hold proceeds as designed.
-    if snapshot.is_none() && review
-        .as_ref()
-        .is_some_and(|r| !(r.outcome.process_success && r.outcome.verdict.is_some()))
+    if snapshot.is_none()
+        && review
+            .as_ref()
+            .is_some_and(|r| !(r.outcome.process_success && r.outcome.verdict.is_some()))
     {
         let step_now = next_step(
             db,
@@ -1345,7 +1414,10 @@ fn advance_issue_with(
     // — the commit it read, and a `needs_changes` about some earlier commit is
     // not a reason to re-open the one in front of us.
     let mut remediation = None;
-    if config.remediate && !config.dry_run && current_evidence.as_ref().is_none_or(|(d,_)|*d==super::evidence::Decision::Remediate) {
+    if config.remediate
+        && !config.dry_run
+        && current_evidence.is_none_or(|d| d == super::evidence::Decision::Remediate)
+    {
         let objection = merge::latest_review_for_pr(db, &candidate.issue, pr_number)?.filter(|r| {
             r.verdict == Some(ReviewVerdict::NeedsChanges)
                 && r.head_sha
@@ -1353,14 +1425,13 @@ fn advance_issue_with(
                     .is_some_and(|sha| sha.eq_ignore_ascii_case(&head_sha))
         });
         if let Some(objection) = objection {
-            let brief=current_evidence.as_ref().and_then(|(_,report)|report.brief(objection.reason.as_deref()));
             remediation = Some(remediate::arm_remediation(
                 db,
                 &ArmRequest {
                     issue: &candidate.issue,
                     pr_number,
                     head_sha: &head_sha,
-                    findings: brief.as_deref().or(objection.reason.as_deref()),
+                    findings: objection.reason.as_deref(),
                     attempt_cap: config.attempt_cap,
                     max_review_rounds: config.max_review_rounds,
                 },
@@ -1429,17 +1500,19 @@ fn advance_issue_with(
     let request_dry_run =
         config.dry_run || remediation_in_force || (!config.merge && round_limit.is_none());
     let request = MergeRequest {
-            issue: &candidate.issue,
-            pr_number,
-            gate_green,
-            strategy: config.strategy,
-            delete_branch: config.delete_branch,
-            dry_run: request_dry_run,
-            round_limit,
-        };
-    let execution=match reviewer.settings(){
-        Some(settings)=>merge::execute_live(db,gh_runner,&request,&candidate.repo_path,settings)?,
-        None=>unconfigured(db,gh_runner,&request)?,
+        issue: &candidate.issue,
+        pr_number,
+        gate_green,
+        strategy: config.strategy,
+        delete_branch: config.delete_branch,
+        dry_run: request_dry_run,
+        round_limit,
+    };
+    let execution = match reviewer.settings() {
+        Some(settings) => {
+            merge::execute_live(db, gh_runner, &request, &candidate.repo_path, settings)?
+        }
+        None => unconfigured(db, gh_runner, &request)?,
     };
 
     // Released before cleanup, which takes the same lock itself.
@@ -1872,11 +1945,29 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
 mod tests {
     // Existing scripted passes cover the original gate, label, remediation
     // and approval semantics independently of live snapshot resolution.
-    fn advance_pass(db:&Database,gh:&mut dyn GhRunner,reviewer:&mut dyn ReviewRunner,config:&AdvanceConfig)->Result<AdvanceReport,MemoryError>{
-        advance_with(db,gh,reviewer,config,merge::exercise_guard_chain)
+    fn advance_pass(
+        db: &Database,
+        gh: &mut dyn GhRunner,
+        reviewer: &mut dyn ReviewRunner,
+        config: &AdvanceConfig,
+    ) -> Result<AdvanceReport, MemoryError> {
+        advance_with(db, gh, reviewer, config, merge::exercise_guard_chain)
     }
-    fn advance_issue(db:&Database,gh:&mut dyn GhRunner,reviewer:&mut dyn ReviewRunner,candidate:&Candidate,config:&AdvanceConfig)->Result<Advanced,MemoryError>{
-        advance_issue_with(db,gh,reviewer,candidate,config,merge::exercise_guard_chain)
+    fn advance_issue(
+        db: &Database,
+        gh: &mut dyn GhRunner,
+        reviewer: &mut dyn ReviewRunner,
+        candidate: &Candidate,
+        config: &AdvanceConfig,
+    ) -> Result<Advanced, MemoryError> {
+        advance_issue_with(
+            db,
+            gh,
+            reviewer,
+            candidate,
+            config,
+            merge::exercise_guard_chain,
+        )
     }
     use super::*;
     use crate::autopilot::gh::testing::ScriptedGh;
@@ -1907,6 +1998,38 @@ mod tests {
         .unwrap();
         gate_config::approve_gate_config(&db, REPO).unwrap();
         db
+    }
+
+    #[test]
+    fn repeated_deep_hold_does_not_use_an_advance_slot() {
+        let issue = IssueRef::new(REPO, 7);
+        let advanced = Advanced {
+            issue: issue.clone(),
+            dispatch_class: "documentation".into(),
+            step: AdvanceStep::Merge {
+                pr_number: 42,
+                head_sha: "head".into(),
+                gate_green: true,
+            },
+            review: None,
+            follow_up_retries: vec![],
+            remediation: None,
+            cleanup: None,
+            merge: Some(MergeExecution {
+                issue,
+                pr_number: 42,
+                evidence: None,
+                outcome: merge::MergeOutcome::Held(merge::MergeHold::DeepHumanRequired),
+                snapshot: None,
+                label_plan: None,
+                label_error: None,
+                commented: false,
+                record_appended: false,
+                rehearsed: true,
+                record_drawer_id: "saved".into(),
+            }),
+        };
+        assert!(!took_a_step(&advanced));
     }
 
     /// Record the lineage success that makes an issue a candidate.
@@ -5790,7 +5913,8 @@ skipped: {:?}",
         }
         merge::record_merge(
             &db,
-            &merge::MergeRecord { evidence:None,
+            &merge::MergeRecord {
+                evidence: None,
                 issue: issue(),
                 pr_number: 322,
                 gate_green: true,
@@ -5824,7 +5948,8 @@ skipped: {:?}",
         }
         merge::record_merge(
             &db,
-            &merge::MergeRecord { evidence:None,
+            &merge::MergeRecord {
+                evidence: None,
                 issue: issue(),
                 pr_number: 322,
                 gate_green: true,

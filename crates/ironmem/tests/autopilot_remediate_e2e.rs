@@ -18,11 +18,11 @@
 use std::path::{Path, PathBuf};
 
 use ironmem::autopilot::advance::{advance_pass, AdvanceConfig, DEFAULT_MAX_ADVANCES_PER_PASS};
+use ironmem::autopilot::coordinator::Settings;
 use ironmem::autopilot::gh::{GhCli, MergeStrategy};
 use ironmem::autopilot::lead::RepoTarget;
 use ironmem::autopilot::merge::MergeOutcome;
 use ironmem::autopilot::remediate::{self, ArmOutcome};
-use ironmem::autopilot::coordinator::Settings;
 
 #[derive(clap::Parser)]
 struct ReviewOptions {
@@ -180,7 +180,7 @@ exit 0
         "PATH",
         format!("{}:{original_path}", stubs.to_string_lossy()),
     );
-    std::env::set_var("MUSE_API_KEY","fixture-key");
+    std::env::set_var("MUSE_API_KEY", "fixture-key");
     std::env::set_var("AP_LOG", &log);
     std::env::set_var("AP_FIXTURES", &fixtures);
 
@@ -214,10 +214,10 @@ exit 0
     std::fs::write(checkout.join("README.md"), "seed\n").unwrap();
     git(&checkout, &["add", "README.md"]);
     git(&checkout, &["commit", "-qm", "seed"]);
-    let base=worktree::resolve_commit(&checkout,"HEAD").unwrap();
+    let base = worktree::resolve_commit(&checkout, "HEAD").unwrap();
     let wt = worktree::ensure_worktree(&checkout, &worktree_root, &issue(), "HEAD").unwrap();
     std::fs::write(wt.path.join("README.md"), "new text\n").unwrap();
-    git(&wt.path,&["commit","-qam","update documentation"]);
+    git(&wt.path, &["commit", "-qam", "update documentation"]);
 
     let db_path = root.path().join("mem.sqlite3");
     let db = Database::open(&db_path).unwrap();
@@ -227,8 +227,8 @@ exit 0
 
     let head = || worktree::resolve_commit(&wt.path, "HEAD").expect("a real commit");
     let write_fixtures = |head_sha: &str| {
-        let snapshot=serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"baseRefName":"main","headRefOid":head_sha,"baseRef":{"target":{"oid":base}}}}}});
-        std::fs::write(fixtures.join("snapshot.json"),snapshot.to_string()).unwrap();
+        let snapshot = serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"baseRefName":"main","headRefOid":head_sha,"baseRef":{"target":{"oid":base}}}}}});
+        std::fs::write(fixtures.join("snapshot.json"), snapshot.to_string()).unwrap();
         std::fs::write(
             fixtures.join("issue_list.json"),
             r#"[{"number":7,"title":"t","body":"b","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]"#,

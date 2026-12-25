@@ -1,8 +1,8 @@
 # Review evidence decisions
 
-The evidence module is a policy building block for the future coordinator. It is not connected to live review or merge. A decision of `Satisfied` means the evidence policy is met; existing merge gates still apply. Deep requires a human and is held by this interface.
+Review, advance and standalone merge use the [same evidence rules](AUTOPILOT.md#review-policy-and-evidence). A decision of `Satisfied` means the evidence policy is met; existing merge gates still apply. Deep requires a human and is held by this interface.
 
-| Verdicts and evidence | Decision | Change from current verdict-only behavior |
+| Verdicts and evidence | Decision | Change from earlier verdict-only behavior |
 | --- | --- | --- |
 | Any verdict, current valid check reproduces a defect | Remediate | Yes: even a pass remediates |
 | Missing required review, role, check or replay; incomplete history | Hold | Yes: missing tier evidence holds |

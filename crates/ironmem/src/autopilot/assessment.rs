@@ -1,5 +1,4 @@
-//! Durable evidence for the future review coordinator. This module is not
-//! consulted by the existing review or merge paths.
+//! Durable review rounds and checked evidence shared by review, advance and merge.
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -549,6 +548,7 @@ pub fn record_check(
         }
         let mut stored = e.clone();
         stored.verification.reason = clean(&stored.verification.reason);
+        stored.verification.command = stored.verification.command.as_deref().map(clean);
         put(tx, &evidence, &stored)?;
         if previous.is_none() {
             a.checks.push(evidence);

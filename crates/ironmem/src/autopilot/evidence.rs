@@ -1,4 +1,4 @@
-//! Evidence policy for the future review coordinator. This does not authorize merges.
+//! Review and replay policy. Merge separately checks the live snapshot and all execution guards.
 use super::assessment::{Assessment, CheckEvidence, ReviewEvidence};
 use super::focused::{Artifact, Check, Outcome};
 use super::review::structured::{Slot, OPUS_MODEL};
@@ -442,6 +442,12 @@ pub(super) fn settle_round(
     if let Some(hosted) = &supplied.hosted {
         outcome.reason = Some(hosted.reason.clone());
     }
+    if decision == Decision::Remediate {
+        // The fixing IC and later reviewers consume this same projection.
+        // Never let a passing summary bury a reproduced correctness defect.
+        let report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
+        outcome.reason = report.brief(outcome.reason.as_deref());
+    }
     let judgment = outcome.judgment();
     let held_votes: Vec<_> = reviews
         .iter()
@@ -743,6 +749,7 @@ mod tests {
             },
         };
         let verification = Verification {
+            command: None,
             key,
             check_digest: Some(check.fingerprint()),
             outcome: Outcome::NotReproduced,

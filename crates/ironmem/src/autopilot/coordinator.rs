@@ -720,7 +720,9 @@ pub(super) fn run(
         follow_up_truncated,
         round: Some(round),
         dispatched: Some(dispatched),
-        evidence: Some(super::evidence_report::Report::load(db,&a,settings.selected(),decision)?.0),
+        evidence: Some(
+            super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0,
+        ),
         assessment: Some(a),
     })
 }

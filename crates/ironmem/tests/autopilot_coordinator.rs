@@ -753,16 +753,37 @@ esac
 
 impl Fixture {
     fn merge(&self, args: &[&str]) -> Value {
-        let o = ironmem().args(["autopilot","merge",REPO,"17","--pr","42","--gate-green","--json","--path"]).arg(&self.repo).arg("--db").arg(&self.db).args(args)
-        .env("PATH",isolated_path(&self.bin)).env("FIX",&self.bin).output().unwrap();
-        assert!(o.status.success(),"{}",String::from_utf8_lossy(&o.stderr));
+        let o = ironmem()
+            .args([
+                "autopilot",
+                "merge",
+                REPO,
+                "17",
+                "--pr",
+                "42",
+                "--gate-green",
+                "--json",
+                "--path",
+            ])
+            .arg(&self.repo)
+            .arg("--db")
+            .arg(&self.db)
+            .args(args)
+            .env("PATH", isolated_path(&self.bin))
+            .env("FIX", &self.bin)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice(&o.stdout).unwrap()
     }
-    fn check(&self) -> [&str;4] {
+    fn check(&self) -> [&str; 4] {
         use ironmem::autopilot::gate_config;
-        gate_config::propose_gate_config(&self.database(), REPO, vec!["cargo test".into()], vec![]).unwrap();
+        gate_config::propose_gate_config(&self.database(), REPO, vec!["cargo test".into()], vec![])
+            .unwrap();
         gate_config::approve_gate_config(&self.database(), REPO).unwrap();
-        executable(&self.bin.join("cargo"),r#"#!/bin/sh
+        executable(
+            &self.bin.join("cargo"),
+            r#"#!/bin/sh
 if [ -e bad.md ]; then
 [ "$*" = "test --test repro --message-format=json --no-fail-fast checks::smoke -- --exact" ] || exit 3
 [ -f tests/repro.rs ] || exit 4
@@ -780,104 +801,177 @@ exit 101
 fi
 echo 'test checks::smoke ... ok'
 echo 'test result: ok. 1 passed; 0 failed;'
-"#);
-        ["--focused-check","checks::smoke","--toolchain-bin",self.bin.to_str().unwrap()]
+"#,
+        );
+        [
+            "--focused-check",
+            "checks::smoke",
+            "--toolchain-bin",
+            self.bin.to_str().unwrap(),
+        ]
     }
 }
 
 #[test]
 fn enforce_standalone_reloads_requirements_and_head() {
-    let f=Fixture::new("README.md");
-    f.run(false,&[]);
-    let p=f.bin.join("snapshot");
-    let mut v:Value=serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
-    v["data"]["repository"]["issue"]["body"]=json!("billing");
-    fs::write(p,v.to_string()).unwrap();
-    assert_eq!(f.merge(&[])["hold"],"missing_evidence");
-    f.push("more.md","main");
-    assert_eq!(f.merge(&[])["hold"],"review_is_stale");
-    assert!(!fs::read_to_string(f.bin.join("gh.log")).unwrap().contains("pr merge"));
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let p = f.bin.join("snapshot");
+    let mut v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+    v["data"]["repository"]["issue"]["body"] = json!("billing");
+    fs::write(p, v.to_string()).unwrap();
+    assert_eq!(f.merge(&[])["hold"], "missing_evidence");
+    f.push("more.md", "main");
+    assert_eq!(f.merge(&[])["hold"], "review_is_stale");
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
 }
 
 #[test]
 fn enforce_deep_waits_for_human_even_with_approval() {
-    let f=Fixture::new("billing.rs");
-    let mut args=f.check().to_vec();
-    args.extend(["--merge","--remediate"]);
-    let a=f.full(true,&args);
-    assert_eq!(a["merge"]["hold"],"deep_human_required");
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.extend(["--merge", "--remediate"]);
+    let a = f.full(true, &args);
+    assert_eq!(a["merge"]["hold"], "deep_human_required");
     assert!(a["remediation"].is_null());
-    assert_eq!(a["merge"]["evidence"]["reviewers"].as_array().unwrap().len(),2);
-    let b=f.full(true,&args);
-    assert_eq!(b["merge"]["commented"],false);
-    let log=fs::read_to_string(f.bin.join("gh.log")).unwrap();
-    for key in ["agent:blocked","Deep","claude-opus-5","checks::smoke","pass","0.05"] { assert!(log.contains(key),"{key}"); }
+    assert_eq!(
+        a["merge"]["evidence"]["reviewers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let b = f.full(true, &args);
+    assert_eq!(b["merge"]["commented"], false);
+    let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    for key in [
+        "agent:blocked",
+        "Deep",
+        "cargo test --no-fail-fast checks::smoke -- --exact",
+        "claude-opus-5",
+        "checks::smoke",
+        "pass",
+        "0.05",
+    ] {
+        assert!(log.contains(key), "{key}");
+    }
     assert!(!log.contains("pr merge"));
-    assert_eq!(f.log(),"claude\nmuse\n");
-    let path=f.bin.join("view");
-    fs::write(&path,fs::read_to_string(&path).unwrap().replace("OPEN","MERGED")).unwrap();
-    fs::write(f.bin.join("pr"),"[]").unwrap();
-    assert_eq!(f.full(true,&args)["merge"]["outcome"],"already_merged");
+    assert_eq!(f.log(), "claude\nmuse\n");
+    let path = f.bin.join("view");
+    fs::write(
+        &path,
+        fs::read_to_string(&path).unwrap().replace("OPEN", "MERGED"),
+    )
+    .unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    assert_eq!(f.full(true, &args)["merge"]["outcome"], "already_merged");
 }
 
 #[test]
 fn enforce_unavailable_opus_holds_without_remediation() {
-    let f=Fixture::new("runtime.rs");
+    let f = Fixture::new("runtime.rs");
     fs::remove_file(f.bin.join("claude")).unwrap();
-    for _ in 0..3 { f.run(true,&["--merge","--remediate"]); }
-    let a=f.full(true,&["--merge","--remediate"]);
-    assert_eq!(a["merge"]["hold"],"missing_evidence");
+    for _ in 0..3 {
+        f.run(true, &["--merge", "--remediate"]);
+    }
+    let a = f.full(true, &["--merge", "--remediate"]);
+    assert_eq!(a["merge"]["hold"], "missing_evidence");
     assert!(a["remediation"].is_null());
-    assert!(a["merge"]["evidence"]["skipped"].to_string().contains("Opus"));
+    assert!(a["merge"]["evidence"]["skipped"]
+        .to_string()
+        .contains("Opus"));
     assert!(f.log().is_empty());
 }
 
 #[test]
 fn enforce_clean_standard_pins_head_and_reports() {
-    let f=Fixture::new("README.md");
-    let r=f.run(false,&[]);
-    let m=f.merge(&[]);
-    assert_eq!(m["outcome"],"merged");
-    assert!(fs::read_to_string(f.bin.join("gh.log")).unwrap().contains(&format!("--match-head-commit {}",f.latest().key.head)));
-    assert_eq!(r["evidence"]["tier"],"standard");
-    assert_eq!(m["evidence"],r["evidence"]);
+    let f = Fixture::new("README.md");
+    let r = f.run(false, &[]);
+    let m = f.merge(&[]);
+    assert_eq!(m["outcome"], "merged");
+    assert!(fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains(&format!("--match-head-commit {}", f.latest().key.head)));
+    assert_eq!(r["evidence"]["tier"], "standard");
+    assert_eq!(m["evidence"], r["evidence"]);
+    let saved =
+        ironmem::autopilot::merge::merges_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap();
+    assert_eq!(
+        serde_json::to_value(&saved.last().unwrap().evidence).unwrap(),
+        m["evidence"]
+    );
 }
 
 #[test]
 fn enforce_reproduced_pass_arms_and_replays_after_fix() {
-    let f=Fixture::new("bad.md");
-    let mut args=f.check().to_vec();
-    args.extend(["--merge","--remediate"]);
-    args[1]=r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
+    let f = Fixture::new("bad.md");
+    let mut args = f.check().to_vec();
+    args.extend(["--merge", "--remediate"]);
+    args[1] = r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
     let reply=json!({"verdict":"pass","risk_class":"documentation","reason":"approved","findings":[{"category":"correctness","location":"bad.md:1","expected":"one day","observed":"zero days","proposed_checks":["checks::smoke"],"reproduction_steps":["run smoke"]}]}).to_string();
-    executable(&f.bin.join("muse"), &format!("#!/bin/sh\necho '{}'\n",json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply}})));
-    let a=f.full(true,&args);
-    assert_eq!(a["merge"]["outcome"],"held");
-    let r=ironmem::autopilot::remediate::get_remediation(&f.database(),&IssueRef::new(REPO,17)).unwrap().unwrap();
-    let findings=r.findings.unwrap();
-    for key in ["bad.md:1","one day","zero days","cargo test","checks::smoke","Reproduced","101"] {assert!(findings.contains(key),"{key}");}
-    f.push("fix.md","main");
-    f.reviewer("muse","documentation","pass");
-    let a=f.full(true,&args[2..]);
-    assert_eq!(a["merge"]["outcome"],"merged");
-    assert_eq!(a["merge"]["evidence"]["checks"][0]["outcome"],"not_reproduced");
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\necho '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply}})
+        ),
+    );
+    let a = f.full(true, &args);
+    assert_eq!(a["merge"]["outcome"], "held");
+    let r = ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+        .unwrap()
+        .unwrap();
+    let findings = r.findings.unwrap();
+    let stored = review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+    assert_eq!(
+        stored.last().unwrap().reason.as_deref(),
+        Some(findings.as_str())
+    );
+    assert!(findings.contains("run smoke"));
+    for key in [
+        "bad.md:1",
+        "one day",
+        "zero days",
+        "cargo test",
+        "checks::smoke",
+        "Reproduced",
+        "101",
+    ] {
+        assert!(findings.contains(key), "{key}");
+    }
+    f.push("fix.md", "main");
+    f.reviewer("muse", "documentation", "pass");
+    let a = f.full(true, &args[2..]);
+    assert_eq!(a["merge"]["outcome"], "merged");
+    assert_eq!(
+        a["merge"]["evidence"]["checks"][0]["outcome"],
+        "not_reproduced"
+    );
 }
 
 #[test]
 fn enforce_disagreement_and_inconclusive_are_holds() {
-    for (case, expected) in [("disagreement","reviewers_disagree"),("inconclusive","verification_inconclusive")] {
-        let f=Fixture::new("billing.rs");
-        let mut args=f.check().to_vec();
-        args.extend(["--merge","--remediate"]);
-        if case=="disagreement" {
-            f.reviewer("muse","documentation","needs_changes");
+    for (case, expected) in [
+        ("disagreement", "reviewers_disagree"),
+        ("inconclusive", "verification_inconclusive"),
+    ] {
+        let f = Fixture::new("billing.rs");
+        let mut args = f.check().to_vec();
+        args.extend(["--merge", "--remediate"]);
+        if case == "disagreement" {
+            f.reviewer("muse", "documentation", "needs_changes");
         } else {
-            executable(&f.bin.join("cargo"),"#!/bin/sh\nexit 2\n");
+            executable(&f.bin.join("cargo"), "#!/bin/sh\nexit 2\n");
         }
-        let a=f.full(true,&args);
-        assert_eq!(a["merge"]["hold"],expected);
+        let a = f.full(true, &args);
+        assert_eq!(a["merge"]["hold"], expected);
         assert!(a["remediation"].is_null());
-        assert!(!fs::read_to_string(f.bin.join("gh.log")).unwrap().contains("pr merge"));
+        assert!(!fs::read_to_string(f.bin.join("gh.log"))
+            .unwrap()
+            .contains("pr merge"));
     }
 }
 

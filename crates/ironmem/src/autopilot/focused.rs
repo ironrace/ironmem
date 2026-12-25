@@ -1,4 +1,4 @@
-//! Focused verification for the future review coordinator. See docs/focused-checks.md.
+//! Focused verification for tiered reviews. See docs/focused-checks.md.
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -45,6 +45,9 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
+    /// Display only. Named checks can have a command without a replayable artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     pub key: SnapshotKey,
     /// Identity of the exact check passed to verify. Absent on legacy evidence.
     #[serde(default)]
@@ -129,6 +132,7 @@ pub(super) fn verify_replay(
 ) -> Verification {
     let started = Instant::now();
     let mut result = Verification {
+        command: None,
         key: snapshot.key().clone(),
         check_digest: Some(check.fingerprint()),
         outcome: Outcome::Skipped,
@@ -197,6 +201,8 @@ pub(super) fn verify_replay(
         .env("CARGO_TARGET_DIR", home.join("target"))
         .env("RUSTC", bin.join("rustc"))
         .env("RUSTDOC", bin.join("rustdoc"));
+    result.command =
+        Some(scrub::scrub_and_bound(&format!("{cargo} {}", args.join(" ")), 1024).text);
     result.artifact = prepared;
     let timeout = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
     let remaining = remaining.saturating_sub(started.elapsed());
