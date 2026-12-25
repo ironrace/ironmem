@@ -600,6 +600,9 @@ pub(super) fn execute_live(
         let decision = evidence::decide_stored(db, &a.key, settings.selected())?;
         let (report, hold) = Report::load(db, &a, settings.selected(), decision)?;
         let report = Some(report);
+        if request.round_limit.is_some() {
+            return Ok((report, None));
+        }
         if a.key.head != pr.head_ref_oid {
             return Ok((
                 report,
@@ -669,7 +672,15 @@ fn execute_guarded(
     validate_repo(&request.issue.repo)?;
     let mut evidence = None;
     let (outcome, snapshot) = evaluate(db, gh_runner, request, |gh, pr| {
-        let (report, hold) = guard(gh, pr)?;
+        let (report, hold) = match guard(gh, pr) {
+            // Dangling, malformed or inconsistent evidence is a visible
+            // missing-evidence hold. Database and operational failures
+            // still propagate, never masquerading as a policy decision.
+            Err(MemoryError::Validation(_) | MemoryError::Json(_)) => {
+                (None, Some(MergeHold::MissingEvidence))
+            }
+            other => other?,
+        };
         evidence = report;
         Ok(hold)
     })?;
@@ -760,6 +771,9 @@ fn evaluate(
     //     ask for merges (`advance` without `--merge`); only `finish`, after
     //     `RoundLimit::rehearse_other_outcomes` has been applied, may write.
     if let Some(RoundLimit { rounds, limit, .. }) = request.round_limit {
+        // Attach the report without giving any other policy decision
+        // precedence over this absolute hold. No merge can be attempted.
+        let _ = guard(gh_runner, &snapshot)?;
         let reason = super::review::HoldReason::ReviewRoundsExhausted { rounds, limit };
         return Ok((
             MergeOutcome::Held(MergeHold::Review(reason)),
@@ -1884,6 +1898,52 @@ struct MergeBody {
     recorded_at: String,
 }
 
+// A real Deep hold removes agent:ready. Track that exact issue and PR in
+// the same transaction as its audit record, independent of GitHub listings.
+fn deep_key(repo: &str, issue: u64, pr: u64) -> String {
+    format!("deep-hold:{repo}:{issue}:{pr}")
+}
+
+pub(super) fn deep_holds(db: &Database, repo: &str) -> Result<Vec<(IssueRef, u64)>, MemoryError> {
+    let prefix = format!("{}deep-hold:{repo}:", super::LOGICAL_KEY_SOURCE_PREFIX);
+    let mut pending = vec![];
+    for drawer in db.get_drawers_by_source_prefix(WING, ROOM, &prefix, MAX_ISSUE_EDGES)? {
+        let (number, pr): (u64, u64) = serde_json::from_str(&drawer.content)?;
+        if drawer.id == super::logical_drawer_id(&deep_key(repo, number, pr)) {
+            pending.push((IssueRef::new(repo, number), pr));
+        }
+    }
+    Ok(pending)
+}
+
+/// Only a confirmed human merge can change anything during reconciliation.
+/// This path never executes a merge, launches a review or re-blocks an issue.
+pub(super) fn reconcile_deep(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    request: &MergeRequest,
+    green: &str,
+) -> Result<Option<MergeExecution>, MemoryError> {
+    let Some(previous) = last_record_for_pr(db, request.issue, request.pr_number, false)? else {
+        return Ok(None);
+    };
+    if previous.outcome.hold() != Some(&MergeHold::DeepHumanRequired) {
+        return Ok(None);
+    }
+    let pr = gh::pr_snapshot(gh, &request.issue.repo, request.pr_number)?;
+    if green != pr.head_ref_oid
+        || !pr.state.eq_ignore_ascii_case("merged")
+        || previous.head_sha.as_ref() != Some(&pr.head_ref_oid)
+        || pr.head_ref_name != super::worktree::branch_name(request.issue)
+    {
+        return Ok(None);
+    }
+    let outcome = MergeOutcome::AlreadyMerged {
+        head_sha: pr.head_ref_oid.clone(),
+    };
+    finish(db, gh, request, outcome, Some(pr), previous.evidence).map(Some)
+}
+
 /// Append a merge record to the issue's lineage.
 ///
 /// **Append-only, no `logical_key`** — the seventh drawer kind, of the same
@@ -1941,6 +2001,18 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
             1.0,
             None,
         )?;
+        if !body.dry_run {
+            let key = deep_key(&body.repo, body.issue_number, body.pr_number);
+            if body.outcome.hold() == Some(&MergeHold::DeepHumanRequired) {
+                super::write_current_tx(
+                    tx,
+                    &key,
+                    &serde_json::to_string(&(body.issue_number, body.pr_number))?,
+                )?;
+            } else if super::read_current(db, &key)?.is_some() {
+                Database::delete_drawer_tx(tx, &super::logical_drawer_id(&key))?;
+            }
+        }
         Database::wal_log_tx(
             tx,
             "autopilot_record_merge",

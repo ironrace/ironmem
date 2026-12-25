@@ -51,11 +51,12 @@ echo "$*" >> "$FIX/gh.log"
 case "$1 $2" in
   "api "*/protection) echo '{}';;
   "api graphql") cat "$FIX/snapshot";;
-  "issue list") echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
+  "issue edit") case "$*" in *"--add-label agent:blocked"*) touch "$FIX/blocked";; *"--remove-label agent:blocked"*) rm -f "$FIX/blocked";; esac;;
+  "issue list") if [ -e "$FIX/blocked" ]; then echo '[]'; exit 0; fi; echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
   "pr list") case "$*" in *"--state all"*) echo "[$(cat "$FIX/view")]" ;; *) cat "$FIX/pr";; esac;;
   "pr view") cat "$FIX/view";;
   "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
-  "issue view") echo '{"labels":[{"name":"agent:ready"}]}';;
+  "issue view") if [ -e "$FIX/blocked" ]; then echo '{"labels":[{"name":"agent:blocked"}]}';exit 0;fi;echo '{"labels":[{"name":"agent:ready"}]}';;
   *) echo '[[]]';;
 esac
 "#,
@@ -843,7 +844,11 @@ fn enforce_deep_waits_for_human_even_with_approval() {
             .len(),
         2
     );
+    // The operator requeues once. Autopilot should restore the hold.
+    assert!(f.bin.join("blocked").is_file());
+    fs::remove_file(f.bin.join("blocked")).unwrap();
     let b = f.full(true, &args);
+    assert!(f.bin.join("blocked").is_file());
     assert_eq!(b["merge"]["commented"], false);
     let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
     for key in [
@@ -867,6 +872,7 @@ fn enforce_deep_waits_for_human_even_with_approval() {
     .unwrap();
     fs::write(f.bin.join("pr"), "[]").unwrap();
     assert_eq!(f.full(true, &args)["merge"]["outcome"], "already_merged");
+    assert!(!f.bin.join("blocked").exists());
 }
 
 #[test]
@@ -874,7 +880,7 @@ fn enforce_unavailable_opus_holds_without_remediation() {
     let f = Fixture::new("runtime.rs");
     fs::remove_file(f.bin.join("claude")).unwrap();
     for _ in 0..3 {
-        f.run(true, &["--merge", "--remediate"]);
+        f.run(true, &["--remediate"]);
     }
     let a = f.full(true, &["--merge", "--remediate"]);
     assert_eq!(a["merge"]["hold"], "missing_evidence");
@@ -942,8 +948,25 @@ fn enforce_reproduced_pass_arms_and_replays_after_fix() {
     ] {
         assert!(findings.contains(key), "{key}");
     }
-    f.push("fix.md", "main");
+    f.push("partial.md", "main");
     f.reviewer("muse", "documentation", "pass");
+    let retry = f.full(true, &args[2..]);
+    assert_eq!(retry["merge"]["outcome"], "held");
+    let retry =
+        ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .unwrap();
+    let retry = retry.findings.unwrap();
+    for key in [
+        "bad.md:1",
+        "one day",
+        "zero days",
+        "run smoke",
+        "Reproduced",
+    ] {
+        assert!(retry.contains(key), "{key}");
+    }
+    f.push("fix.md", "main");
     let a = f.full(true, &args[2..]);
     assert_eq!(a["merge"]["outcome"], "merged");
     assert_eq!(
@@ -973,6 +996,55 @@ fn enforce_disagreement_and_inconclusive_are_holds() {
             .unwrap()
             .contains("pr merge"));
     }
+}
+
+#[test]
+fn enforce_round_limit_still_reports_assessment() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    let a = f.full(true, &["--remediate", "--max-review-rounds", "1"]);
+    assert_eq!(a["merge"]["outcome"], "held");
+    assert_eq!(a["merge"]["commented"], true);
+    assert_eq!(a["merge"]["evidence"]["tier"], "standard");
+    let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(log.contains("pr comment") && log.contains("Review evidence"));
+}
+
+#[test]
+fn enforce_superseded_pass_and_unreadable_snapshot_never_authorize_merge() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    f.run(false, &["--minimum-tier", "deep"]);
+    assert_eq!(f.merge(&[])["hold"], "missing_evidence");
+    assert_eq!(
+        f.merge(&["--minimum-tier", "deep"])["hold"],
+        "missing_evidence"
+    );
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    fs::remove_file(f.bin.join("snapshot")).unwrap();
+    assert_eq!(f.merge(&[])["hold"], "missing_evidence");
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
+}
+
+#[test]
+fn enforce_dangling_review_evidence_is_a_real_hold() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let key = &f.latest().reviews[0];
+    let db = f.database();
+    let records = db
+        .get_drawers_by_source_prefix("autopilot", "backlog-lineage", &format!("logical:{key}"), 2)
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    db.delete_drawer(&records[0].id).unwrap();
+    drop(db);
+    let m = f.merge(&[]);
+    assert_eq!(m["hold"], "missing_evidence");
+    assert_eq!(m["commented"], true);
+    assert!(f.bin.join("blocked").is_file());
 }
 
 #[test]

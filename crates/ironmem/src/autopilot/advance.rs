@@ -878,6 +878,71 @@ fn advance_with(
     let (candidates, mut skipped) = plan_advance(db, &backlogs, config)?;
 
     let mut advanced = Vec::new();
+    // A human merge can close both the PR and its issue. Neither appears
+    // in the ready listing. Reconcile only known Deep holds, never dispatch.
+    for target in &config.targets {
+        for (issue, pr_number) in merge::deep_holds(db, &target.repo)? {
+            if !advance_would_track(db, &issue)? {
+                continue;
+            }
+            let Some(head_sha) =
+                lineage::get_issue_status(db, &issue)?.and_then(|s| s.best_commit_sha)
+            else {
+                continue;
+            };
+            let lock = if config.dry_run {
+                None
+            } else {
+                match super::issue_lock::try_lock_issue(&target.path, &issue)? {
+                    super::issue_lock::IssueLockAttempt::Acquired(lock) => Some(lock),
+                    super::issue_lock::IssueLockAttempt::Held { .. } => continue,
+                }
+            };
+            let request = MergeRequest {
+                issue: &issue,
+                pr_number,
+                gate_green: true,
+                strategy: config.strategy,
+                delete_branch: false,
+                dry_run: config.dry_run || !config.merge,
+                round_limit: None,
+            };
+            let reconciled = merge::reconcile_deep(db, gh_runner, &request, &head_sha);
+            drop(lock);
+            match reconciled {
+                Ok(Some(execution)) => {
+                    let candidate = Candidate {
+                        issue: issue.clone(),
+                        issue_title: String::new(),
+                        repo_path: target.path.clone(),
+                        risk_label: None,
+                        green_commit_sha: Some(head_sha.clone()),
+                    };
+                    let cleanup = (!request.dry_run).then(|| clean_up(db, &candidate, config));
+                    advanced.push(Advanced {
+                        issue,
+                        dispatch_class: "unclassified".into(),
+                        step: AdvanceStep::Merge {
+                            pr_number,
+                            head_sha,
+                            gate_green: true,
+                        },
+                        review: None,
+                        follow_up_retries: vec![],
+                        remediation: None,
+                        merge: Some(execution),
+                        cleanup,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => problems.push(AdvanceProblem {
+                    what: format!("reconcile {}", issue.canonical()),
+                    detail: e.to_string(),
+                }),
+            }
+        }
+    }
+
     // Counted separately from `advanced.len()`, because a stall is not a step
     // taken. A stall is a fact about the world that only a human can change —
     // an issue left `agent:ready` after its PR was merged and closed, two open
@@ -887,6 +952,9 @@ fn advance_with(
     // reviewed, never merged, and never mentioned as anything but "deferred".
     let mut carried = 0usize;
     for candidate in candidates {
+        if advanced.iter().any(|a| a.issue == candidate.issue) {
+            continue;
+        }
         if carried >= config.max_advances_per_pass {
             skipped.push(Skipped {
                 issue: candidate.issue.clone(),
@@ -1079,65 +1147,6 @@ fn advance_issue_with(
         // guard and the write must name one branch, not two derivations of
         // one.
         step = open_pull_request(db, gh_runner, candidate, &branch, config)?;
-        // A human merge removes the PR from the open listing. Reconcile
-        // only one prior, assessed PR for this branch and green head.
-        if let AdvanceStep::Stalled(Stall::NoOpenPr {
-            reason: NoPrReason::PriorPr { numbers },
-            ..
-        }) = &step
-        {
-            if let ([pr], Some(settings)) = (numbers.as_slice(), reviewer.settings()) {
-                if let Some(a) = super::assessment::latest(
-                    db,
-                    &candidate.issue.repo,
-                    candidate.issue.number,
-                    *pr,
-                )? {
-                    let landed = gh::pr_snapshot(gh_runner, &candidate.issue.repo, *pr)?;
-                    if landed.state.eq_ignore_ascii_case("merged")
-                        && landed.head_ref_name == branch
-                        && landed.head_ref_oid == a.key.head
-                        && candidate.green_commit_sha.as_ref() == Some(&a.key.head)
-                    {
-                        let execution = merge::execute_live(
-                            db,
-                            gh_runner,
-                            &MergeRequest {
-                                issue: &candidate.issue,
-                                pr_number: *pr,
-                                gate_green: true,
-                                strategy: config.strategy,
-                                delete_branch: false,
-                                dry_run: config.dry_run || !config.merge,
-                                round_limit: None,
-                            },
-                            &candidate.repo_path,
-                            settings,
-                        )?;
-                        let cleanup =
-                            if execution.outcome.landed() && config.merge && !config.dry_run {
-                                Some(clean_up(db, candidate, config))
-                            } else {
-                                None
-                            };
-                        return Ok(Advanced {
-                            issue: candidate.issue.clone(),
-                            dispatch_class: class,
-                            step: AdvanceStep::Merge {
-                                pr_number: *pr,
-                                head_sha: a.key.head,
-                                gate_green: true,
-                            },
-                            review: None,
-                            follow_up_retries: vec![],
-                            remediation: None,
-                            merge: Some(execution),
-                            cleanup,
-                        });
-                    }
-                }
-            }
-        }
     }
 
     let (pr_number, head_sha, gate_green) = match &step {
@@ -3382,6 +3391,33 @@ mod tests {
     }
 
     // ── advance_pass: the pass itself ───────────────────────────────────
+
+    #[test]
+    fn public_advance_requires_configuration_even_with_a_pass() {
+        let db = approved_db();
+        record_success(&db, &issue(), Some(GREEN));
+        let (repo, roots) = checkout_with_worktree();
+        let mut gh = ScriptedGh::new(vec![
+            ok(&issue_list_json(
+                283,
+                &["agent:ready", "risk:documentation"],
+            )),
+            ok(&pr_list_json(322, GREEN)),
+            ok(&pr_view_json(GREEN)),
+        ]);
+        let pass = super::advance_pass(
+            &db,
+            &mut gh,
+            &mut StubReviewer::passing(),
+            &config(roots.path(), repo.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            pass.advanced[0].merge.as_ref().unwrap().outcome.hold(),
+            Some(&merge::MergeHold::MissingEvidence)
+        );
+        assert_eq!(gh.seen.len(), 3);
+    }
 
     #[test]
     fn without_the_merge_flag_every_merge_is_rehearsed() {

@@ -42,6 +42,8 @@ pub struct CheckResult {
     pub exit_code: Option<i32>,
     pub reason: String,
     pub evidence_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replayed_findings: Vec<Finding>,
 }
 
 fn clean(s: &str) -> String {
@@ -100,10 +102,43 @@ impl Report {
                 skipped.push(format!("{} was not run", clean(&check.name)));
             }
         }
+        // A fresh reviewer may omit the original objection. Link it only
+        // to the identical replay artifact, never to a matching name alone.
+        let mut replayed = vec![Vec::new(); checks.len()];
+        for (idx, current) in checks.iter().enumerate() {
+            let Some(artifact) = &current.verification.artifact else {
+                continue;
+            };
+            for round in (1..a.round).rev() {
+                let Some(prior) =
+                    assessment::by_round(db, &a.key.repo, a.key.issue, a.key.pr, round)?
+                else {
+                    continue;
+                };
+                if !assessment::check_results(db, &prior.key, round)?
+                    .iter()
+                    .any(|c| {
+                        c.verification.outcome == Outcome::Reproduced
+                            && c.verification.artifact.as_ref() == Some(artifact)
+                    })
+                {
+                    continue;
+                }
+                let findings = assessment::review_results(db, &prior.key, round)?
+                    .into_iter()
+                    .flat_map(|r| r.result.judgment.findings)
+                    .filter(|f| f.proposed_checks.contains(&current.check.name));
+                replayed[idx].extend(findings);
+                if !replayed[idx].is_empty() {
+                    break;
+                }
+            }
+        }
         let checks = checks
             .into_iter()
             .zip(&a.checks)
-            .map(|(c, id)| {
+            .zip(replayed)
+            .map(|((c, id), replayed_findings)| {
                 let v = c.verification;
                 let name = clean(&c.check.name);
                 if v.outcome == Outcome::Skipped {
@@ -120,6 +155,7 @@ impl Report {
                     exit_code: v.exit_code,
                     reason: clean(&v.reason),
                     evidence_id: id.clone(),
+                    replayed_findings,
                 }
             })
             .collect();
@@ -170,6 +206,9 @@ impl Report {
         }
         for c in &self.checks {
             lines.push(format!("  {}", c.summary()));
+            for f in &c.replayed_findings {
+                lines.push(format!("  Original finding {}", finding(f)));
+            }
         }
         for s in &self.skipped {
             lines.push(format!("  Skipped or missing {s}"));
@@ -196,6 +235,7 @@ impl Report {
                 .reviewers
                 .iter()
                 .flat_map(|r| &r.findings)
+                .chain(&c.replayed_findings)
                 .filter(|f| f.proposed_checks.contains(&c.name))
                 .map(finding)
                 .collect::<Vec<_>>()
@@ -279,6 +319,7 @@ mod tests {
             exit_code: Some(101),
             reason: "failed".into(),
             evidence_id: id.into(),
+            replayed_findings: vec![],
         };
         let report = Report {
             round: 3,
