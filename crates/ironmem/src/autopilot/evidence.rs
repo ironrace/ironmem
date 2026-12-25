@@ -456,24 +456,23 @@ pub fn decide_detailed(
         Decision::Remediate => DecisionDetail::Remediate,
         Decision::Satisfied => DecisionDetail::Satisfied,
         Decision::Hold => {
+            let required = required_evidence(a.tier, selected);
+            let mut available = reviews.iter().map(|r| r.result.slot).collect::<Vec<_>>();
+            let missing_tier = (required.focused_checks && checks.is_empty())
+                || !required.slots.iter().all(|slot| {
+                    if let Some(i) = available.iter().position(|s| s == slot) {
+                        available.remove(i);
+                        true
+                    } else {
+                        false
+                    }
+                });
             let reason = if reviews.len() != a.required_roles.len()
                 || checks.len() != a.required_checks.len()
                 || !a.missing_or_skipped.is_empty()
             {
                 HoldReason::Incomplete
-            } else if {
-                let required = required_evidence(a.tier, selected);
-                let mut available = reviews.iter().map(|r| r.result.slot).collect::<Vec<_>>();
-                (required.focused_checks && checks.is_empty())
-                    || !required.slots.iter().all(|slot| {
-                        if let Some(i) = available.iter().position(|s| s == slot) {
-                            available.remove(i);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-            } {
+            } else if missing_tier {
                 HoldReason::MissingTierRequirements
             } else if reviews
                 .iter()
@@ -709,17 +708,35 @@ mod tests {
         let (mut a, mut r, mut c) = fixture();
         a.decision = Some("pass".into());
         assert_eq!(
-            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &[]
+            ),
             Decision::Satisfied
         );
         r.result.judgment.findings[0].proposed_checks.clear();
         assert_eq!(
-            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &[]
+            ),
             Decision::Hold
         );
         c.verification.outcome = Outcome::Reproduced;
         assert_eq!(
-            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &[]
+            ),
             Decision::Remediate
         );
         c.verification.key.head = "old".into();
@@ -735,8 +752,8 @@ mod tests {
             decide(
                 &a,
                 Slot::Codex,
-                &[r.clone()],
-                &[c.clone()],
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
                 &[Replay {
                     check: old.check.clone(),
                     reproduced_head: "old".into(),
@@ -758,7 +775,7 @@ mod tests {
             decide(
                 &a,
                 Slot::Codex,
-                &[r.clone()],
+                std::slice::from_ref(&r),
                 &[c],
                 &[Replay {
                     check: old.check.clone(),
@@ -918,7 +935,7 @@ mod tests {
             unresolved: true,
         };
         assert_eq!(
-            decide(&a, Slot::Codex, &[r.clone()], &[c], &[replay]),
+            decide(&a, Slot::Codex, std::slice::from_ref(&r), &[c], &[replay]),
             Decision::Hold
         );
         a.required_checks.clear();
@@ -1092,7 +1109,13 @@ mod tests {
         let (mut a, mut r, c) = fixture();
         r.result.judgment.findings[0].proposed_checks.clear();
         assert_eq!(
-            decide_detailed(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            decide_detailed(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &[]
+            ),
             DecisionDetail::Hold(HoldReason::UnlinkedFinding)
         );
         a.tier = Tier::Thorough;
