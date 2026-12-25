@@ -817,3 +817,53 @@ case "$1 $2""#,
         }
     }
 }
+
+#[test]
+fn held_votes_carry_prior_context_and_retry_follow_ups_without_a_verdict() {
+    let f = Fixture::new("billing.rs");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\" in",
+            r#"case "$1 $2" in
+  "pr comment") case "$*" in
+    *spelling*) echo posted >> "$FIX/comments"; test -f "$FIX/retry"; exit $?;;
+    *) exit 0;;
+  esac;;"#,
+        ),
+    );
+    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":"incorrect count","findings":[{"location":"billing.rs","category":"other","expected":"typo fixed","observed":"spelling suggestion","reproduction_steps":["read line 1"],"proposed_checks":[]}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\necho '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    f.run(true, &[]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Held);
+    assert_eq!(a.reviews.len(), 2);
+    assert_eq!(
+        fs::read_to_string(f.bin.join("comments")).unwrap(),
+        "posted\n"
+    );
+    fs::write(f.bin.join("retry"), "").unwrap();
+    f.run(true, &[]);
+    f.run(true, &[]);
+    assert_eq!(
+        fs::read_to_string(f.bin.join("comments")).unwrap(),
+        "posted\nposted\n"
+    );
+    let records = review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].judged());
+    assert!(records[0].verdict.is_none());
+    f.push("fix.md", "main");
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    for text in ["Fix diff", "incorrect count", "spelling suggestion"] {
+        assert!(prompt.contains(text), "missing {text}");
+    }
+}

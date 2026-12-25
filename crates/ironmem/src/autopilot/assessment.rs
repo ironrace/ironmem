@@ -644,7 +644,10 @@ pub(crate) fn settle_project_tx(
     supplied: &Assessment,
     state: State,
     decision: String,
-    record: Option<&super::review::ReviewRecord>,
+    record: Option<(
+        &super::review::ReviewRecord,
+        Vec<super::review::ReviewVerdict>,
+    )>,
 ) -> Result<Option<String>, MemoryError> {
     reject_legacy_stream(db, &supplied.key.repo, supplied.key.issue, supplied.key.pr)?;
     if get::<u64>(
@@ -656,7 +659,7 @@ pub(crate) fn settle_project_tx(
     }
     settle_tx(db, tx, supplied, state, decision)?;
     record
-        .map(|r| super::review::record_review_tx(tx, r).map(|r| r.drawer_id))
+        .map(|(r, votes)| super::review::record_review_tx(tx, r, votes).map(|r| r.drawer_id))
         .transpose()
 }
 

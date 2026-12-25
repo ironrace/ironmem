@@ -1198,6 +1198,21 @@ struct ReviewBody {
     /// post every such follow-up a second time.
     #[serde(default)]
     follow_up_post_tracked: bool,
+    /// Actual votes on a held assessment, used only for later prompts and
+    /// nonblocking follow-ups. A hold never supplies an aggregate verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_votes: Vec<ReviewVerdict>,
+}
+
+impl ReviewBody {
+    fn has_context(&self) -> bool {
+        (self.process_success && self.verdict.is_some()) || !self.held_votes.is_empty()
+    }
+
+    fn has_objection(&self) -> bool {
+        self.verdict == Some(ReviewVerdict::NeedsChanges)
+            || self.held_votes.contains(&ReviewVerdict::NeedsChanges)
+    }
 }
 
 /// What [`record_review`] persisted.
@@ -1215,12 +1230,13 @@ pub struct RecordedReview {
 /// same reason: a NEEDS CHANGES review followed by a PASS review of the same
 /// PR are two facts, and keying them would destroy the first.
 pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedReview, MemoryError> {
-    db.with_transaction(|tx| record_review_tx(tx, record))
+    db.with_transaction(|tx| record_review_tx(tx, record, vec![]))
 }
 
 pub(crate) fn record_review_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &ReviewRecord,
+    held_votes: Vec<ReviewVerdict>,
 ) -> Result<RecordedReview, MemoryError> {
     validate_repo(&record.issue.repo)?;
 
@@ -1260,6 +1276,7 @@ pub(crate) fn record_review_tx(
         follow_up_truncated: follow_up_scrub.as_ref().is_some_and(|o| o.truncated),
         round: record.round.clone(),
         follow_up_post_tracked: true,
+        held_votes,
     };
 
     let content = serde_json::to_string(&body)?;
@@ -1501,7 +1518,7 @@ pub(crate) fn unposted_follow_ups(
             .head_sha
             .as_deref()
             .is_some_and(|sha| sha.eq_ignore_ascii_case(head_sha));
-        let judged = body.process_success && body.verdict.is_some();
+        let judged = body.has_context();
         let Some(text) = body.follow_up.filter(|t| !t.trim().is_empty()) else {
             continue;
         };
@@ -2661,7 +2678,7 @@ impl LaterRoundContext {
 /// reviewed instead.
 ///
 /// A later round needs all of: an earlier review of **this** PR that judged
-/// (#350 — a crashed or verdict-less run read nothing), a recorded head on
+/// (including individual structured votes on a hold, excluding failed runs), a recorded head on
 /// the most recent one, a recorded base on it equal to the base under review,
 /// that head being a strict ancestor of the one under review in the
 /// reviewer's checkout, and no merge commit between the two. Anything else —
@@ -2693,12 +2710,14 @@ pub(super) fn later_round_context(
     // `ironrace/ironmem` read each other's reviews, and an exact comparison
     // would drop a genuine earlier round and restart at round one.
     let canonical = request.issue.canonical();
-    let mut judged: Vec<RecordedReviewSummary> = reviews_for_issue(db, request.issue)?
+    let mut judged: Vec<_> = review_bodies(db, request.issue)?
         .into_iter()
+        .rev() // review_bodies is newest first
+        .map(|(_, _, body)| body)
         .filter(|r| {
             r.issue.eq_ignore_ascii_case(&canonical)
                 && r.pr_number == request.pr_number
-                && r.judged()
+                && r.has_context()
         })
         .collect();
     // The most recent judged review must have read this same base: after a
@@ -2709,7 +2728,7 @@ pub(super) fn later_round_context(
     let Some(last) = judged.last() else {
         return Ok(Err(WholePrReason::NoEarlierJudgedReview));
     };
-    if last.risk_class.is_none() {
+    if last.risk_class.is_none() && last.held_votes.is_empty() {
         return Ok(Err(WholePrReason::LastJudgedClassMissing));
     }
     match last.base_branch.as_deref() {
@@ -2722,7 +2741,7 @@ pub(super) fn later_round_context(
     let Some(last_judged_head) = last.head_sha.clone() else {
         return Ok(Err(WholePrReason::LastJudgedHeadUnrecorded));
     };
-    let last_review_asked_for_changes = last.verdict == Some(ReviewVerdict::NeedsChanges);
+    let last_review_asked_for_changes = last.has_objection();
     if last_judged_head.eq_ignore_ascii_case(head_sha) {
         return Ok(Err(WholePrReason::SameHeadAsLastJudged));
     }
@@ -2749,7 +2768,7 @@ pub(super) fn later_round_context(
     let mut earlier_findings = Vec::new();
     let mut earlier_follow_ups = Vec::new();
     for review in judged {
-        if review.verdict == Some(ReviewVerdict::NeedsChanges) {
+        if review.has_objection() {
             earlier_findings.extend(review.reason);
         }
         earlier_follow_ups.extend(review.follow_up.filter(|text| !text.trim().is_empty()));

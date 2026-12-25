@@ -1207,7 +1207,12 @@ fn advance_issue(
         // finds the PR at this head. It is not one per head: `next_step`
         // reviews the same head again when the PR is retargeted to another
         // base, and that review posts its own.
-        if done.dispatched() && done.outcome.judged() {
+        let projected_votes = done.record_drawer_id.is_some()
+            && done
+                .assessment
+                .as_ref()
+                .is_some_and(|a| !a.reviews.is_empty());
+        if (done.dispatched() && done.outcome.judged()) || projected_votes {
             done.follow_up_comment = post_follow_up(
                 db,
                 gh_runner,
@@ -1222,7 +1227,7 @@ fn advance_issue(
         review = Some(done);
     }
 
-    // No legacy drawer represents an incomplete or held assessment.
+    // A context-only drawer on a held assessment carries no verdict.
     // Never fall through to an older verdict, even after a retarget back.
     if let Some(snapshot) = &snapshot {
         let current = super::assessment::latest(

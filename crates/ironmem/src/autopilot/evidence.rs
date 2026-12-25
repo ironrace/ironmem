@@ -443,8 +443,12 @@ pub(super) fn settle_round(
         outcome.reason = Some(hosted.reason.clone());
     }
     let judgment = outcome.judgment();
-    let verdict = outcome.verdict;
-    let record = verdict.map(|_| ReviewRecord {
+    let held_votes: Vec<_> = reviews
+        .iter()
+        .filter(|_| outcome.verdict.is_none())
+        .map(|r| r.result.judgment.verdict)
+        .collect();
+    let record = (outcome.verdict.is_some() || !held_votes.is_empty()).then(|| ReviewRecord {
         issue: super::IssueRef::new(&supplied.key.repo, supplied.key.issue),
         pr_number: supplied.key.pr,
         dispatch_class: dispatch_class.to_owned(),
@@ -475,7 +479,7 @@ pub(super) fn settle_round(
             supplied,
             state,
             format!("{:?}", decision),
-            record.as_ref(),
+            record.as_ref().map(|r| (r, held_votes)),
         )
     })?;
     Ok((decision, drawer))
