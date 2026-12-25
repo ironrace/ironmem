@@ -445,7 +445,12 @@ pub(super) fn settle_round(
     let report_key = super::evidence_report::storage_key(supplied);
     let mut report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
     report.drawer_id = Some(super::logical_drawer_id(&report_key));
-    if decision == Decision::Remediate {
+    if decision == Decision::Remediate
+        || (decision == Decision::Hold
+            && reviews
+                .iter()
+                .any(|r| r.result.judgment.verdict == ReviewVerdict::NeedsChanges))
+    {
         // The fixing IC and later reviewers consume this same projection.
         // Never let a passing summary bury a reproduced correctness defect.
         outcome.reason = report.brief(outcome.reason.as_deref());

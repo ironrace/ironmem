@@ -1188,7 +1188,7 @@ fn held_votes_carry_prior_context_and_retry_follow_ups_without_a_verdict() {
   esac;;"#,
         ),
     );
-    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":"incorrect count","findings":[{"location":"billing.rs","category":"other","expected":"typo fixed","observed":"spelling suggestion","reproduction_steps":["read line 1"],"proposed_checks":[]}]});
+    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":"incorrect count","findings":[{"location":"billing.rs","category":"other","expected":"typo fixed","observed":"spelling suggestion","reproduction_steps":["read line 1"],"proposed_checks":[]},{"location":"billing.rs:12","category":"correctness","expected":"round once","observed":"round twice","reproduction_steps":["charge one cent"],"proposed_checks":[]}]});
     executable(
         &f.bin.join("muse"),
         &format!(
@@ -1218,7 +1218,15 @@ fn held_votes_carry_prior_context_and_retry_follow_ups_without_a_verdict() {
     f.push("fix.md", "main");
     f.run(false, &[]);
     let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
-    for text in ["Fix diff", "incorrect count", "spelling suggestion"] {
+    for text in [
+        "Fix diff",
+        "incorrect count",
+        "spelling suggestion",
+        "billing.rs:12",
+        "round once",
+        "round twice",
+        "charge one cent",
+    ] {
         assert!(prompt.contains(text), "missing {text}");
     }
 }

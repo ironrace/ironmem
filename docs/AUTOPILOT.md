@@ -1192,8 +1192,10 @@ A model override is not supported.
 ### What a later review round reads and may report (#403)
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
-Any review after it is a **later round** when the most recent judged review
-of the same PR recorded a risk class and the same base branch as the one now under review,
+For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
+
+A review is a **later round** when the most recent judged review
+of the same PR has structured votes or a recorded risk class, it used the same base branch as the one now under review,
 that review's head is recorded and is an ancestor of the head now under
 review in the issue's worktree, and no merge commit lies between the two.
 Only the most recent judged review decides this: an older round against the
