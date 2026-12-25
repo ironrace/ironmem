@@ -1087,13 +1087,21 @@ fn finish(
         base_branch: snapshot.as_ref().map(|s| s.base_ref_name.clone()),
         head_sha: snapshot.as_ref().map(|s| s.head_ref_oid.clone()),
     };
-    let repeat = previous.filter(|p| p.says_the_same_as(&record));
+    // A confirmed Deep landing awaiting label cleanup is the same landing
+    // even when a prior standalone call used a different gate assertion.
+    let deep_marker = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
+    let pending_landing = !request.dry_run
+        && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        && super::read_current(db, &deep_marker)?.is_some();
+    let retry_labels = pending_landing && previous.as_ref().is_some_and(|p| p.outcome == outcome);
+    let repeat = previous.filter(|p| retry_labels || p.says_the_same_as(&record));
     // An identical hold after a *new* review is not a repeat (Greptile P1
     // on #371): the review is a new fact the last hold predates, and
     // deduping here would freeze the recorded hold that bounds the
     // failed-review streak, so a re-queued issue went straight back to
     // the hold without a fresh review ever being counted.
     let repeat = match repeat {
+        previous if retry_labels => previous,
         Some(previous) => {
             // "Newer" by write order, not `recorded_at`: a review written
             // after the hold under a clock stepped back would otherwise
@@ -1174,6 +1182,12 @@ fn finish(
                 commented = true;
             }
             record_drawer_id = record_once(db, &record, repeat.as_ref())?;
+            // Keep the marker until both the landing record and label
+            // clear succeed. A failed edit leaves the issue off the ready
+            // list, so only this marker can trigger a later retry.
+            if pending_landing && label_error.is_none() {
+                db.delete_drawer(&super::logical_drawer_id(&deep_marker))?;
+            }
         }
         // Recorded *after* the comment, and the opposite of the merge case
         // for the opposite reason: nothing irreversible has happened, and
@@ -1930,7 +1944,9 @@ pub(super) fn reconcile_deep(
     let Some(previous) = last_record_for_pr(db, request.issue, request.pr_number, false)? else {
         return Ok(None);
     };
-    if previous.outcome.hold() != Some(&MergeHold::DeepHumanRequired) {
+    if previous.outcome.hold() != Some(&MergeHold::DeepHumanRequired)
+        && !matches!(previous.outcome, MergeOutcome::AlreadyMerged { .. })
+    {
         return Ok(None);
     }
     let pr = gh::pr_snapshot(gh, &request.issue.repo, request.pr_number)?;
@@ -2012,7 +2028,9 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
                     &key,
                     &serde_json::to_string(&(body.issue_number, body.pr_number))?,
                 )?;
-            } else if super::read_current(db, &key)?.is_some() {
+            } else if !matches!(body.outcome, MergeOutcome::AlreadyMerged { .. })
+                && super::read_current(db, &key)?.is_some()
+            {
                 Database::delete_drawer_tx(tx, &super::logical_drawer_id(&key))?;
             }
         }

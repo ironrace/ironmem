@@ -51,8 +51,10 @@ echo "$*" >> "$FIX/gh.log"
 case "$1 $2" in
   "api "*/protection) echo '{}';;
   "api graphql") cat "$FIX/snapshot";;
-  "issue edit") case "$*" in *"--add-label agent:blocked"*) touch "$FIX/blocked";; *"--remove-label agent:blocked"*) rm -f "$FIX/blocked";; esac;;
-  "issue list") if [ -e "$FIX/blocked" ]; then echo '[]'; exit 0; fi; echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
+  "issue edit") case "$*" in *"--add-label agent:blocked"*) touch "$FIX/blocked";; *"--remove-label agent:blocked"*)
+    if [ -e "$FIX/fail-clear" ]; then rm "$FIX/fail-clear"; echo 'label clear failed' >&2; exit 1; fi
+    rm -f "$FIX/blocked";; esac;;
+  "issue list") if [ -e "$FIX/blocked" ] || [ -e "$FIX/closed" ]; then echo '[]'; exit 0; fi; echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
   "pr list") case "$*" in *"--state all"*) echo "[$(cat "$FIX/view")]" ;; *) cat "$FIX/pr";; esac;;
   "pr view") cat "$FIX/view";;
   "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
@@ -887,6 +889,49 @@ fn enforce_deep_waits_for_human_even_with_approval() {
     fs::write(f.bin.join("pr"), "[]").unwrap();
     assert_eq!(f.full(true, &args)["merge"]["outcome"], "already_merged");
     assert!(!f.bin.join("blocked").exists());
+}
+
+#[test]
+fn enforce_deep_label_clear_retries_only_for_confirmed_landing() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let view = f.bin.join("view");
+    let open = fs::read_to_string(&view).unwrap();
+    let merged = open.replace("OPEN", "MERGED");
+    fs::write(&view, &merged).unwrap();
+    fs::write(f.bin.join("fail-clear"), "").unwrap();
+    let first = f.full(true, &args);
+    assert_eq!(first["merge"]["outcome"], "already_merged");
+    assert!(first["merge"]["label_error"]
+        .as_str()
+        .unwrap()
+        .contains("label clear failed"));
+    assert!(f.bin.join("blocked").is_file());
+    fs::write(&view, &open).unwrap();
+    assert!(f.full(true, &args).is_null());
+    assert!(f.bin.join("blocked").is_file());
+    fs::write(&view, &merged).unwrap();
+    let retry = f.full(true, &args);
+    assert_eq!(retry["merge"]["outcome"], "already_merged");
+    assert!(retry["merge"]["label_error"].is_null());
+    assert_eq!(retry["merge"]["commented"], false);
+    assert_eq!(retry["merge"]["record_appended"], false);
+    assert!(!f.bin.join("blocked").exists());
+    assert!(first["cleanup"].is_null());
+    assert!(!retry["cleanup"].is_null());
+    fs::write(f.bin.join("closed"), "").unwrap();
+    let before = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(f.full(true, &args).is_null());
+    let after = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(!after[before.len()..].contains("pr view"));
+    assert_eq!(f.log(), "claude\nmuse\n");
+    let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert_eq!(log.matches("issue comment ").count(), 2);
+    assert_eq!(log.matches("--remove-label agent:blocked").count(), 2);
+    assert!(!log.contains("pr merge"));
 }
 
 #[test]

@@ -939,7 +939,8 @@ fn advance_with(
                         risk_label: None,
                         green_commit_sha: Some(head_sha.clone()),
                     };
-                    let cleanup = (!request.dry_run).then(|| clean_up(db, &candidate, config));
+                    let cleanup = (!request.dry_run && execution.label_error.is_none())
+                        .then(|| clean_up(db, &candidate, config));
                     advanced.push(Advanced {
                         issue,
                         dispatch_class: "unclassified".into(),
