@@ -431,10 +431,16 @@ where
                                 .get("path")
                                 .and_then(Value::as_str)
                                 .zip(v.get("line").and_then(Value::as_u64));
-                            Some(match location {
+                            // One line per complete comment, including multiline
+                            // bodies and unusual paths. Downstream bounds can
+                            // then omit a whole objection without splitting it.
+                            let entry = match location {
                                 Some((path, line)) => format!("{path}:{line}: {body}"),
                                 None => body.to_owned(),
-                            })
+                            };
+                            Some(crate::sanitize::collapse_whitespace_and_control(
+                                &entry, true,
+                            ))
                         })
                         .collect::<Vec<_>>();
                     if bodies.is_empty() {

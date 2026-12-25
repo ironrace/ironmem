@@ -160,10 +160,49 @@ fn clean(text: &str) -> String {
     super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
 }
 
+pub(super) fn hosted_notice(pr: u64) -> String {
+    format!("[Hosted evidence truncated. See PR #{pr} review comments for the complete findings.]")
+}
+
+// Hosted comments are flattened individually at collection. Preserve whole
+// comments that fit, even when an earlier one exceeds the entire allowance.
+pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
+    let (text, _) = super::scrub::scrub_secrets(reason);
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let notice = hosted_notice(pr);
+    let mut remaining = limit.saturating_sub(notice.chars().count());
+    let mut out = String::new();
+    for line in text.lines().filter(|s| *s != notice) {
+        let size = line.chars().count() + 1;
+        if size <= remaining {
+            out.push_str(line);
+            out.push('\n');
+            remaining -= size;
+        }
+    }
+    out.push_str(&notice);
+    out
+}
+
 fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
     let mut e = e.clone();
     e.result.actual_model = clean(&e.result.actual_model);
-    e.result.judgment.reason = clean(&e.result.judgment.reason);
+    let mut reason = super::scrub::scrub_and_bound(
+        &e.result.judgment.reason,
+        super::lineage::MAX_LINEAGE_FIELD_CHARS,
+    );
+    if reason.truncated {
+        let marker = " [review reason truncated]";
+        reason.text = reason
+            .text
+            .chars()
+            .take(super::lineage::MAX_LINEAGE_FIELD_CHARS - marker.len())
+            .collect();
+        reason.text.push_str(marker);
+    }
+    e.result.judgment.reason = reason.text;
     for finding in &mut e.result.judgment.findings {
         finding.location = clean(&finding.location);
         finding.expected = clean(&finding.expected);
@@ -681,7 +720,7 @@ pub(super) fn record_hosted(
             return Err(invalid("unexpected hosted assessment"));
         }
         a.active_batch=None;
-        a.hosted=Some(HostedReview{head:key.head.clone(),verdict,reason:clean(result.reason.as_deref().unwrap_or("Hosted Codex review"))});
+        a.hosted=Some(HostedReview{head:key.head.clone(),verdict,reason:hosted_reason(result.reason.as_deref().unwrap_or("Hosted Codex review"),key.pr,super::lineage::MAX_LINEAGE_FIELD_CHARS)});
         a.missing_or_skipped=vec!["hosted Codex lacks independent risk classification".into()];
         save(tx,&rk,&mut a)
     })

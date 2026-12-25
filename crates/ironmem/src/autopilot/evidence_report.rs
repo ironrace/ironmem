@@ -338,13 +338,15 @@ impl Report {
                 ));
             }
         }
-        if items.is_empty() && reason.is_none_or(|s| s.chars().count() <= MAX_FINDINGS_CHARS) {
+        // Preserve the bounded reason in the review. Later reviewers work
+        // without MCP access. Only the fixing agent needs a shorter brief.
+        if items.is_empty() {
             return reason.map(str::to_owned);
         }
         let link = self
             .drawer_id
             .as_ref()
-            .map(|id| format!("Full evidence: get_drawer({{\"id\":\"{id}\"}})"))
+            .map(|id| format!("Evidence: get_drawer({{\"id\":\"{id}\"}})"))
             .unwrap_or_else(|| format!("See PR assessment round {}", self.round));
         let mut out = String::new();
         let mut remaining = MAX_FINDINGS_CHARS.saturating_sub(link.chars().count() + 1);
@@ -374,20 +376,38 @@ impl Report {
                 out.push('\n');
             }
         }
-        // Hosted inline findings are separated by newlines. Keep whole
-        // entries only, with the drawer link reserved even for one long reason.
-        for line in reason.into_iter().flat_map(str::lines) {
-            let size = line.chars().count();
-            if size >= remaining {
-                break;
-            }
-            out.push_str(line);
+        if let Some(reason) = reason.filter(|s| s.chars().count() < remaining) {
+            out.push_str(reason);
             out.push('\n');
-            remaining -= size + 1;
         }
         out.push_str(&link);
         Some(out)
     }
+}
+
+/// Shorten a free-form objection only for the fixing agent. A hosted
+/// comment is one whole line after collection, a local reason is one item.
+pub(super) fn remediation_reason(
+    db: &Database,
+    a: &Assessment,
+    reason: &str,
+) -> Result<String, MemoryError> {
+    use super::remediate::MAX_FINDINGS_CHARS;
+    let hosted_notice = assessment::hosted_notice(a.key.pr);
+    let hosted = a.hosted.is_some();
+    if reason.chars().count() <= MAX_FINDINGS_CHARS && !(hosted && reason.ends_with(&hosted_notice))
+    {
+        return Ok(reason.to_string());
+    }
+    let reference = super::read_current(db, &storage_key(a))?
+        .map(|d| format!(r#"Evidence: get_drawer({{"id":"{}"}})"#, d.id))
+        .unwrap_or_else(|| format!("See PR assessment round {}", a.round));
+    if !hosted {
+        return Ok(reference);
+    }
+    let limit = MAX_FINDINGS_CHARS.saturating_sub(reference.chars().count() + 1);
+    let comments = assessment::hosted_reason(reason, a.key.pr, limit);
+    Ok(format!("{comments}\n{reference}"))
 }
 
 fn finding(f: &Finding) -> String {

@@ -1368,6 +1368,7 @@ fn advance_issue_with(
     // Only a settled assessment can reach the merge guards. A hold
     // needs a real disposition even when it has no legacy projection.
     let mut current_evidence = None;
+    let mut remediation_assessment = None;
     // An incomplete assessment cannot fall through to an older verdict.
     // For broken references, let the final merge guard record the hold.
     if let (Some(snapshot), Some(settings)) = (&snapshot, reviewer.settings()) {
@@ -1386,12 +1387,16 @@ fn advance_issue_with(
                         super::assessment::State::Complete | super::assessment::State::Held
                     ) =>
             {
-                merge::read_evidence(super::evidence::decide_stored(
+                let decision = merge::read_evidence(super::evidence::decide_stored(
                     db,
                     &a.key,
                     settings.selected(),
                 ))?
-                .unwrap_or(super::evidence::Decision::Hold)
+                .unwrap_or(super::evidence::Decision::Hold);
+                if decision == super::evidence::Decision::Remediate {
+                    remediation_assessment = Some(a);
+                }
+                decision
             }
             _ => {
                 return Ok(Advanced {
@@ -1511,13 +1516,19 @@ fn advance_issue_with(
             _ => false,
         };
         if let Some(objection) = objection.filter(|_| current) {
+            let findings = match (remediation_assessment.as_ref(), objection.reason) {
+                (Some(a), Some(reason)) => {
+                    Some(super::evidence_report::remediation_reason(db, a, &reason)?)
+                }
+                (_, reason) => reason,
+            };
             remediation = Some(remediate::arm_remediation(
                 db,
                 &ArmRequest {
                     issue: &candidate.issue,
                     pr_number,
                     head_sha: &head_sha,
-                    findings: objection.reason.as_deref(),
+                    findings: findings.as_deref(),
                     attempt_cap: config.attempt_cap,
                     max_review_rounds: config.max_review_rounds,
                 },

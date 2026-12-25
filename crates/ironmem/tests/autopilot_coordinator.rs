@@ -704,6 +704,47 @@ fn prose_does_not_select_unrelated_private_source_excerpts() {
 }
 
 #[test]
+fn long_single_line_objection_survives_for_isolated_later_reviewer() {
+    let f = Fixture::new("README.md");
+    let reason = format!(
+        "Check the closing date. {}",
+        "Missing rollover. ".repeat(260)
+    );
+    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":reason,"findings":[]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\necho '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    let a = f.full(true, &["--remediate", "--merge"]);
+    let issue = IssueRef::new(REPO, 17);
+    let reviews = review::reviews_for_issue(&f.database(), &issue).unwrap();
+    let stored = reviews.last().unwrap().reason.as_deref().unwrap();
+    assert!(stored.starts_with("Check the closing date."));
+    assert!((1201..=4000).contains(&stored.chars().count()));
+    assert!(stored.contains("truncated"));
+    let brief = ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
+        .unwrap()
+        .unwrap()
+        .findings
+        .unwrap();
+    assert!(brief.chars().count() <= 1200);
+    assert!(
+        brief.contains("get_drawer")
+            && brief.contains(a["merge"]["evidence"]["drawer_id"].as_str().unwrap())
+    );
+    assert!(!brief.contains("Full evidence"));
+    f.push("fix.md", "main");
+    f.run(false, &["--reviewer", "claude"]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(
+        prompt.contains("Check the closing date.") && prompt.contains("[cut at 1200 characters")
+    );
+}
+
+#[test]
 fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
     let f = Fixture::new("README.md");
     let head = worktree::resolve_commit(
@@ -716,7 +757,22 @@ fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
     let user = json!({"login":"chatgpt-codex-connector[bot]","type":"Bot"});
     let summary =
         json!([[{"user":user,"body":format!("<!-- codex-review-state:v1 {receipt} -->")}]]);
-    let inline = json!([[{"user":user,"commit_id":head,"path":"README.md","line":2,"body":"Incorrect count"},{"user":user,"commit_id":head,"path":"README.md","line":3,"body":format!("{}end of long objection","Counted twice. ".repeat(100))}]]);
+    let comment = |line: u64, body: &str| json!({"user":user,"commit_id":head,"path":"README.md","line":line,"body":body});
+    let inline = json!([[
+        comment(2, "Incorrect count"),
+        comment(
+            3,
+            &format!("{}end of long objection", "Counted twice. ".repeat(100))
+        ),
+        comment(
+            4,
+            &format!(
+                "Do not split this title\n\n{}",
+                "Missing detail. ".repeat(320)
+            )
+        ),
+        comment(5, "Another short objection")
+    ]]);
     let stub = format!(
         r#"case "$*" in
     "api repos/owner/repo/pulls/42") echo gh >> "$FIX/log"; echo '{{"head":{{"sha":"{head}"}}}}'; exit 0;;
@@ -773,6 +829,14 @@ esac
     assert!(brief.contains("README.md:2: Incorrect count"));
     assert!(brief.contains("get_drawer") && brief.contains(id));
     assert!(!brief.contains("Counted twice."));
+    assert!(!brief.contains("Do not split this title"));
+    assert!(brief.contains("Another short objection"));
+    assert!(brief.contains("PR #42") && brief.contains("review comments"));
+    assert!(!brief.contains("Full evidence"));
+    let reason = a["merge"]["evidence"]["hosted"]["reason"].as_str().unwrap();
+    assert!(reason.chars().count() <= 4000);
+    assert!(reason.contains("truncated") && reason.contains("review comments"));
+
     assert!(f
         .database()
         .get_drawer(id)
