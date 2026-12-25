@@ -716,7 +716,7 @@ fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
     let user = json!({"login":"chatgpt-codex-connector[bot]","type":"Bot"});
     let summary =
         json!([[{"user":user,"body":format!("<!-- codex-review-state:v1 {receipt} -->")}]]);
-    let inline = json!([[{"user":user,"commit_id":head,"path":"README.md","line":2,"body":"Incorrect count"}]]);
+    let inline = json!([[{"user":user,"commit_id":head,"path":"README.md","line":2,"body":"Incorrect count"},{"user":user,"commit_id":head,"path":"README.md","line":3,"body":format!("{}end of long objection","Counted twice. ".repeat(100))}]]);
     let stub = format!(
         r#"case "$*" in
     "api repos/owner/repo/pulls/42") echo gh >> "$FIX/log"; echo '{{"head":{{"sha":"{head}"}}}}'; exit 0;;
@@ -763,6 +763,23 @@ esac
     assert!(a["merge"]["evidence"]["hosted"]["reason"]
         .to_string()
         .contains("Incorrect count"));
+    let id = a["merge"]["evidence"]["drawer_id"].as_str().unwrap();
+    let brief =
+        ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .unwrap()
+            .findings
+            .unwrap();
+    assert!(brief.contains("README.md:2: Incorrect count"));
+    assert!(brief.contains("get_drawer") && brief.contains(id));
+    assert!(!brief.contains("Counted twice."));
+    assert!(f
+        .database()
+        .get_drawer(id)
+        .unwrap()
+        .unwrap()
+        .content
+        .contains("end of long objection"));
 }
 
 impl Fixture {
@@ -1047,17 +1064,30 @@ fn enforce_disagreement_and_inconclusive_are_holds() {
     for (case, expected) in [
         ("disagreement", "reviewers_disagree"),
         ("inconclusive", "verification_inconclusive"),
+        ("missing", "missing_evidence"),
     ] {
         let f = Fixture::new("billing.rs");
         let mut args = f.check().to_vec();
         args.extend(["--merge", "--remediate"]);
         if case == "disagreement" {
             f.reviewer("muse", "documentation", "needs_changes");
-        } else {
+        } else if case == "inconclusive" {
             executable(&f.bin.join("cargo"), "#!/bin/sh\nexit 2\n");
+        } else {
+            args.drain(..2);
         }
         let a = f.full(true, &args);
         assert_eq!(a["merge"]["hold"], expected);
+        let view = f.bin.join("view");
+        fs::write(
+            &view,
+            fs::read_to_string(&view).unwrap().replace("OPEN", "MERGED"),
+        )
+        .unwrap();
+        fs::write(f.bin.join("pr"), "[]").unwrap();
+        let landed = f.full(true, &args);
+        assert_eq!(landed["merge"]["outcome"], "already_merged", "{case}");
+        assert!(!f.bin.join("blocked").exists());
         assert!(a["remediation"].is_null());
         assert!(!fs::read_to_string(f.bin.join("gh.log"))
             .unwrap()
@@ -1118,6 +1148,8 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     let m = f.merge(&[]);
     assert_eq!(m["hold"], "missing_evidence");
     assert_eq!(m["commented"], true);
+    let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(log.contains("restore") && log.contains("backup"));
     assert!(f.bin.join("blocked").is_file());
 }
 
@@ -1460,11 +1492,9 @@ fn enforce_deep_retires_closed_marker() {
     args.push("--merge");
     assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
     let view = f.bin.join("view");
-    fs::write(
-        &view,
-        fs::read_to_string(&view).unwrap().replace("OPEN", "CLOSED"),
-    )
-    .unwrap();
+    let open = fs::read_to_string(&view).unwrap();
+    let listing = fs::read_to_string(f.bin.join("pr")).unwrap();
+    fs::write(&view, open.replace("OPEN", "CLOSED")).unwrap();
     fs::write(f.bin.join("pr"), "[]").unwrap();
     assert!(f.full(true, &args).is_null());
     let before = fs::read_to_string(f.bin.join("gh.log")).unwrap();
@@ -1472,6 +1502,25 @@ fn enforce_deep_retires_closed_marker() {
     let after = fs::read_to_string(f.bin.join("gh.log")).unwrap();
     assert!(!after[before.len()..].contains("pr view"));
     assert!(f.bin.join("blocked").exists());
+
+    // Reopening the same PR reuses the assessment and hold, but it must
+    // restore the watch so the subsequent human landing is observed.
+    fs::write(&view, &open).unwrap();
+    fs::write(f.bin.join("pr"), listing).unwrap();
+    fs::remove_file(f.bin.join("blocked")).unwrap();
+    let reopened = f.full(true, &args);
+    assert_eq!(reopened["merge"]["hold"], "deep_human_required");
+    assert_eq!(reopened["merge"]["commented"], false);
+    assert_eq!(reopened["merge"]["record_appended"], false);
+    assert!(f.bin.join("blocked").exists());
+    fs::write(&view, open.replace("OPEN", "MERGED")).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    assert_eq!(f.full(true, &args)["merge"]["outcome"], "already_merged");
+    assert!(!f.bin.join("blocked").exists());
+    assert_eq!(f.log(), "claude\nmuse\n");
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
 }
 
 #[test]

@@ -1543,7 +1543,17 @@ fn record_once(
     repeat: Option<&RecordedMergeSummary>,
 ) -> Result<String, MemoryError> {
     match repeat {
-        Some(previous) => Ok(previous.drawer_id.clone()),
+        Some(previous) => {
+            // Closing a PR retires its watch. Reopening it can leave the
+            // audit record unchanged, but the next human merge still matters.
+            if watches_deep(record) {
+                let key = deep_key(&record.issue.repo, record.issue.number, record.pr_number);
+                if super::read_current(db, &key)?.is_none() {
+                    db.with_transaction(|tx| watch_deep(tx, record))?;
+                }
+            }
+            Ok(previous.drawer_id.clone())
+        }
         None => record_merge(db, record),
     }
 }
@@ -1806,6 +1816,10 @@ it is green).",
             issue = request.issue.number,
             pr = request.pr_number,
         ),
+        HoldDisposition::Blocked if hold==&MergeHold::MissingEvidence => format!(
+            "{still_open}The issue is labeled `{}`. Check the reviewer settings and review the current snapshot. If saved evidence is unreadable, restore the complete evidence history from a verified backup. A push or label change cannot repair missing records. Once resolved, requeue with `{}`.",
+            AgentLabel::Blocked.as_str(),AgentLabel::Ready.as_str()
+        ),
         HoldDisposition::Blocked => format!(
             "{still_open}{labeled_subject} is labeled `{}` for a human. Autopilot will not merge \
 {merge_object} on its own; re-labeling the issue `{}` after resolving the above puts it back in \
@@ -1935,6 +1949,27 @@ fn deep_key(repo: &str, issue: u64, pr: u64) -> String {
     format!("deep-hold:{repo}:{issue}:{pr}")
 }
 
+fn watches_deep(record: &MergeRecord) -> bool {
+    !record.dry_run
+        && record.outcome.hold().is_some_and(|hold| {
+            hold == &MergeHold::DeepHumanRequired
+                || record
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|report| report.tier == super::tier::Tier::Deep)
+        })
+}
+
+fn watch_deep(tx: &rusqlite::Transaction<'_>, record: &MergeRecord) -> Result<(), MemoryError> {
+    let key = deep_key(&record.issue.repo, record.issue.number, record.pr_number);
+    super::write_current_tx(
+        tx,
+        &key,
+        &serde_json::to_string(&(record.issue.number, record.pr_number))?,
+    )?;
+    Ok(())
+}
+
 pub(super) fn deep_holds(db: &Database, repo: &str) -> Result<Vec<(IssueRef, u64)>, MemoryError> {
     let prefix = format!("{}deep-hold:{repo}:", super::LOGICAL_KEY_SOURCE_PREFIX);
     let mut pending = vec![];
@@ -1958,7 +1993,7 @@ pub(super) fn reconcile_deep(
     let Some(previous) = last_record_for_pr(db, request.issue, request.pr_number, false)? else {
         return Ok(None);
     };
-    if previous.outcome.hold() != Some(&MergeHold::DeepHumanRequired)
+    if previous.outcome.hold().is_none()
         && !matches!(previous.outcome, MergeOutcome::AlreadyMerged { .. })
     {
         return Ok(None);
@@ -2056,15 +2091,14 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
         )?;
         if !body.dry_run {
             let key = deep_key(&body.repo, body.issue_number, body.pr_number);
-            if body.outcome.hold() == Some(&MergeHold::DeepHumanRequired) {
-                super::write_current_tx(
-                    tx,
-                    &key,
-                    &serde_json::to_string(&(body.issue_number, body.pr_number))?,
-                )?;
-            } else if !matches!(body.outcome, MergeOutcome::AlreadyMerged { .. })
-                && super::read_current(db, &key)?.is_some()
-            {
+            // Keep the watch through pending label cleanup or an unreadable
+            // assessment, which tells us nothing about a previous Deep tier.
+            let preserve = matches!(body.outcome, MergeOutcome::AlreadyMerged { .. })
+                || (body.outcome.hold() == Some(&MergeHold::MissingEvidence)
+                    && body.evidence.is_none());
+            if watches_deep(record) {
+                watch_deep(tx, record)?;
+            } else if !preserve && super::read_current(db, &key)?.is_some() {
                 Database::delete_drawer_tx(tx, &super::logical_drawer_id(&key))?;
             }
         }

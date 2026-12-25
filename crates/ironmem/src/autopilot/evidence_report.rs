@@ -35,6 +35,8 @@ pub struct Reviewer {
     pub actual_model: String,
     pub reviewed_sha: String,
     pub verdict: ReviewVerdict,
+    #[serde(default)]
+    pub reason: String,
     pub risk_class: RiskClass,
     pub total_cost_usd: Option<f64>,
     pub findings: Vec<Finding>,
@@ -143,6 +145,7 @@ impl Report {
                     actual_model: clean(&result.actual_model),
                     reviewed_sha: result.reviewed_sha,
                     verdict: result.judgment.verdict,
+                    reason: result.judgment.reason,
                     risk_class: result.judgment.risk_class,
                     total_cost_usd: result.total_cost_usd,
                     // assessment::record_review scrubs all finding fields.
@@ -335,7 +338,7 @@ impl Report {
                 ));
             }
         }
-        if items.is_empty() {
+        if items.is_empty() && reason.is_none_or(|s| s.chars().count() <= MAX_FINDINGS_CHARS) {
             return reason.map(str::to_owned);
         }
         let link = self
@@ -371,9 +374,16 @@ impl Report {
                 out.push('\n');
             }
         }
-        if let Some(reason) = reason.filter(|s| s.chars().count() < remaining) {
-            out.push_str(reason);
+        // Hosted inline findings are separated by newlines. Keep whole
+        // entries only, with the drawer link reserved even for one long reason.
+        for line in reason.into_iter().flat_map(str::lines) {
+            let size = line.chars().count();
+            if size >= remaining {
+                break;
+            }
+            out.push_str(line);
             out.push('\n');
+            remaining -= size + 1;
         }
         out.push_str(&link);
         Some(out)
@@ -473,6 +483,7 @@ mod tests {
             actual_model: String::new(),
             reviewed_sha: String::new(),
             verdict: ReviewVerdict::NeedsChanges,
+            reason: String::new(),
             risk_class: RiskClass::Logic,
             total_cost_usd: None,
             findings: vec![unverified.clone(), unverified.clone()],
