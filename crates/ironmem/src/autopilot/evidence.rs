@@ -1,0 +1,815 @@
+//! Evidence policy for the future review coordinator. This does not authorize merges.
+use super::assessment::{Assessment, CheckEvidence, ReviewEvidence};
+use super::focused::{Check, Outcome};
+use super::review::structured::{Slot, OPUS_MODEL};
+use super::review::ReviewVerdict;
+use super::tier::Tier;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Requirements {
+    pub slots: Vec<Slot>,
+    pub focused_checks: bool,
+    pub human_approval: bool,
+}
+
+pub fn required_evidence(tier: Tier, selected: Slot) -> Requirements {
+    let slots = match tier {
+        Tier::Standard => vec![selected],
+        Tier::Thorough => vec![Slot::Opus],
+        Tier::Deep => vec![
+            Slot::Opus,
+            if selected == Slot::Opus {
+                Slot::Claude
+            } else {
+                selected
+            },
+        ],
+    };
+    Requirements {
+        slots,
+        focused_checks: tier != Tier::Standard,
+        human_approval: tier == Tier::Deep,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Remediate,
+    Hold,
+    Satisfied,
+}
+
+fn decide_outcome(
+    verdicts: &[ReviewVerdict],
+    checks: &[Outcome],
+    complete: bool,
+    unresolved: bool,
+) -> Decision {
+    if checks.contains(&Outcome::Reproduced) {
+        return Decision::Remediate;
+    }
+    if !complete
+        || unresolved
+        || verdicts.is_empty()
+        || (verdicts.contains(&ReviewVerdict::Pass)
+            && verdicts.contains(&ReviewVerdict::NeedsChanges))
+        || checks
+            .iter()
+            .any(|o| matches!(o, Outcome::Skipped | Outcome::Inconclusive))
+    {
+        return Decision::Hold;
+    }
+    if verdicts.contains(&ReviewVerdict::NeedsChanges) {
+        Decision::Remediate
+    } else {
+        Decision::Satisfied
+    }
+}
+
+/// Decide from supplied evidence, never from the assessment's saved decision.
+/// The caller must load validated durable evidence and all earlier rounds.
+pub fn decide(
+    a: &Assessment,
+    selected: Slot,
+    reviews: &[ReviewEvidence],
+    checks: &[CheckEvidence],
+    carried: &[Replay],
+) -> Decision {
+    decide_inner(a, selected, reviews, checks, carried, true)
+}
+
+fn decide_inner(
+    a: &Assessment,
+    selected: Slot,
+    reviews: &[ReviewEvidence],
+    checks: &[CheckEvidence],
+    carried: &[Replay],
+    require_human: bool,
+) -> Decision {
+    let req = required_evidence(a.tier, selected);
+    let valid_check = |e: &CheckEvidence| {
+        e.verification.key == a.key
+            && a.required_checks.contains(&e.check)
+            && e.verification.check_digest.as_deref() == Some(e.check.fingerprint().as_str())
+            && e.verification
+                .artifact
+                .as_ref()
+                .is_none_or(|artifact| artifact.check == e.check)
+    };
+    // A valid reproduced defect wins even if other evidence is incomplete.
+    if checks
+        .iter()
+        .any(|e| valid_check(e) && e.verification.outcome == Outcome::Reproduced)
+    {
+        return Decision::Remediate;
+    }
+    let roles_valid = reviews.len() == a.required_roles.len()
+        && reviews.iter().all(|r| {
+            r.key == a.key
+                && a.required_roles
+                    .iter()
+                    .filter(|req| **req == r.request)
+                    .count()
+                    == 1
+                && reviews
+                    .iter()
+                    .filter(|other| other.request == r.request)
+                    .count()
+                    == 1
+                && r.source.repo == a.key.repo
+                && r.source.pr == a.key.pr
+                && r.source.commit == a.key.head
+                && !r.source.provider.is_empty()
+                && !r.source.review_id.is_empty()
+                && reviews
+                    .iter()
+                    .filter(|other| other.source == r.source)
+                    .count()
+                    == 1
+                && r.result.reviewed_sha == a.key.head
+                && r.result.slot == r.request.slot
+                && r.result.requested_model == r.request.model
+                && (r.result.slot != Slot::Opus || r.result.actual_model == OPUS_MODEL)
+        });
+    let mut remaining = reviews.iter().map(|r| r.result.slot).collect::<Vec<_>>();
+    let slots_valid = req.slots.iter().all(|slot| {
+        if let Some(index) = remaining.iter().position(|s| s == slot) {
+            remaining.remove(index);
+            true
+        } else {
+            false
+        }
+    });
+    let checks_valid = checks.len() == a.required_checks.len()
+        && checks.iter().all(|c| {
+            valid_check(c)
+                && c.verification.artifact.is_some()
+                && checks.iter().filter(|other| other.check == c.check).count() == 1
+        });
+    let linked = reviews
+        .iter()
+        .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+        .flat_map(|r| &r.result.judgment.findings)
+        .filter(|f| f.category != super::review::structured::Category::Other)
+        .all(|finding| {
+            finding
+                .proposed_checks
+                .iter()
+                .any(|name| checks.iter().filter(|c| c.check.name == *name).count() == 1)
+        });
+    let replayed = carried.iter().all(|old| {
+        checks.iter().any(|c| {
+            c.check == old.check
+                && c.verification.key.head != old.reproduced_head
+                && c.verification.outcome == Outcome::NotReproduced
+                && c.verification.artifact.is_some()
+        })
+    });
+    let complete = a.tier >= a.key.minimum
+        && a.missing_or_skipped.is_empty()
+        && roles_valid
+        && slots_valid
+        && checks_valid
+        && (!req.focused_checks || !checks.is_empty());
+    let verdicts = reviews
+        .iter()
+        .map(|r| r.result.judgment.verdict)
+        .collect::<Vec<_>>();
+    let outcomes = checks
+        .iter()
+        .filter(|c| valid_check(c))
+        .map(|c| c.verification.outcome.clone())
+        .collect::<Vec<_>>();
+    let decision = decide_outcome(&verdicts, &outcomes, complete, !linked || !replayed);
+    if decision == Decision::Satisfied && req.human_approval && require_human {
+        Decision::Hold
+    } else {
+        decision
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReplayError {
+    MissingArtifact,
+    InvalidEvidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay {
+    pub check: Check,
+    pub reproduced_head: String,
+}
+
+/// Scan all prior rounds in chronological order; omitted rounds must be treated
+/// as an error by the caller. Never rebuild a check from reviewer text.
+pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>, ReplayError> {
+    let mut pending: Vec<Replay> = vec![];
+    for round in rounds {
+        for evidence in round {
+            if evidence.verification.check_digest.as_deref()
+                != Some(evidence.check.fingerprint().as_str())
+                || evidence
+                    .verification
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|a| a.check != evidence.check)
+            {
+                return Err(ReplayError::InvalidEvidence);
+            }
+            match evidence.verification.outcome {
+                Outcome::Reproduced => {
+                    if evidence.verification.artifact.is_none() {
+                        return Err(ReplayError::MissingArtifact);
+                    }
+                    pending.retain(|p| p.check != evidence.check);
+                    pending.push(Replay {
+                        check: evidence.check.clone(),
+                        reproduced_head: evidence.verification.key.head.clone(),
+                    });
+                }
+                Outcome::NotReproduced
+                    if pending.iter().any(|p| {
+                        p.check == evidence.check
+                            && p.reproduced_head != evidence.verification.key.head
+                    }) =>
+                {
+                    if evidence.verification.artifact.is_none() {
+                        return Err(ReplayError::MissingArtifact);
+                    }
+                    pending.retain(|p| {
+                        p.check != evidence.check
+                            || p.reproduced_head == evidence.verification.key.head
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(pending)
+}
+
+/// One aggregate verdict per assessment, not one per reviewer.
+pub fn recorded_verdict(decision: Decision) -> Option<ReviewVerdict> {
+    match decision {
+        Decision::Remediate => Some(ReviewVerdict::NeedsChanges),
+        Decision::Satisfied => Some(ReviewVerdict::Pass),
+        Decision::Hold => None,
+    }
+}
+
+/// Evidence is an additional guard; all existing merge guards still apply.
+pub fn eligible_to_merge(
+    gate: bool,
+    class: &str,
+    judgment: super::review::ReviewJudgment,
+    decision: Decision,
+) -> bool {
+    decision == Decision::Satisfied
+        && super::review::decide_merge(gate, class, judgment).is_eligible()
+}
+
+/// Re-read every durable round and derive a fresh decision for the exact current
+/// snapshot. Missing history or changed evidence cannot authorize a merge.
+pub fn decide_stored(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    selected: Slot,
+) -> Result<Decision, crate::error::MemoryError> {
+    use super::assessment::{self, State};
+    let Some(current) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
+        return Ok(Decision::Hold);
+    };
+    if current.key != *key {
+        return Ok(Decision::Hold);
+    }
+    let reviews = assessment::review_results(db, key, current.round)?;
+    let checks = assessment::check_results(db, key, current.round)?;
+    let mut history = Vec::new();
+    let mut history_complete = true;
+    for round in 1..current.round {
+        let Some(prior) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
+            history_complete = false;
+            break;
+        };
+        if matches!(prior.state, State::Incomplete | State::DeferredBudget) {
+            history_complete = false;
+        }
+        history.push(assessment::check_results(db, &prior.key, round)?);
+    }
+    let replay = replay_requirements(&history);
+    let preliminary = decide(
+        &current,
+        selected,
+        &reviews,
+        &checks,
+        replay.as_deref().unwrap_or(&[]),
+    );
+    let latest = assessment::latest(db, &key.repo, key.issue, key.pr)?;
+    if latest.as_ref() != Some(&current) {
+        return Ok(Decision::Hold);
+    }
+    if preliminary == Decision::Remediate {
+        return Ok(preliminary);
+    }
+    if current.state != State::Complete || !history_complete || replay.is_err() {
+        return Ok(Decision::Hold);
+    }
+    Ok(preliminary)
+}
+
+/// Machine-readable hold categories for coordinator reports. These are
+/// diagnostic; the authoritative eligibility decision remains `decide`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldReason {
+    Incomplete,
+    Disagreement,
+    Inconclusive,
+    MissingReplay,
+    HumanApproval,
+    InvalidEvidence,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionDetail {
+    Remediate,
+    Hold(HoldReason),
+    Satisfied,
+}
+
+pub fn decide_detailed(
+    a: &Assessment,
+    selected: Slot,
+    reviews: &[ReviewEvidence],
+    checks: &[CheckEvidence],
+    carried: &[Replay],
+) -> DecisionDetail {
+    match decide(a, selected, reviews, checks, carried) {
+        Decision::Remediate => DecisionDetail::Remediate,
+        Decision::Satisfied => DecisionDetail::Satisfied,
+        Decision::Hold => {
+            let reason = if reviews.len() != a.required_roles.len()
+                || checks.len() != a.required_checks.len()
+                || !a.missing_or_skipped.is_empty()
+            {
+                HoldReason::Incomplete
+            } else if checks.iter().any(|e| {
+                matches!(
+                    e.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                )
+            }) {
+                HoldReason::Inconclusive
+            } else if reviews
+                .iter()
+                .any(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+                && reviews
+                    .iter()
+                    .any(|r| r.result.judgment.verdict == ReviewVerdict::NeedsChanges)
+            {
+                HoldReason::Disagreement
+            } else if carried.iter().any(|old| {
+                !checks.iter().any(|e| {
+                    e.check == old.check
+                        && e.verification.key.head != old.reproduced_head
+                        && e.verification.outcome == Outcome::NotReproduced
+                        && e.verification.artifact.is_some()
+                })
+            }) {
+                HoldReason::MissingReplay
+            } else if a.tier == Tier::Deep
+                && decide_inner(a, selected, reviews, checks, carried, false) == Decision::Satisfied
+            {
+                HoldReason::HumanApproval
+            } else {
+                HoldReason::InvalidEvidence
+            };
+            DecisionDetail::Hold(reason)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autopilot::review::structured::Slot;
+    use crate::autopilot::tier::Tier;
+
+    #[test]
+    fn tier_requirements_match_role_contract() {
+        assert_eq!(
+            required_evidence(Tier::Standard, Slot::Codex).slots,
+            vec![Slot::Codex]
+        );
+        assert_eq!(
+            required_evidence(Tier::Thorough, Slot::Muse).slots,
+            vec![Slot::Opus]
+        );
+        let deep = required_evidence(Tier::Deep, Slot::Claude);
+        assert_eq!(deep.slots, vec![Slot::Opus, Slot::Claude]);
+        assert!(deep.human_approval);
+        assert!(deep.focused_checks);
+    }
+
+    #[test]
+    fn outcome_precedence_table() {
+        use crate::autopilot::focused::Outcome;
+        use crate::autopilot::review::ReviewVerdict::*;
+        let rows = [
+            (vec![Pass], vec![], true, false, Decision::Satisfied),
+            (
+                vec![Pass],
+                vec![Outcome::Reproduced],
+                true,
+                false,
+                Decision::Remediate,
+            ),
+            (
+                vec![Pass, NeedsChanges],
+                vec![Outcome::Reproduced],
+                false,
+                true,
+                Decision::Remediate,
+            ),
+            (
+                vec![Pass, NeedsChanges],
+                vec![Outcome::NotReproduced],
+                true,
+                false,
+                Decision::Hold,
+            ),
+            (
+                vec![NeedsChanges],
+                vec![Outcome::NotReproduced],
+                true,
+                false,
+                Decision::Remediate,
+            ),
+            (vec![NeedsChanges], vec![], true, false, Decision::Remediate),
+            (
+                vec![Pass],
+                vec![Outcome::Inconclusive],
+                true,
+                false,
+                Decision::Hold,
+            ),
+            (
+                vec![Pass],
+                vec![Outcome::Skipped],
+                true,
+                false,
+                Decision::Hold,
+            ),
+            (vec![Pass], vec![], false, false, Decision::Hold),
+            (vec![Pass], vec![], true, true, Decision::Hold),
+        ];
+        for (verdicts, checks, complete, unresolved, expected) in rows {
+            assert_eq!(
+                decide_outcome(&verdicts, &checks, complete, unresolved),
+                expected
+            );
+        }
+    }
+
+    fn fixture() -> (
+        super::super::assessment::Assessment,
+        super::super::assessment::ReviewEvidence,
+        super::super::assessment::CheckEvidence,
+    ) {
+        use crate::autopilot::{
+            assessment::{
+                Assessment, CheckEvidence, ReviewEvidence, ReviewRequest, SourceIdentity,
+            },
+            focused::{Artifact, Check, Outcome, Verification},
+            review::{
+                structured::{Category, Finding, Judgment, ReviewerResult},
+                ReviewVerdict, RiskClass,
+            },
+            snapshot::SnapshotKey,
+        };
+        let key = SnapshotKey {
+            repo: "o/r".into(),
+            issue: 1,
+            pr: 2,
+            base_branch: "main".into(),
+            base: "b".into(),
+            head: "h".into(),
+            merge_base: "b".into(),
+            requirements_sha256: "x".into(),
+            policy_version: 1,
+            minimum: Tier::Standard,
+        };
+        let request = ReviewRequest::new("one", Slot::Codex, "prompt", "model", "config");
+        let check = Check {
+            name: "regression".into(),
+            file: None,
+        };
+        let assessment = Assessment::new(
+            1,
+            key.clone(),
+            Tier::Standard,
+            vec![],
+            vec![request.clone()],
+            vec![check.clone()],
+        );
+        let review = ReviewEvidence {
+            key: key.clone(),
+            request,
+            source: SourceIdentity {
+                provider: "local".into(),
+                repo: key.repo.clone(),
+                pr: key.pr,
+                review_id: "1".into(),
+                commit: key.head.clone(),
+            },
+            result: ReviewerResult {
+                slot: Slot::Codex,
+                requested_model: "model".into(),
+                actual_model: "model".into(),
+                reviewed_sha: key.head.clone(),
+                judgment: Judgment {
+                    verdict: ReviewVerdict::Pass,
+                    risk_class: RiskClass::Logic,
+                    reason: "ok".into(),
+                    findings: vec![Finding {
+                        location: "x".into(),
+                        expected: "x".into(),
+                        observed: "y".into(),
+                        reproduction_steps: vec![],
+                        category: Category::Correctness,
+                        proposed_checks: vec!["regression".into()],
+                    }],
+                },
+                total_cost_usd: None,
+            },
+        };
+        let verification = Verification {
+            key,
+            check_digest: Some(check.fingerprint()),
+            outcome: Outcome::NotReproduced,
+            reason: "passed".into(),
+            exit_code: Some(0),
+            artifact: Some(Artifact {
+                check: check.clone(),
+                argv: vec![],
+            }),
+        };
+        (
+            assessment,
+            review,
+            CheckEvidence {
+                check,
+                verification,
+            },
+        )
+    }
+
+    #[test]
+    fn evidence_requires_finding_link_and_snapshot_and_ignores_saved_decision() {
+        use crate::autopilot::focused::Outcome;
+        let (mut a, mut r, mut c) = fixture();
+        a.decision = Some("pass".into());
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            Decision::Satisfied
+        );
+        r.result.judgment.findings[0].proposed_checks.clear();
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            Decision::Hold
+        );
+        c.verification.outcome = Outcome::Reproduced;
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            Decision::Remediate
+        );
+        c.verification.key.head = "old".into();
+        assert_eq!(decide(&a, Slot::Codex, &[r], &[c], &[]), Decision::Hold);
+    }
+
+    #[test]
+    fn carried_reproduction_requires_exact_replay_and_artifact() {
+        use crate::autopilot::focused::Outcome;
+        let (a, r, mut c) = fixture();
+        let old = c.clone();
+        assert_eq!(
+            decide(
+                &a,
+                Slot::Codex,
+                &[r.clone()],
+                &[c.clone()],
+                &[Replay {
+                    check: old.check.clone(),
+                    reproduced_head: "old".into()
+                }]
+            ),
+            Decision::Satisfied
+        );
+        c.check.name = "changed".into();
+        assert_eq!(
+            decide(
+                &a,
+                Slot::Codex,
+                &[r.clone()],
+                &[c],
+                &[Replay {
+                    check: old.check.clone(),
+                    reproduced_head: "old".into()
+                }]
+            ),
+            Decision::Hold
+        );
+        let mut missing = old.clone();
+        missing.verification.outcome = Outcome::Reproduced;
+        missing.verification.artifact = None;
+        assert_eq!(
+            replay_requirements(&[vec![missing]]),
+            Err(ReplayError::MissingArtifact)
+        );
+        let mut reproduced = old.clone();
+        reproduced.verification.outcome = Outcome::Reproduced;
+        assert_eq!(
+            replay_requirements(&[vec![reproduced.clone()], vec![old.clone()]])
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut fixed = old;
+        fixed.verification.key.head = "fixed".into();
+        assert_eq!(
+            replay_requirements(&[vec![reproduced], vec![fixed]]),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn reproduced_rounds_count_toward_limit() {
+        use crate::autopilot::{
+            remediate,
+            review::{RecordedReviewSummary, ReviewVerdict, RiskClass},
+        };
+        let (a, r, mut c) = fixture();
+        c.verification.outcome = Outcome::Reproduced;
+        let rows: Vec<_> = (1..=3)
+            .map(|i| RecordedReviewSummary {
+                issue: "o/r#1".into(),
+                pr_number: 2,
+                dispatch_class: "documentation".into(),
+                head_sha: Some(format!("h{i}")),
+                base_branch: Some("main".into()),
+                verdict: recorded_verdict(decide(
+                    &a,
+                    Slot::Codex,
+                    std::slice::from_ref(&r),
+                    std::slice::from_ref(&c),
+                    &[],
+                )),
+                risk_class: Some(RiskClass::Documentation),
+                reason: None,
+                follow_up: None,
+                round: None,
+                timed_out: false,
+                process_success: true,
+                recorded_at: format!("{i}"),
+                write_seq: i,
+            })
+            .collect();
+        assert_eq!(
+            remediate::consecutive_needs_changes(&rows, "o/r#1", 2, None).len(),
+            remediate::DEFAULT_MAX_REVIEW_ROUNDS as usize
+        );
+        assert_eq!(
+            recorded_verdict(Decision::Satisfied),
+            Some(ReviewVerdict::Pass)
+        );
+        assert_eq!(recorded_verdict(Decision::Hold), None);
+    }
+
+    #[test]
+    fn eligibility_never_widens_for_any_existing_gate_class_or_verdict() {
+        use crate::autopilot::review::{self, ReviewJudgment, ReviewVerdict, RiskClass};
+        let classes = [
+            RiskClass::Documentation,
+            RiskClass::DependencyBump,
+            RiskClass::MechanicalRename,
+            RiskClass::TestOnly,
+            RiskClass::Logic,
+            RiskClass::Protocol,
+            RiskClass::Security,
+            RiskClass::PublicApi,
+        ];
+        for gate in [false, true] {
+            for dispatch in classes {
+                for class in classes {
+                    for verdict in [
+                        None,
+                        Some(ReviewVerdict::Pass),
+                        Some(ReviewVerdict::NeedsChanges),
+                    ] {
+                        for success in [false, true] {
+                            let judgment = ReviewJudgment {
+                                process_success: success,
+                                verdict,
+                                risk_class: Some(class),
+                            };
+                            let old = review::decide_merge(gate, dispatch.as_str(), judgment);
+                            for evidence in
+                                [Decision::Hold, Decision::Remediate, Decision::Satisfied]
+                            {
+                                assert!(
+                                    !eligible_to_merge(gate, dispatch.as_str(), judgment, evidence)
+                                        || old.is_eligible()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stored_decision_is_recomputed_from_durable_evidence() {
+        use crate::autopilot::{assessment, focused::Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("evidence.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (a, r, mut c) = fixture();
+        c.verification.outcome = Outcome::Reproduced;
+        assessment::create(&db, &a).unwrap();
+        assessment::record_review(&db, &a.key, a.round, &r).unwrap();
+        assessment::record_check(&db, &a.key, a.round, &c).unwrap();
+        let latest = assessment::latest(&db, &a.key.repo, a.key.issue, a.key.pr)
+            .unwrap()
+            .unwrap();
+        assessment::settle(&db, &latest, assessment::State::Complete, "pass".into()).unwrap();
+        assert_eq!(
+            decide_stored(&db, &a.key, Slot::Codex).unwrap(),
+            Decision::Remediate
+        );
+        let mut stale = a.key.clone();
+        stale.head = "other".into();
+        assert_eq!(
+            decide_stored(&db, &stale, Slot::Codex).unwrap(),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn missing_artifact_holds_and_nonblocking_observation_needs_no_check() {
+        use crate::autopilot::review::structured::Category;
+        let (mut a, mut r, mut c) = fixture();
+        c.verification.artifact = None;
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r.clone()], &[c], &[]),
+            Decision::Hold
+        );
+        a.required_checks.clear();
+        r.result.judgment.findings[0].category = Category::Other;
+        r.result.judgment.findings[0].proposed_checks.clear();
+        assert_eq!(decide(&a, Slot::Codex, &[r], &[], &[]), Decision::Satisfied);
+    }
+
+    #[test]
+    fn hold_report_identifies_missing_check_and_human_review() {
+        let (a, r, _) = fixture();
+        assert_eq!(
+            decide_detailed(&a, Slot::Codex, &[r], &[], &[]),
+            DecisionDetail::Hold(HoldReason::Incomplete)
+        );
+    }
+
+    #[test]
+    fn stored_unsettled_clean_evidence_cannot_authorize_merge() {
+        use crate::autopilot::assessment;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("evidence.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (a, r, c) = fixture();
+        assessment::create(&db, &a).unwrap();
+        assessment::record_review(&db, &a.key, a.round, &r).unwrap();
+        assessment::record_check(&db, &a.key, a.round, &c).unwrap();
+        assert_eq!(
+            decide_stored(&db, &a.key, Slot::Codex).unwrap(),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn deep_invalid_evidence_is_not_reported_as_human_approval_only() {
+        use crate::autopilot::{assessment::ReviewRequest, review::structured::OPUS_MODEL};
+        let (mut a, r, mut c) = fixture();
+        a.tier = Tier::Deep;
+        let opus_request = ReviewRequest::new("opus", Slot::Opus, "p", OPUS_MODEL, "c");
+        a.required_roles.push(opus_request.clone());
+        let mut opus = r.clone();
+        opus.request = opus_request;
+        opus.result.slot = Slot::Opus;
+        opus.result.requested_model = OPUS_MODEL.into();
+        opus.result.actual_model = OPUS_MODEL.into();
+        opus.source.review_id = "2".into();
+        c.verification.artifact = None;
+        assert_eq!(
+            decide_detailed(&a, Slot::Codex, &[r, opus], &[c], &[]),
+            DecisionDetail::Hold(HoldReason::InvalidEvidence)
+        );
+    }
+}
