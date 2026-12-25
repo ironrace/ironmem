@@ -520,43 +520,73 @@ pub fn settle(
     state: State,
     decision: String,
 ) -> Result<(), MemoryError> {
+    db.with_immediate_transaction(|tx| settle_tx(db, tx, supplied, state, decision))
+}
+
+pub(crate) fn settle_tx(
+    db: &Database,
+    tx: &rusqlite::Transaction<'_>,
+    supplied: &Assessment,
+    state: State,
+    decision: String,
+) -> Result<(), MemoryError> {
     if !matches!(state, State::Complete | State::Held) || decision.trim().is_empty() {
         return Err(invalid("invalid final decision"));
     }
     let rk = round_key(&supplied.key, supplied.round)?;
-    db.with_immediate_transaction(|tx| {
-        let mut a = load(db, &supplied.key, supplied.round)?;
-        if !mutable(&a) {
-            return Err(invalid("assessment already settled"));
-        }
-        if supplied.revision != a.revision {
-            return Err(invalid("assessment changed since it was observed"));
-        }
-        if state == State::Complete
-            && (a.reviews.len() != a.required_roles.len()
-                || a.checks.len() != a.required_checks.len()
-                || !a.missing_or_skipped.is_empty())
-        {
-            return Err(invalid("required evidence missing"));
-        }
-        if state == State::Complete {
-            for id in &a.checks {
-                let evidence: CheckEvidence =
-                    get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
-                if evidence.verification.key != a.key
-                    || matches!(
-                        evidence.verification.outcome,
-                        Outcome::Skipped | Outcome::Inconclusive
-                    )
-                {
-                    return Err(invalid("check was skipped or inconclusive"));
-                }
+    let mut a = load(db, &supplied.key, supplied.round)?;
+    if !mutable(&a) {
+        return Err(invalid("assessment already settled"));
+    }
+    if supplied.revision != a.revision {
+        return Err(invalid("assessment changed since it was observed"));
+    }
+    if state == State::Complete
+        && (a.reviews.len() != a.required_roles.len()
+            || a.checks.len() != a.required_checks.len()
+            || !a.missing_or_skipped.is_empty())
+    {
+        return Err(invalid("required evidence missing"));
+    }
+    if state == State::Complete {
+        for id in &a.checks {
+            let evidence: CheckEvidence =
+                get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
+            if evidence.verification.key != a.key
+                || matches!(
+                    evidence.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                )
+            {
+                return Err(invalid("check was skipped or inconclusive"));
             }
         }
-        a.state = state;
-        a.decision = Some(clean(&decision));
-        save(tx, &rk, &mut a)
-    })
+    }
+    a.state = state;
+    a.decision = Some(clean(&decision));
+    save(tx, &rk, &mut a)
+}
+
+pub(crate) fn settle_project_tx(
+    db: &Database,
+    tx: &rusqlite::Transaction<'_>,
+    supplied: &Assessment,
+    state: State,
+    decision: String,
+    record: Option<&super::review::ReviewRecord>,
+) -> Result<(), MemoryError> {
+    if get::<u64>(
+        db,
+        &latest_key(&supplied.key.repo, supplied.key.issue, supplied.key.pr)?,
+    )? != Some(supplied.round)
+    {
+        return Err(invalid("assessment is no longer latest"));
+    }
+    settle_tx(db, tx, supplied, state, decision)?;
+    if let Some(record) = record {
+        super::review::record_review_tx(tx, record)?;
+    }
+    Ok(())
 }
 
 /// Record why work remains or is deferred without treating the round as judged.

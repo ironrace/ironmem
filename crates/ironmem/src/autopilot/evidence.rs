@@ -142,9 +142,7 @@ fn decide_inner(
     });
     let checks_valid = checks.len() == a.required_checks.len()
         && checks.iter().all(|c| {
-            valid_check(c)
-                && c.verification.artifact.is_some()
-                && checks.iter().filter(|other| other.check == c.check).count() == 1
+            valid_check(c) && checks.iter().filter(|other| other.check == c.check).count() == 1
         });
     let linked = reviews
         .iter()
@@ -158,12 +156,14 @@ fn decide_inner(
                 .any(|name| checks.iter().filter(|c| c.check.name == *name).count() == 1)
         });
     let replayed = carried.iter().all(|old| {
-        checks.iter().any(|c| {
-            c.check == old.check
-                && c.verification.key.head != old.reproduced_head
-                && c.verification.outcome == Outcome::NotReproduced
-                && c.verification.artifact.is_some()
-        })
+        a.key.head != old.reproduced_head
+            && (!old.unresolved
+                || checks.iter().any(|c| {
+                    c.check == old.check
+                        && c.verification.key.head != old.reproduced_head
+                        && c.verification.outcome == Outcome::NotReproduced
+                        && c.verification.artifact.is_some()
+                }))
     });
     let complete = a.tier >= a.key.minimum
         && a.missing_or_skipped.is_empty()
@@ -198,6 +198,8 @@ pub enum ReplayError {
 pub struct Replay {
     pub check: Check,
     pub reproduced_head: String,
+    /// Still needs a passing replay; resolved heads are retained for rollback protection.
+    pub unresolved: bool,
 }
 
 /// Scan all prior rounds in chronological order; omitted rounds must be treated
@@ -221,25 +223,37 @@ pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>,
                     if evidence.verification.artifact.is_none() {
                         return Err(ReplayError::MissingArtifact);
                     }
-                    pending.retain(|p| p.check != evidence.check);
-                    pending.push(Replay {
-                        check: evidence.check.clone(),
-                        reproduced_head: evidence.verification.key.head.clone(),
-                    });
+                    for p in pending.iter_mut().filter(|p| p.check == evidence.check) {
+                        p.unresolved = true;
+                    }
+                    if !pending.iter().any(|p| {
+                        p.check == evidence.check
+                            && p.reproduced_head == evidence.verification.key.head
+                    }) {
+                        pending.push(Replay {
+                            check: evidence.check.clone(),
+                            reproduced_head: evidence.verification.key.head.clone(),
+                            unresolved: true,
+                        });
+                    }
                 }
                 Outcome::NotReproduced
-                    if pending.iter().any(|p| {
-                        p.check == evidence.check
-                            && p.reproduced_head != evidence.verification.key.head
-                    }) =>
+                    if pending
+                        .iter()
+                        .any(|p| p.check == evidence.check && p.unresolved) =>
                 {
                     if evidence.verification.artifact.is_none() {
                         return Err(ReplayError::MissingArtifact);
                     }
-                    pending.retain(|p| {
-                        p.check != evidence.check
-                            || p.reproduced_head == evidence.verification.key.head
+                    let known_bad = pending.iter().any(|p| {
+                        p.check == evidence.check
+                            && p.reproduced_head == evidence.verification.key.head
                     });
+                    if !known_bad {
+                        for p in pending.iter_mut().filter(|p| p.check == evidence.check) {
+                            p.unresolved = false;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -275,6 +289,15 @@ pub fn decide_stored(
     key: &super::snapshot::SnapshotKey,
     selected: Slot,
 ) -> Result<Decision, crate::error::MemoryError> {
+    derive_stored(db, key, selected, true)
+}
+
+fn derive_stored(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    selected: Slot,
+    require_settled: bool,
+) -> Result<Decision, crate::error::MemoryError> {
     use super::assessment::{self, State};
     let Some(current) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
         return Ok(Decision::Hold);
@@ -308,13 +331,98 @@ pub fn decide_stored(
     if latest.as_ref() != Some(&current) {
         return Ok(Decision::Hold);
     }
-    if preliminary == Decision::Remediate {
-        return Ok(preliminary);
+    let current_reproduced = checks.iter().any(|e| {
+        e.verification.key == current.key
+            && current.required_checks.contains(&e.check)
+            && e.verification.check_digest.as_deref() == Some(e.check.fingerprint().as_str())
+            && e.verification
+                .artifact
+                .as_ref()
+                .is_none_or(|a| a.check == e.check)
+            && e.verification.outcome == Outcome::Reproduced
+    });
+    if current_reproduced {
+        return Ok(Decision::Remediate);
     }
-    if current.state != State::Complete || !history_complete || replay.is_err() {
+    if (require_settled && current.state != State::Complete) || !history_complete || replay.is_err()
+    {
         return Ok(Decision::Hold);
     }
     Ok(preliminary)
+}
+
+/// Settle one assessment and append at most one aggregate review in the same
+/// transaction. The decision is re-derived from durable evidence; a stale
+/// revision or a superseding assessment aborts both writes.
+pub fn settle_and_project(
+    db: &crate::db::schema::Database,
+    supplied: &Assessment,
+    selected: Slot,
+    dispatch_class: &str,
+) -> Result<Decision, crate::error::MemoryError> {
+    use super::assessment::{self, State};
+    use super::review::{self, ReviewJudgment, ReviewOutcome, ReviewRecord};
+    let decision = derive_stored(db, &supplied.key, selected, false)?;
+    let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
+    let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
+    let risk_class = reviews
+        .first()
+        .map(|r| r.result.judgment.risk_class)
+        .filter(|risk| {
+            reviews
+                .iter()
+                .all(|r| r.result.judgment.risk_class == *risk)
+        });
+    let verdict = recorded_verdict(decision);
+    let judgment = ReviewJudgment {
+        process_success: verdict.is_some(),
+        verdict,
+        risk_class,
+    };
+    let record = verdict.map(|_| ReviewRecord {
+        issue: super::IssueRef::new(&supplied.key.repo, supplied.key.issue),
+        pr_number: supplied.key.pr,
+        dispatch_class: dispatch_class.to_owned(),
+        head_sha: Some(supplied.key.head.clone()),
+        base_branch: Some(supplied.key.base_branch.clone()),
+        outcome: ReviewOutcome {
+            verdict,
+            risk_class,
+            reason: Some("aggregate evidence assessment".into()),
+            follow_up: None,
+            total_cost_usd: None,
+            token_usage: None,
+            timed_out: false,
+            process_success: true,
+        },
+        decision: review::decide_merge(false, dispatch_class, judgment),
+        round: None,
+    });
+    let complete = supplied.reviews.len() == supplied.required_roles.len()
+        && supplied.checks.len() == supplied.required_checks.len()
+        && supplied.missing_or_skipped.is_empty()
+        && checks.iter().all(|c| {
+            !matches!(
+                c.verification.outcome,
+                Outcome::Skipped | Outcome::Inconclusive
+            )
+        });
+    let state = if complete && decision != Decision::Hold {
+        State::Complete
+    } else {
+        State::Held
+    };
+    db.with_immediate_transaction(|tx| {
+        assessment::settle_project_tx(
+            db,
+            tx,
+            supplied,
+            state,
+            format!("{:?}", decision),
+            record.as_ref(),
+        )
+    })?;
+    Ok(decision)
 }
 
 /// Machine-readable hold categories for coordinator reports. These are
@@ -325,6 +433,8 @@ pub enum HoldReason {
     Disagreement,
     Inconclusive,
     MissingReplay,
+    MissingTierRequirements,
+    UnlinkedFinding,
     HumanApproval,
     InvalidEvidence,
 }
@@ -351,6 +461,32 @@ pub fn decide_detailed(
                 || !a.missing_or_skipped.is_empty()
             {
                 HoldReason::Incomplete
+            } else if {
+                let required = required_evidence(a.tier, selected);
+                let mut available = reviews.iter().map(|r| r.result.slot).collect::<Vec<_>>();
+                (required.focused_checks && checks.is_empty())
+                    || !required.slots.iter().all(|slot| {
+                        if let Some(i) = available.iter().position(|s| s == slot) {
+                            available.remove(i);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            } {
+                HoldReason::MissingTierRequirements
+            } else if reviews
+                .iter()
+                .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+                .flat_map(|r| &r.result.judgment.findings)
+                .filter(|f| f.category != super::review::structured::Category::Other)
+                .any(|f| {
+                    !f.proposed_checks
+                        .iter()
+                        .any(|name| checks.iter().filter(|c| c.check.name == *name).count() == 1)
+                })
+            {
+                HoldReason::UnlinkedFinding
             } else if checks.iter().any(|e| {
                 matches!(
                     e.verification.outcome,
@@ -367,12 +503,14 @@ pub fn decide_detailed(
             {
                 HoldReason::Disagreement
             } else if carried.iter().any(|old| {
-                !checks.iter().any(|e| {
-                    e.check == old.check
-                        && e.verification.key.head != old.reproduced_head
-                        && e.verification.outcome == Outcome::NotReproduced
-                        && e.verification.artifact.is_some()
-                })
+                a.key.head == old.reproduced_head
+                    || (old.unresolved
+                        && !checks.iter().any(|e| {
+                            e.check == old.check
+                                && e.verification.key.head != old.reproduced_head
+                                && e.verification.outcome == Outcome::NotReproduced
+                                && e.verification.artifact.is_some()
+                        }))
             }) {
                 HoldReason::MissingReplay
             } else if a.tier == Tier::Deep
@@ -478,7 +616,7 @@ mod tests {
             assessment::{
                 Assessment, CheckEvidence, ReviewEvidence, ReviewRequest, SourceIdentity,
             },
-            focused::{Artifact, Check, Outcome, Verification},
+            focused::{Artifact, Check, Outcome, TestFile, Verification},
             review::{
                 structured::{Category, Finding, Judgment, ReviewerResult},
                 ReviewVerdict, RiskClass,
@@ -500,7 +638,10 @@ mod tests {
         let request = ReviewRequest::new("one", Slot::Codex, "prompt", "model", "config");
         let check = Check {
             name: "regression".into(),
-            file: None,
+            file: Some(TestFile {
+                path: "tests/regression.rs".into(),
+                source: "#[test] fn regression() {}".into(),
+            }),
         };
         let assessment = Assessment::new(
             1,
@@ -588,7 +729,7 @@ mod tests {
     #[test]
     fn carried_reproduction_requires_exact_replay_and_artifact() {
         use crate::autopilot::focused::Outcome;
-        let (a, r, mut c) = fixture();
+        let (mut a, r, mut c) = fixture();
         let old = c.clone();
         assert_eq!(
             decide(
@@ -598,12 +739,21 @@ mod tests {
                 &[c.clone()],
                 &[Replay {
                     check: old.check.clone(),
-                    reproduced_head: "old".into()
+                    reproduced_head: "old".into(),
+                    unresolved: true
                 }]
             ),
             Decision::Satisfied
         );
-        c.check.name = "changed".into();
+        c.check
+            .file
+            .as_mut()
+            .unwrap()
+            .source
+            .push_str(" // changed");
+        c.verification.check_digest = Some(c.check.fingerprint());
+        c.verification.artifact.as_mut().unwrap().check = c.check.clone();
+        a.required_checks = vec![c.check.clone()];
         assert_eq!(
             decide(
                 &a,
@@ -612,7 +762,8 @@ mod tests {
                 &[c],
                 &[Replay {
                     check: old.check.clone(),
-                    reproduced_head: "old".into()
+                    reproduced_head: "old".into(),
+                    unresolved: true
                 }]
             ),
             Decision::Hold
@@ -634,10 +785,9 @@ mod tests {
         );
         let mut fixed = old;
         fixed.verification.key.head = "fixed".into();
-        assert_eq!(
-            replay_requirements(&[vec![reproduced], vec![fixed]]),
-            Ok(vec![])
-        );
+        let history = replay_requirements(&[vec![reproduced], vec![fixed]]).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(!history[0].unresolved);
     }
 
     #[test]
@@ -697,8 +847,12 @@ mod tests {
             RiskClass::PublicApi,
         ];
         for gate in [false, true] {
-            for dispatch in classes {
-                for class in classes {
+            for dispatch in classes
+                .iter()
+                .map(|class| class.as_str())
+                .chain(["invalid", ""])
+            {
+                for class in classes.into_iter().map(Some).chain([None]) {
                     for verdict in [
                         None,
                         Some(ReviewVerdict::Pass),
@@ -708,14 +862,14 @@ mod tests {
                             let judgment = ReviewJudgment {
                                 process_success: success,
                                 verdict,
-                                risk_class: Some(class),
+                                risk_class: class,
                             };
-                            let old = review::decide_merge(gate, dispatch.as_str(), judgment);
+                            let old = review::decide_merge(gate, dispatch, judgment);
                             for evidence in
                                 [Decision::Hold, Decision::Remediate, Decision::Satisfied]
                             {
                                 assert!(
-                                    !eligible_to_merge(gate, dispatch.as_str(), judgment, evidence)
+                                    !eligible_to_merge(gate, dispatch, judgment, evidence)
                                         || old.is_eligible()
                                 );
                             }
@@ -758,8 +912,13 @@ mod tests {
         use crate::autopilot::review::structured::Category;
         let (mut a, mut r, mut c) = fixture();
         c.verification.artifact = None;
+        let replay = Replay {
+            check: c.check.clone(),
+            reproduced_head: "old".into(),
+            unresolved: true,
+        };
         assert_eq!(
-            decide(&a, Slot::Codex, &[r.clone()], &[c], &[]),
+            decide(&a, Slot::Codex, &[r.clone()], &[c], &[replay]),
             Decision::Hold
         );
         a.required_checks.clear();
@@ -806,10 +965,209 @@ mod tests {
         opus.result.requested_model = OPUS_MODEL.into();
         opus.result.actual_model = OPUS_MODEL.into();
         opus.source.review_id = "2".into();
-        c.verification.artifact = None;
+        c.verification.key.head = "stale".into();
         assert_eq!(
             decide_detailed(&a, Slot::Codex, &[r, opus], &[c], &[]),
             DecisionDetail::Hold(HoldReason::InvalidEvidence)
         );
+    }
+
+    #[test]
+    fn ordinary_needs_changes_does_not_overrule_missing_history_or_unsettled_state() {
+        use crate::autopilot::{assessment, review::ReviewVerdict};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("a.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (mut a, mut r, c) = fixture();
+        a.round = 2;
+        r.result.judgment.verdict = ReviewVerdict::NeedsChanges;
+        assessment::create(&db, &a).unwrap();
+        assessment::record_review(&db, &a.key, a.round, &r).unwrap();
+        assessment::record_check(&db, &a.key, a.round, &c).unwrap();
+        assert_eq!(
+            decide_stored(&db, &a.key, Slot::Codex).unwrap(),
+            Decision::Hold
+        );
+        let latest = assessment::latest(&db, &a.key.repo, a.key.issue, a.key.pr)
+            .unwrap()
+            .unwrap();
+        assessment::settle(
+            &db,
+            &latest,
+            assessment::State::Complete,
+            "needs_changes".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            decide_stored(&db, &a.key, Slot::Codex).unwrap(),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn deep_complete_clean_evidence_requires_human() {
+        use crate::autopilot::{assessment::ReviewRequest, review::structured::OPUS_MODEL};
+        let (mut a, r, c) = fixture();
+        a.tier = Tier::Deep;
+        let req = ReviewRequest::new("opus", Slot::Opus, "p", OPUS_MODEL, "c");
+        a.required_roles.push(req.clone());
+        let mut opus = r.clone();
+        opus.request = req;
+        opus.result.slot = Slot::Opus;
+        opus.result.requested_model = OPUS_MODEL.into();
+        opus.result.actual_model = OPUS_MODEL.into();
+        opus.source.review_id = "2".into();
+        assert_eq!(
+            decide_detailed(&a, Slot::Codex, &[r, opus], &[c], &[]),
+            DecisionDetail::Hold(HoldReason::HumanApproval)
+        );
+    }
+
+    #[test]
+    fn durable_projection_records_one_needs_changes_per_round() {
+        use crate::autopilot::{assessment, focused::Outcome, remediate, review, IssueRef};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("a.sqlite")).unwrap();
+        db.migrate().unwrap();
+        for round in 1..=3 {
+            let (mut a, mut r, mut c) = fixture();
+            a.round = round;
+            a.key.head = format!("h{round}");
+            r.key = a.key.clone();
+            r.source.commit = a.key.head.clone();
+            r.source.review_id = format!("{round}");
+            r.result.reviewed_sha = a.key.head.clone();
+            c.verification.key = a.key.clone();
+            c.verification.outcome = Outcome::Reproduced;
+            assessment::create(&db, &a).unwrap();
+            assessment::record_review(&db, &a.key, round, &r).unwrap();
+            assessment::record_check(&db, &a.key, round, &c).unwrap();
+            let latest = assessment::latest(&db, &a.key.repo, a.key.issue, a.key.pr)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                settle_and_project(&db, &latest, Slot::Codex, "logic").unwrap(),
+                Decision::Remediate
+            );
+            assert!(settle_and_project(&db, &latest, Slot::Codex, "logic").is_err());
+        }
+        let issue = IssueRef::new("o/r", 1);
+        let rows = review::reviews_for_issue(&db, &issue).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            remediate::consecutive_needs_changes(&rows, &issue.canonical(), 2, None).len(),
+            3
+        );
+    }
+
+    #[test]
+    fn passing_named_check_requires_no_artifact_on_current_snapshot() {
+        let (mut a, r, mut c) = fixture();
+        c.check.file = None;
+        c.verification.check_digest = Some(c.check.fingerprint());
+        c.verification.artifact = None;
+        a.required_checks = vec![c.check.clone()];
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r], &[c], &[]),
+            Decision::Satisfied
+        );
+    }
+
+    #[test]
+    fn reverting_to_a_previously_reproduced_head_remains_blocked_after_a_pass() {
+        use crate::autopilot::focused::Outcome;
+        let (mut a, mut r, mut c) = fixture();
+        r.result.judgment.findings.clear();
+        c.verification.outcome = Outcome::Reproduced;
+        let first = c.clone();
+        c.verification.key.head = "fixed".into();
+        c.verification.outcome = Outcome::NotReproduced;
+        let carried = replay_requirements(&[vec![first], vec![c]]).unwrap();
+        a.required_checks.clear();
+        assert_eq!(decide(&a, Slot::Codex, &[r], &[], &carried), Decision::Hold);
+    }
+
+    #[test]
+    fn holds_report_unlinked_findings_and_missing_tier_requirements() {
+        let (mut a, mut r, c) = fixture();
+        r.result.judgment.findings[0].proposed_checks.clear();
+        assert_eq!(
+            decide_detailed(&a, Slot::Codex, &[r.clone()], &[c.clone()], &[]),
+            DecisionDetail::Hold(HoldReason::UnlinkedFinding)
+        );
+        a.tier = Tier::Thorough;
+        a.required_checks.clear();
+        r.result.judgment.findings.clear();
+        assert_eq!(
+            decide_detailed(&a, Slot::Codex, &[r], &[], &[]),
+            DecisionDetail::Hold(HoldReason::MissingTierRequirements)
+        );
+    }
+
+    #[test]
+    fn stored_replay_survives_retarget_and_prevents_rollback() {
+        use crate::autopilot::{assessment, focused::Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("history.sqlite")).unwrap();
+        db.migrate().unwrap();
+        for round in 1..=3 {
+            let (mut a, mut r, mut c) = fixture();
+            a.round = round;
+            a.key.head = if round == 2 { "fixed" } else { "h" }.into();
+            a.key.base_branch = if round == 1 { "main" } else { "release" }.into();
+            r.key = a.key.clone();
+            r.source.commit = a.key.head.clone();
+            r.source.review_id = format!("{round}");
+            r.result.reviewed_sha = a.key.head.clone();
+            c.verification.key = a.key.clone();
+            if round == 1 {
+                c.verification.outcome = Outcome::Reproduced;
+            }
+            if round == 3 {
+                a.required_checks.clear();
+                r.result.judgment.findings.clear();
+            }
+            assessment::create(&db, &a).unwrap();
+            assessment::record_review(&db, &a.key, round, &r).unwrap();
+            if round != 3 {
+                assessment::record_check(&db, &a.key, round, &c).unwrap();
+            }
+            let latest = assessment::latest(&db, &a.key.repo, a.key.issue, a.key.pr)
+                .unwrap()
+                .unwrap();
+            assessment::settle(
+                &db,
+                &latest,
+                assessment::State::Complete,
+                "saved pass".into(),
+            )
+            .unwrap();
+            let expected = match round {
+                1 => Decision::Remediate,
+                2 => Decision::Satisfied,
+                _ => Decision::Hold,
+            };
+            assert_eq!(decide_stored(&db, &a.key, Slot::Codex).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn uncheckable_needs_changes_does_not_waive_thorough_evidence() {
+        use crate::autopilot::{
+            assessment::ReviewRequest,
+            review::{structured::OPUS_MODEL, ReviewVerdict},
+        };
+        let (mut a, mut r, _) = fixture();
+        a.tier = Tier::Thorough;
+        a.required_checks.clear();
+        let req = ReviewRequest::new("opus", Slot::Opus, "p", OPUS_MODEL, "c");
+        a.required_roles = vec![req.clone()];
+        r.request = req;
+        r.result.slot = Slot::Opus;
+        r.result.requested_model = OPUS_MODEL.into();
+        r.result.actual_model = OPUS_MODEL.into();
+        r.result.judgment.verdict = ReviewVerdict::NeedsChanges;
+        r.result.judgment.findings[0].proposed_checks.clear();
+        assert_eq!(decide(&a, Slot::Codex, &[r], &[], &[]), Decision::Hold);
     }
 }

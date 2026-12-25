@@ -1215,6 +1215,13 @@ pub struct RecordedReview {
 /// same reason: a NEEDS CHANGES review followed by a PASS review of the same
 /// PR are two facts, and keying them would destroy the first.
 pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedReview, MemoryError> {
+    db.with_transaction(|tx| record_review_tx(tx, record))
+}
+
+pub(crate) fn record_review_tx(
+    tx: &rusqlite::Transaction<'_>,
+    record: &ReviewRecord,
+) -> Result<RecordedReview, MemoryError> {
     validate_repo(&record.issue.repo)?;
 
     let reason_scrub = record
@@ -1263,7 +1270,7 @@ pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedRev
     // Drawer and edge in one transaction, matching
     // `lineage::record_attempt`: a crash between the two would leave a
     // review drawer no traversal can reach.
-    db.with_transaction(|tx| {
+    {
         Database::insert_drawer_tx(
             tx, &drawer_id, &content, &embedding, WING, ROOM, "", ADDED_BY,
         )?;
@@ -1288,8 +1295,7 @@ pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedRev
             }),
             None,
         )?;
-        Ok(())
-    })?;
+    }
 
     Ok(RecordedReview {
         drawer_id,

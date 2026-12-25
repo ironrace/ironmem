@@ -8,13 +8,13 @@ The evidence module is a policy building block for the future coordinator. It is
 | Missing required review, role, check or replay; incomplete history | Hold | Yes: missing tier evidence holds |
 | Different reviewer verdicts | Hold | Yes: disagreement holds |
 | Skipped or inconclusive check | Hold | Yes: inconclusive verification holds |
-| Unanimous needs_changes, including an uncheckable wrong statement or security finding | Remediate | No: keeps the existing remediation path |
+| Unanimous needs_changes, including an uncheckable wrong statement or security finding, with all tier-required evidence complete | Remediate | No: keeps the existing remediation path |
 | Unanimous needs_changes, check passes | Remediate | No: a check cannot overrule the verdict |
 | Pass with correctness or security finding and no identifiable check | Hold | Yes: a pass no longer clears the finding by itself |
 | Pass, all required checks pass and findings are linked to checks | Satisfied | No, if existing merge gates also pass |
 | Pass with only nonblocking Other observations and complete evidence | Satisfied | No, if existing merge gates also pass |
 | Deep evidence otherwise complete | Hold for human | Yes: human approval is mandatory |
 
-A current reproduced defect has precedence over missing or conflicting evidence. A check is linked to a finding only by an exact, unambiguous check name in `proposed_checks`; names are untrusted and never executed. The coordinator must verify that the selected check actually exercises the finding. An unresolved reproduction carries the original `Check`, including generated source, across heads and retargets. It is cleared only by a later `NotReproduced` result for that same check with an artifact; missing artifacts and inconclusive results cannot clear it. Evidence is tied to the full snapshot key.
+A current reproduced defect has precedence over missing or conflicting evidence. A check is linked to a finding only by an exact, unambiguous check name in `proposed_checks`; names are untrusted and never executed. The coordinator must verify that the selected check actually exercises the finding. An unresolved reproduction carries the original `Check`, including generated source, across heads and retargets. It is cleared only by a later `NotReproduced` result for that same check with an artifact; missing artifacts and inconclusive results cannot clear it. Previously reproduced heads remain blocked after a later pass, including after a force-push or retarget. Evidence is tied to the full snapshot key.
 
 A coordinator must store exactly one aggregate review verdict per assessment: `needs_changes` for remediation, `pass` for satisfied, and no judged verdict for a hold. `decide_stored` reloads assessments and their records and ignores their saved decision. At merge, also use the existing gate/class/verdict decision: `eligible_to_merge` only narrows it. A changing snapshot or missing history holds. The coordinator must ensure the head remains current at the actual merge operation.
