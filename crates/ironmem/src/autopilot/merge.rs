@@ -2105,6 +2105,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn enforce_no_configuration_cannot_merge_a_legacy_pass() {
+        let database = db();
+        store_review(&database, 7, Some(HEAD), pass_outcome());
+        let mut gh_runner = ScriptedGh::new(vec![
+            Ok(pr_view_ok("OPEN", HEAD)), Ok(unprotected()), Ok(no_rules()),
+        ]);
+        let exec = super::execute_merge(&database, &mut gh_runner, &request(true)).unwrap();
+        assert_eq!(serde_json::to_value(exec).unwrap()["hold"],"missing_evidence");
+        assert_eq!(gh_runner.seen.len(),1);
+    }
+
     // ── the happy path ──────────────────────────────────────────────────
 
     #[test]
