@@ -910,3 +910,36 @@ fn restart_after_final_opus_failure_settles_without_a_fourth_launch() {
     assert_eq!(settled.failures, pending.failures);
     assert!(settled.missing_or_skipped.join(" ").contains("attempt 3/3"));
 }
+
+#[test]
+fn hosted_timeout_honors_one_second_review_limit_and_persists_failure() {
+    let f = Fixture::new("README.md");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\" in",
+            r#"case "$*" in
+  "api repos/owner/repo/pulls/42") echo hosted >> "$FIX/log"; exec sleep 4;;
+esac
+case "$1 $2" in"#,
+        ),
+    );
+    let args = ["--reviewer", "codex-github", "--review-timeout-secs", "1"];
+    for attempt in 1..=3 {
+        let result = f.run(false, &args);
+        assert_eq!(result["outcome"]["timed_out"], true, "{result}");
+        assert_eq!(result["dispatched"], true);
+        let a = f.latest();
+        assert_eq!(a.failures.len(), attempt);
+        assert!(a
+            .failures
+            .iter()
+            .all(|failure| failure.launched && failure.timed_out));
+    }
+    assert_eq!(f.latest().state, assessment::State::Held);
+    let cached = f.run(false, &args);
+    assert_eq!(cached["outcome"]["timed_out"], true);
+    assert_eq!(cached["dispatched"], false);
+    assert_eq!(f.log(), "hosted\nhosted\nhosted\n");
+}

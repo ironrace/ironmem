@@ -76,6 +76,10 @@ fn parse_check(value: &str) -> Result<Check, String> {
 }
 
 impl Settings {
+    fn review_timeout(&self) -> Duration {
+        Duration::from_secs(self.review_timeout_secs).min(review::REVIEW_TIMEOUT)
+    }
+
     pub fn validate(&self) -> Result<(), MemoryError> {
         self.reviewer.validate_model(self.model.as_deref())?;
         if self.opus_model != OPUS_MODEL
@@ -298,7 +302,7 @@ fn dispatch(
             checkout: dirs[i].path(),
             requirements: snapshot.requirements(),
             evidence: prompt,
-            timeout: Duration::from_secs(settings.review_timeout_secs).min(review::REVIEW_TIMEOUT),
+            timeout: settings.review_timeout(),
             api_key: &keys[i],
         })
         .collect::<Vec<_>>();
@@ -596,7 +600,7 @@ pub(super) fn run(
                 assessment::mark_incomplete(db,key,a.round,vec!["Deep requires an independent structured reviewer alongside Opus; hosted Codex cannot supply one".into()])?;
                 break;
             }
-            match hosted_review(db, &a, limits)? {
+            match hosted_review(db, &a, limits, settings.review_timeout())? {
                 Ok(result) => {
                     dispatched = true;
                     if result.judged() {
@@ -728,6 +732,7 @@ fn hosted_review(
     db: &Database,
     a: &Assessment,
     limits: ReviewLimits,
+    timeout: Duration,
 ) -> Result<Result<ReviewOutcome, review::ReviewRefusal>, MemoryError> {
     use super::budget::{self, ReviewAdmission, ReviewCharge};
     let bin = super::gh::resolve_gh_binary()?;
@@ -748,7 +753,8 @@ fn hosted_review(
         budget::settle_review(db, &date, &id, 0, ReviewCharge::NotLaunched)?;
         return Ok(Err(review::ReviewRefusal::ReservationExpired));
     }
-    let (_, outcome) = review::github::review(&bin, &key.repo, key.pr, Some(&key.head));
+    let (_, outcome) =
+        review::github::review_with_timeout(&bin, &key.repo, key.pr, Some(&key.head), timeout);
     budget::settle_review(db, &date, &id, 0, ReviewCharge::Launched(None))?;
     Ok(Ok(outcome))
 }
