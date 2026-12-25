@@ -153,6 +153,24 @@ fn call_failure(
     fail_with(head, &format!("Hosted review {stage}: {detail}"))
 }
 
+/// Escape each comment after redaction so whitespace in a credential still
+/// matches the scrubber. Literal backslashes must remain distinct from escapes.
+fn inline_comment_line(entry: &str) -> String {
+    let (text, _) = crate::autopilot::scrub::scrub_secrets(entry);
+    let mut line = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' | '\n' | '\r' | '\t' => line.extend(ch.escape_debug()),
+            '\u{2028}' | '\u{2029}' => line.extend(ch.escape_unicode()),
+            c if c.is_control() || crate::sanitize::is_forgeable_invisible(c) => {
+                line.extend(c.escape_unicode());
+            }
+            c => line.push(c),
+        }
+    }
+    line
+}
+
 /// Read or request a hosted review, pinned to the current PR head.
 pub fn review(
     bin: &Path,
@@ -438,9 +456,7 @@ where
                                 Some((path, line)) => format!("{path}:{line}: {body}"),
                                 None => body.to_owned(),
                             };
-                            Some(crate::sanitize::collapse_whitespace_and_control(
-                                &entry, true,
-                            ))
+                            Some(inline_comment_line(&entry))
                         })
                         .collect::<Vec<_>>();
                     if bodies.is_empty() {
@@ -813,6 +829,36 @@ mod github_poll_tests {
         );
         assert!(result.reason.unwrap().contains("request: request failed"));
     }
+    #[test]
+    fn github_poll_inline_preserves_spaces_and_escapes_controls_per_comment() {
+        let item = |body: &str| json!({"user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "commit_id":"a".repeat(40),"path":"two  spaces.txt","line":42,"body":body});
+        let ((_, result), _) = run(
+            vec![
+                Ok(head('a')),
+                Ok(json!([[receipt('a', true)]])),
+                Ok(json!([[
+                    item("title\r\n    indent\tvalue  \\n  \u{1b}\u{2028}\u{202e}"),
+                    item("token: Bearer abcdefghijklmnopqrstuvwxyz")
+                ]])),
+                Ok(head('a')),
+            ],
+            None,
+        );
+        let reason = result.reason.unwrap();
+        let lines = reason.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2, "{reason}");
+        assert!(
+            lines[0].ends_with(
+                r"two  spaces.txt:42: title\r\n    indent\tvalue  \\n  \u{1b}\u{2028}\u{202e}"
+            ),
+            "{reason}"
+        );
+        assert!(
+            lines[1].contains("[REDACTED]") && !reason.contains("abcdefghijklmnopqrstuvwxyz"),
+            "{reason}"
+        );
+    }
+
     #[test]
     fn github_poll_inline_location_and_unavailability_are_reported() {
         let inline = json!({"user":{"login":TRUSTED_LOGIN,"type":"Bot"}, "commit_id":"a".repeat(40), "path":"src/main.rs", "line":42, "body":"bug"});
