@@ -311,3 +311,93 @@ echo 'test result: ok. 1 passed; 0 failed;'
         );
     }
 }
+
+#[test]
+fn passing_finding_requires_exact_generated_test_replay_before_clearance() {
+    use ironmem::autopilot::gate_config;
+    let f = Fixture::new("README.md");
+    gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+        .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"check discrepancy","findings":[{"location":"README.md","category":"correctness","expected":"one","observed":"zero","reproduction_steps":["run regression"],"proposed_checks":["regression"]}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    let check = json!({"name":"regression","file":{"path":"tests/repro.rs","source":"#[test] fn regression() {}"}});
+    executable(
+        &f.bin.join("cargo"),
+        r#"#!/bin/sh
+[ "$*" = "test --test repro --message-format=json --no-fail-fast regression -- --exact" ] || exit 4
+[ "$(cat tests/repro.rs)" = '#[test] fn regression() {}' ] || exit 7
+printf '{"reason":"compiler-artifact","profile":{"test":true},"executable":"runner","target":{"src_path":"%s/tests/repro.rs"}}\n' "$(pwd -P)"
+echo '{"reason":"build-finished","success":true}'
+if [ -e fixed.md ]; then
+ echo 'test regression ... ok'
+ echo 'test result: ok. 1 passed; 0 failed;'
+else
+ echo 'test regression ... FAILED'
+ echo 'test result: FAILED. 0 passed; 1 failed;'
+ echo 'error: test failed, to rerun pass --test repro' >&2
+ echo 'error: 1 target failed:' >&2
+ exit 101
+fi
+"#,
+    );
+    let toolchain = f.bin.to_str().unwrap();
+    let r = f.run(
+        false,
+        &[
+            "--focused-check",
+            &check.to_string(),
+            "--toolchain-bin",
+            toolchain,
+            "--gate-green",
+        ],
+    );
+    assert_eq!(r["outcome"]["verdict"], "needs_changes", "{r:?}");
+    let prior = f.latest();
+    let before = assessment::check_results(&f.database(), &prior.key, prior.round).unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].verification.artifact.is_some());
+    f.push("fixed.md", "main");
+    f.reviewer("muse", "documentation", "pass");
+    // A changed approved gate cannot substitute a different argv on replay.
+    gate_config::propose_gate_config(
+        &f.database(),
+        REPO,
+        vec!["cargo test --workspace".into()],
+        vec![],
+    )
+    .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    f.run(true, &["--toolchain-bin", toolchain]);
+    let held = f.latest();
+    let skipped = assessment::check_results(&f.database(), &held.key, held.round).unwrap();
+    assert_eq!(held.state, assessment::State::Held);
+    assert_eq!(
+        skipped[0].verification.outcome,
+        ironmem::autopilot::focused::Outcome::Skipped
+    );
+    assert_eq!(skipped[0].verification.reason, "replay command changed");
+    gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+        .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    f.push("recheck.md", "main");
+    let fixed = f.run(true, &["--toolchain-bin", toolchain]);
+    assert_eq!(fixed["outcome"]["verdict"], "pass", "{fixed:?}");
+    assert_eq!(fixed["round"]["kind"], "later");
+    let a = f.latest();
+    let after = assessment::check_results(&f.database(), &a.key, a.round).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        before[0].verification.artifact,
+        after[0].verification.artifact
+    );
+    assert!(!worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17))
+        .join("tests/repro.rs")
+        .exists());
+}

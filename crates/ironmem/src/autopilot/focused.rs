@@ -76,7 +76,7 @@ impl Check {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn target(&self) -> Result<Option<&str>, ()> {
+    pub(super) fn target(&self) -> Result<Option<&str>, ()> {
         if self.name.len() > 256 || !self.name.split("::").all(ident) {
             return Err(());
         }
@@ -114,6 +114,18 @@ impl TestFile {
 
 /// bin is the operator's absolute Rust toolchain bin directory, never reviewer input.
 pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path) -> Verification {
+    verify_replay(snapshot, gate, check, bin, None)
+}
+
+/// Rebuild argv from the current approved gate. Reject command drift before
+/// creating files or launching Cargo, including a workspace scope change.
+pub(super) fn verify_replay(
+    snapshot: &Snapshot,
+    gate: &GateConfig,
+    check: &Check,
+    bin: &Path,
+    expected: Option<&Artifact>,
+) -> Verification {
     let mut result = Verification {
         key: snapshot.key().clone(),
         check_digest: Some(check.fingerprint()),
@@ -147,6 +159,12 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         args.extend(["--test", target, "--message-format=json"])
     }
     args.extend(["--no-fail-fast", &check.name, "--", "--exact"]);
+    let cargo = "cargo";
+    let prepared = artifact(check, std::iter::once(cargo).chain(args.iter().copied()));
+    if expected.is_some() && expected != prepared.as_ref() {
+        result.reason = "replay command changed".into();
+        return result;
+    }
     result.outcome = Outcome::Inconclusive;
     let Ok(checkout) = snapshot.checkout() else {
         result.reason = "checkout failed".into();
@@ -166,7 +184,6 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         result.reason = "provisioning failed".into();
         return result;
     }
-    let cargo = "cargo";
     let mut cmd = Command::new(cargo);
     cmd.args(&args)
         .current_dir(root)
@@ -178,7 +195,7 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         .env("CARGO_TARGET_DIR", home.join("target"))
         .env("RUSTC", bin.join("rustc"))
         .env("RUSTDOC", bin.join("rustdoc"));
-    result.artifact = artifact(check, std::iter::once(cargo).chain(args));
+    result.artifact = prepared;
     let timeout = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
     match run(&mut cmd, timeout) {
         Err(reason) => result.reason = reason.into(),

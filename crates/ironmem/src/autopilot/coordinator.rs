@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::assessment::{self, Assessment, CheckEvidence, ReviewEvidence, SourceIdentity, State};
 use super::budget::ReviewLimits;
-use super::focused::{self, Check};
+use super::focused::{self, Artifact, Check};
 use super::gh::GhRunner;
 use super::review::{
     self, round,
@@ -46,12 +46,28 @@ pub struct Settings {
     pub verification_timeout_secs: u64,
     #[arg(long, default_value_t = 1200)]
     pub review_timeout_secs: u64,
-    /// Fully qualified Rust test to run under the approved Cargo gate (repeatable).
-    #[arg(long = "focused-check")]
-    pub focused_checks: Vec<String>,
+    /// Exact Rust test name or trusted Check JSON including a new tests/*.rs file.
+    #[arg(long = "focused-check",value_parser=parse_check)]
+    pub focused_checks: Vec<Check>,
     /// Absolute trusted toolchain directory containing cargo, rustc and rustdoc.
     #[arg(long)]
     pub toolchain_bin: Option<PathBuf>,
+}
+
+// Only the operator may supply code. Reviewer proposals are always selectors.
+fn parse_check(value: &str) -> Result<Check, String> {
+    let check = if value.trim_start().starts_with('{') {
+        serde_json::from_str(value).map_err(|_| "expected a focused Check JSON object")?
+    } else {
+        Check {
+            name: value.into(),
+            file: None,
+        }
+    };
+    if check.target().is_err() || !assessment::safe_check(&check) {
+        return Err("invalid or unsafe focused check".into());
+    }
+    Ok(check)
 }
 
 impl Settings {
@@ -210,7 +226,7 @@ fn context(
     Ok((round, format!("{prior}Full PR diff\n{full}")))
 }
 
-fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Check>, MemoryError> {
+fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
     let mut rounds = vec![];
     for n in 1..number {
         let a = assessment::by_round(db, &key.repo, key.issue, key.pr, n)?
@@ -219,13 +235,23 @@ fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Check>, M
     }
     // A missing artifact is an evidence hold, never permission to recreate a
     // check from its name. Settlement independently revalidates the history.
-    let mut checks = vec![];
-    for r in evidence::replay_requirements(&rounds).unwrap_or_default() {
-        if r.unresolved && !checks.contains(&r.check) {
-            checks.push(r.check);
+    let pending = evidence::replay_requirements(&rounds).unwrap_or_default();
+    let mut artifacts = vec![];
+    for r in pending.into_iter().filter(|r| r.unresolved) {
+        for prior in rounds.iter().flatten().filter(|c| {
+            c.check == r.check && c.verification.outcome == focused::Outcome::Reproduced
+        }) {
+            let artifact = prior
+                .verification
+                .artifact
+                .as_ref()
+                .ok_or_else(|| MemoryError::Validation("missing replay artifact".into()))?;
+            if !artifacts.contains(artifact) {
+                artifacts.push(artifact.clone());
+            }
         }
     }
-    Ok(checks)
+    Ok(artifacts)
 }
 
 fn role(
@@ -339,6 +365,7 @@ fn verify(
             .unwrap_or(1200)
             .min(settings.verification_timeout_secs),
     );
+    let carried = replay(db, key, a.round)?;
     let done = assessment::check_results(db, key, a.round)?;
     let mut missing = vec![];
     if a.required_checks.is_empty()
@@ -351,7 +378,8 @@ fn verify(
             continue;
         }
         let bin = settings.toolchain_bin.as_deref().unwrap_or(Path::new(""));
-        let verification = focused::verify(snapshot, &gate, &check, bin);
+        let expected = carried.iter().find(|artifact| artifact.check == check);
+        let verification = focused::verify_replay(snapshot, &gate, &check, bin, expected);
         assessment::record_check(
             db,
             key,
@@ -392,13 +420,13 @@ fn initialize(
         .into_iter()
         .map(|s| role(settings, key, s, prompt))
         .collect();
-    let mut checks = replay(db, key, number)?;
-    for name in &settings.focused_checks {
-        if !checks.iter().any(|c| c.name == *name) {
-            checks.push(Check {
-                name: name.clone(),
-                file: None,
-            });
+    let mut checks = replay(db, key, number)?
+        .into_iter()
+        .map(|a| a.check)
+        .collect::<Vec<_>>();
+    for check in &settings.focused_checks {
+        if !checks.contains(check) {
+            checks.push(check.clone());
         }
     }
     let a = Assessment::new(

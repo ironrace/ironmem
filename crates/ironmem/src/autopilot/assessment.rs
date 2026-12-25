@@ -201,7 +201,7 @@ fn put(
     super::write_current_tx(tx, key, &serde_json::to_string(value)?)?;
     Ok(())
 }
-fn safe_check(check: &Check) -> bool {
+pub(super) fn safe_check(check: &Check) -> bool {
     !super::scrub::scrub_secrets(&check.name).1
         && check.file.as_ref().is_none_or(|file| {
             !super::scrub::scrub_secrets(&file.path).1
