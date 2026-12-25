@@ -211,3 +211,144 @@ fn local_insert_cannot_acknowledge_an_external_write() {
     assert!(state.id_map.contains(&"external".to_string()));
     assert!(state.id_map.contains(&"local".to_string()));
 }
+
+#[test]
+fn zero_vectors_do_not_invalidate_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let app = App::new(Config {
+        db_path: path.clone(),
+        model_dir: PathBuf::from("/nonexistent"),
+        model_dir_explicit: true,
+        state_dir: dir.path().join("state"),
+        mcp_access_mode: McpAccessMode::Trusted,
+        embed_mode: EmbedMode::Noop,
+    })
+    .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA trusted_schema=OFF").unwrap();
+    let mut vector = vec![0f32; ironrace_embed::embedder::EMBED_DIM];
+    vector[0] = 1.0;
+    let blob: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    conn.execute(
+        "INSERT INTO drawers (id, content, embedding, wing) VALUES ('real', 'real', ?1, 'w')",
+        [&blob],
+    )
+    .unwrap();
+    app.ensure_index_fresh().unwrap();
+    let pointer = app.index_state.read().unwrap().id_map.as_ptr();
+    let generation = app.db.vector_generation().unwrap();
+    conn.execute("INSERT INTO drawers (id, content, embedding, wing) VALUES ('zero', 'zero', zeroblob(?1), 'w')", [blob.len() as i64]).unwrap();
+    assert_eq!(
+        app.db.vector_generation().unwrap(),
+        generation,
+        "zero insertion must not change index generation"
+    );
+    app.ensure_index_fresh().unwrap();
+    assert_eq!(pointer, app.index_state.read().unwrap().id_map.as_ptr());
+    conn.execute("DELETE FROM drawers WHERE id='zero'", [])
+        .unwrap();
+    assert_eq!(
+        app.db.vector_generation().unwrap(),
+        generation,
+        "zero deletion must not change index generation"
+    );
+    app.ensure_index_fresh().unwrap();
+    assert_eq!(pointer, app.index_state.read().unwrap().id_map.as_ptr());
+    conn.execute(
+        "UPDATE drawers SET embedding=zeroblob(?1) WHERE id='real'",
+        [blob.len() as i64],
+    )
+    .unwrap();
+    app.ensure_index_fresh().unwrap();
+    assert!(app.index_state.read().unwrap().index.is_empty());
+    conn.execute("UPDATE drawers SET embedding=?1 WHERE id='real'", [&blob])
+        .unwrap();
+    app.ensure_index_fresh().unwrap();
+    assert_eq!(app.index_state.read().unwrap().index.len(), 1);
+}
+
+#[test]
+fn peer_metadata_does_not_force_rebuild_after_local_insert() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let app = App::new(Config {
+        db_path: path.clone(),
+        model_dir: PathBuf::from("/nonexistent"),
+        model_dir_explicit: true,
+        state_dir: dir.path().join("state"),
+        mcp_access_mode: McpAccessMode::Trusted,
+        embed_mode: EmbedMode::Noop,
+    })
+    .unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO wal_log (operation, params, result) VALUES ('test', '', '')",
+        [],
+    )
+    .unwrap();
+    let mut vector = vec![0f32; ironrace_embed::embedder::EMBED_DIM];
+    vector[0] = 1.0;
+    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    app.db.with_connection(|conn| { conn.execute("INSERT INTO drawers (id, content, embedding, wing) VALUES ('local', 'local', ?1, 'w')", [&bytes])?; Ok(()) }).unwrap();
+    app.insert_into_index("local", &vector).unwrap();
+    let before = app.index_state.read().unwrap().id_map.as_ptr();
+    app.ensure_index_fresh().unwrap();
+    assert_eq!(
+        before,
+        app.index_state.read().unwrap().id_map.as_ptr(),
+        "peer metadata must not force a rebuild"
+    );
+}
+
+#[test]
+fn migration_and_vector_triggers_work_with_untrusted_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ironmem::db::schema::Database::open(&dir.path().join("db.sqlite")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch("PRAGMA trusted_schema=OFF")?;
+        Ok(())
+    })
+    .unwrap();
+    db.migrate().unwrap();
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO drawers (id, content, embedding, wing) VALUES ('z', 'z', zeroblob(3072), 'w')", [])?;
+        conn.execute("UPDATE drawers SET embedding=x'01' WHERE id='z'", [])?;
+        conn.execute("DELETE FROM drawers WHERE id='z'", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(db.vector_generation().unwrap(), 2);
+}
+
+#[test]
+fn zero_local_insert_does_not_acknowledge_a_peer_vector() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let app = App::new(Config {
+        db_path: path.clone(),
+        model_dir: PathBuf::from("/nonexistent"),
+        model_dir_explicit: true,
+        state_dir: dir.path().join("state"),
+        mcp_access_mode: McpAccessMode::Trusted,
+        embed_mode: EmbedMode::Noop,
+    })
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "external_writer"])
+        .env("IRONMEM_INDEX_TEST_DB", &path)
+        .env("IRONMEM_INDEX_TEST_ACTION", "insert")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let zero = vec![0f32; ironrace_embed::embedder::EMBED_DIM];
+    let bytes: Vec<u8> = zero.iter().flat_map(|v| v.to_le_bytes()).collect();
+    app.db.with_connection(|conn| { conn.execute("INSERT INTO drawers (id, content, embedding, wing) VALUES ('local-zero', 'zero', ?1, 'w')", [&bytes])?; Ok(()) }).unwrap();
+    app.insert_into_index("local-zero", &zero).unwrap();
+    app.ensure_index_fresh().unwrap();
+    assert!(app
+        .index_state
+        .read()
+        .unwrap()
+        .id_map
+        .contains(&"external".to_string()));
+}

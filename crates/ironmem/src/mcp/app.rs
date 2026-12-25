@@ -566,13 +566,8 @@ impl App {
             return Ok(());
         }
 
-        // Only acknowledge exactly one local vector mutation when no other
-        // connection has committed since the indexed snapshot. Otherwise a
-        // later search must rebuild from SQLite.
         let data_version = self.db.data_version()?;
         let generation = self.db.vector_generation()?;
-        let can_acknowledge = data_version == state.data_version
-            && state.generation.checked_add(1) == Some(generation);
 
         let usable = match crate::db::drawers::embedding_norm(embedding) {
             crate::db::drawers::EmbeddingNorm::Usable(_) => true,
@@ -590,9 +585,6 @@ impl App {
             }
         };
         if !usable {
-            if can_acknowledge {
-                state.generation = generation;
-            }
             drop(state);
             // The drawer is new to the wing/room graph even though it has no
             // place in the vector index.
@@ -601,6 +593,26 @@ impl App {
             }
             return Ok(());
         }
+
+        // A single generation change can be acknowledged if our inserted
+        // vector accounts for it. If a peer committed, verify the stored row;
+        // otherwise an unrelated peer vector change could be hidden.
+        let one_change = state.generation.checked_add(1) == Some(generation);
+        let can_acknowledge = if one_change && data_version != state.data_version {
+            let bytes: Vec<u8> = embedding
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            self.db.with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM drawers WHERE id = ?1 AND embedding = ?2)",
+                    rusqlite::params![drawer_id, bytes],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })?
+        } else {
+            one_change
+        };
 
         let pos = state.index.insert_one(embedding);
         if pos == usize::MAX {
@@ -621,6 +633,7 @@ impl App {
         state.id_map.push(drawer_id.to_string());
         if can_acknowledge {
             state.generation = generation;
+            state.data_version = data_version;
         }
 
         if let Ok(mut cache) = self.graph_cache.write() {
