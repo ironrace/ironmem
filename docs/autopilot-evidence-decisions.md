@@ -8,7 +8,8 @@ The evidence module is a policy building block for the future coordinator. It is
 | Missing required review, role, check or replay; incomplete history | Hold | Yes: missing tier evidence holds |
 | Different reviewer verdicts | Hold | Yes: disagreement holds |
 | Skipped or inconclusive check | Hold | Yes: inconclusive verification holds |
-| Unanimous needs_changes, including an uncheckable wrong statement or security finding, with all tier-required evidence complete | Remediate | No: keeps the existing remediation path |
+| Standard unanimous needs_changes, including an uncheckable finding, with tier evidence complete | Remediate | No: keeps the existing remediation path |
+| Thorough or Deep unanimous needs_changes with no required focused check | Hold | Yes: missing tier-required evidence now holds |
 | Unanimous needs_changes, check passes | Remediate | No: a check cannot overrule the verdict |
 | Pass with correctness or security finding and no identifiable check | Hold | Yes: a pass no longer clears the finding by itself |
 | Pass, all required checks pass and findings are linked to checks | Satisfied | No, if existing merge gates also pass |

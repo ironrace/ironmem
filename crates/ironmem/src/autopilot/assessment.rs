@@ -167,8 +167,8 @@ fn latest_key(repo: &str, issue: u64, pr: u64) -> Result<String, MemoryError> {
 // canonical stream when an older spelling has already stored a round.
 fn reject_legacy_stream(db: &Database, repo: &str, issue: u64, pr: u64) -> Result<(), MemoryError> {
     db.with_connection(|conn| {
-        let mut stmt = conn.prepare("SELECT source_file, content FROM drawers WHERE wing = ?1 AND room = ?2 AND source_file LIKE 'logical:assessment:v1:round:%' AND superseded_by IS NULL")?;
-        let mut rows = stmt.query(rusqlite::params![super::WING, super::ROOM])?;
+        let mut stmt = conn.prepare("SELECT source_file, content FROM drawers WHERE wing = ?1 AND room = ?2 AND source_file LIKE 'logical:assessment:v1:round:%' AND superseded_by IS NULL AND CASE WHEN json_valid(content) THEN lower(json_extract(content, '$.key.repo')) = lower(?3) AND CAST(json_extract(content, '$.key.issue') AS TEXT) = ?4 AND CAST(json_extract(content, '$.key.pr') AS TEXT) = ?5 ELSE 0 END")?;
+        let mut rows = stmt.query(rusqlite::params![super::WING, super::ROOM, repo, issue.to_string(), pr.to_string()])?;
         while let Some(row) = rows.next()? {
             let source: String = row.get(0)?;
             let content: String = row.get(1)?;

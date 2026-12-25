@@ -13,18 +13,7 @@ pub struct Requirements {
 }
 
 pub fn required_evidence(tier: Tier, selected: Slot) -> Requirements {
-    let slots = match tier {
-        Tier::Standard => vec![selected],
-        Tier::Thorough => vec![Slot::Opus],
-        Tier::Deep => vec![
-            Slot::Opus,
-            if selected == Slot::Opus {
-                Slot::Claude
-            } else {
-                selected
-            },
-        ],
-    };
+    let slots = super::review::round::slots(tier, selected).unwrap_or_default();
     Requirements {
         slots,
         focused_checks: tier != Tier::Standard,
@@ -165,7 +154,11 @@ fn decide_inner(
                         && c.verification.artifact.as_ref() == Some(&old.artifact)
                 }))
     });
-    let complete = a.tier >= a.key.minimum
+    let complete = selected != Slot::Opus
+        && reviews
+            .iter()
+            .all(|r| a.tier >= super::tier::reviewer_risk_floor(r.result.judgment.risk_class))
+        && a.tier >= a.key.minimum
         && a.missing_or_skipped.is_empty()
         && roles_valid
         && slots_valid
@@ -679,7 +672,7 @@ mod tests {
                 reviewed_sha: key.head.clone(),
                 judgment: Judgment {
                     verdict: ReviewVerdict::Pass,
-                    risk_class: RiskClass::Logic,
+                    risk_class: RiskClass::Documentation,
                     reason: "ok".into(),
                     findings: vec![Finding {
                         location: "x".into(),
@@ -1516,5 +1509,45 @@ mod tests {
                 .state,
             assessment::State::Incomplete
         );
+    }
+    #[test]
+    fn under_tier_risk_and_invalid_selection_hold_but_reproduction_wins() {
+        use crate::autopilot::review::RiskClass;
+        let (a, mut r, mut c) = fixture();
+        r.result.judgment.risk_class = RiskClass::DependencyBump;
+        assert_eq!(
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &[]
+            ),
+            Decision::Hold
+        );
+        c.verification.outcome = Outcome::Reproduced;
+        assert_eq!(decide(&a, Slot::Opus, &[r], &[c], &[]), Decision::Remediate);
+        let (a, r, c) = fixture();
+        assert_eq!(decide(&a, Slot::Opus, &[r], &[c], &[]), Decision::Hold);
+    }
+    #[test]
+    fn standard_uncheckable_security_finding_remediates_when_tier_is_met() {
+        use crate::autopilot::review::structured::Category;
+        let (mut a, mut r, _) = fixture();
+        a.required_checks.clear();
+        r.result.judgment.verdict = ReviewVerdict::NeedsChanges;
+        r.result.judgment.findings[0].category = Category::Security;
+        r.result.judgment.findings[0].proposed_checks.clear();
+        assert_eq!(decide(&a, Slot::Codex, &[r], &[], &[]), Decision::Remediate);
+    }
+    #[test]
+    fn malformed_unrelated_assessment_does_not_block_other_repo() {
+        use crate::autopilot::assessment;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("other.sqlite")).unwrap();
+        db.migrate().unwrap();
+        super::super::write_current(&db, "assessment:v1:round:bad", "not json").unwrap();
+        assessment::create(&db, &fixture().0).unwrap();
+        assert!(assessment::latest(&db, "o/r", 1, 2).unwrap().is_some());
     }
 }
