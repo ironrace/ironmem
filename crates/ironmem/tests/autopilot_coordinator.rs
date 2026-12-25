@@ -654,3 +654,93 @@ fn too_many_proposed_checks_stop_before_any_test_runs() {
     assert_eq!(a.state, assessment::State::Held);
     assert!(a.checks.is_empty() && a.missing_or_skipped.join(" ").contains("check limit"));
 }
+
+#[test]
+fn missing_objects_explain_how_to_fetch_exact_shas_without_dispatch() {
+    let f = Fixture::new("README.md");
+    let file = f.bin.join("snapshot");
+    let mut pr: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let pr_meta = &mut pr["data"]["repository"]["pullRequest"];
+    let head = pr_meta["headRefOid"].as_str().unwrap().to_owned();
+    let missing = "a".repeat(40);
+    pr_meta["baseRef"]["target"]["oid"] = json!(missing);
+    fs::write(file, pr.to_string()).unwrap();
+    let out = f.command(false, &[]).output().unwrap();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && message.contains("git fetch --no-tags REMOTE")
+            && message.contains(&missing)
+            && message.contains(&head),
+        "{message}"
+    );
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn prose_does_not_select_unrelated_private_source_excerpts() {
+    let mut f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    fs::write(path.join("unrelated.txt"), "that IS_UNRELATED_TO_CHANGE").unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "seed"]);
+    f.base = worktree::resolve_commit(&path, "HEAD").unwrap();
+    fs::write(path.join("README.md"), "A function that computes a total.").unwrap();
+    git(&path, &["commit", "-qam", "update"]);
+    f.publish("main");
+    f.run(false, &["--reviewer", "claude"]);
+    let p = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(!p.contains("IS_UNRELATED_TO_CHANGE"));
+}
+
+#[test]
+fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
+    let f = Fixture::new("README.md");
+    let head = worktree::resolve_commit(
+        &worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)),
+        "HEAD",
+    )
+    .unwrap();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let receipt = json!({"code_review":{"commit_sha":head,"status":"completed","has_any_findings":true,"has_unresolved_findings":true},"security_review":{}});
+    let user = json!({"login":"chatgpt-codex-connector[bot]","type":"Bot"});
+    let summary =
+        json!([[{"user":user,"body":format!("<!-- codex-review-state:v1 {receipt} -->")}]]);
+    let inline = json!([[{"user":user,"commit_id":head,"path":"README.md","line":2,"body":"Incorrect count"}]]);
+    let stub = format!(
+        r#"case "$*" in
+    "api repos/owner/repo/pulls/42") echo gh >> "$FIX/log"; echo '{{"head":{{"sha":"{head}"}}}}'; exit 0;;
+    *issues*comments*) printf '%s\n' '{summary}'; exit 0;;
+    *pulls*comments*) printf '%s\n' '{inline}'; exit 0;;
+esac
+"#
+    );
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace("case \"$1 $2\"", &format!("{stub}case \"$1 $2\"")),
+    );
+    for _ in 0..2 {
+        let r = f.run(false, &["--reviewer", "codex-github", "--gate-green"]);
+        assert_eq!(r["outcome"]["verdict"], "needs_changes", "{r}");
+        assert_eq!(r["decision"]["decision"], "hold_for_human");
+        assert!(
+            r["outcome"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("README.md:2: Incorrect count"),
+            "{r}"
+        );
+    }
+    let records = review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].verdict,
+        Some(review::ReviewVerdict::NeedsChanges)
+    );
+    assert!(records[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("README.md:2: Incorrect count"));
+    assert_eq!(f.log(), "gh\ngh\n");
+}

@@ -346,6 +346,22 @@ fn derive_stored(
                 .is_none_or(|a| a.check == e.check)
             && e.verification.outcome == Outcome::Reproduced
     });
+    if let Some(hosted) = &current.hosted {
+        // A pinned objection is sufficient to request remediation. A clean
+        // hosted receipt can never establish risk or authorize a merge.
+        return Ok(
+            if hosted.head == key.head
+                && selected == Slot::Codex
+                && current.tier == Tier::Standard
+                && matches!(&current.required_roles[..],[r] if r.slot==Slot::Codex && r.model=="codex-github")
+                && hosted.verdict == ReviewVerdict::NeedsChanges
+            {
+                Decision::Remediate
+            } else {
+                Decision::Hold
+            },
+        );
+    }
     if current_reproduced {
         return Ok(Decision::Remediate);
     }
@@ -422,7 +438,10 @@ pub(super) fn settle_round(
     let decision = derive_stored(db, &supplied.key, selected, false)?;
     let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
     let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
-    let outcome = aggregate(&reviews, decision);
+    let mut outcome = aggregate(&reviews, decision);
+    if let Some(hosted) = &supplied.hosted {
+        outcome.reason = Some(hosted.reason.clone());
+    }
     let judgment = outcome.judgment();
     let verdict = outcome.verdict;
     let record = verdict.map(|_| ReviewRecord {

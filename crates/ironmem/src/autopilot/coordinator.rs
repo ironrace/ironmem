@@ -536,13 +536,12 @@ pub(super) fn run(
     let mut a = initialize(db, snapshot, settings, &prompt)?;
     let mut refusal = None;
     let mut dispatched = false;
-    let mut hosted = None;
     let mut drawer = None;
     let mut settle = true;
     if matches!(a.state, State::Complete | State::Held) {
         settle = false;
     }
-    while matches!(a.state, State::Incomplete | State::DeferredBudget) {
+    while a.hosted.is_none() && matches!(a.state, State::Incomplete | State::DeferredBudget) {
         let reviews = assessment::review_results(db, key, a.round)?;
         if escalate(db, snapshot, &a, &reviews, settings, &prompt)? {
             a = latest(db, key)?;
@@ -589,14 +588,18 @@ pub(super) fn run(
             match hosted_review(db, &a, limits)? {
                 Ok(result) => {
                     dispatched = true;
-                    assessment::mark_incomplete(
-                        db,
-                        key,
-                        a.round,
-                        vec!["hosted Codex lacks verified risk and structured findings".into()],
-                    )?;
-                    hosted = Some(result);
-                    break;
+                    if result.judged() {
+                        assessment::record_hosted(db, key, a.round, &result)?;
+                        break;
+                    }
+                    Some(round::Failure::Launched(
+                        Slot::Codex,
+                        if result.timed_out {
+                            ReviewError::Timeout
+                        } else {
+                            ReviewError::Failed
+                        },
+                    ))
                 }
                 Err(reason) => Some(round::Failure::Deferred(reason)),
             }
@@ -672,12 +675,17 @@ pub(super) fn run(
     };
     let a = latest(db, key)?;
     let reviews = assessment::review_results(db, key, a.round)?;
-    let mut outcome = hosted.unwrap_or_else(|| evidence::aggregate(&reviews, decision));
+    let mut outcome = evidence::aggregate(&reviews, decision);
     outcome.timed_out |= a
         .failures
         .last()
         .is_some_and(|f| f.timed_out && !reviews.iter().any(|r| r.result.slot == f.slot));
-    if !a.missing_or_skipped.is_empty() {
+    if let Some(hosted) = &a.hosted {
+        outcome.verdict = Some(hosted.verdict);
+        outcome.process_success = true;
+        outcome.reason = Some(hosted.reason.clone());
+        outcome.timed_out = false;
+    } else if !a.missing_or_skipped.is_empty() {
         outcome.reason = Some(a.missing_or_skipped.join("; "));
     }
     let mut follow_up_truncated = false;

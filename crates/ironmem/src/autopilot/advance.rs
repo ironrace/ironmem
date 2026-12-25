@@ -1232,7 +1232,12 @@ fn advance_issue(
             pr_number,
         )?;
         if current.is_none_or(|a| {
-            a.key != *snapshot.key() || a.state != super::assessment::State::Complete
+            a.key != *snapshot.key()
+                || (a.state != super::assessment::State::Complete
+                    && !(a.state == super::assessment::State::Held
+                        && a.hosted.as_ref().is_some_and(|h| {
+                            h.head == a.key.head && h.verdict == ReviewVerdict::NeedsChanges
+                        })))
         }) {
             return Ok(Advanced {
                 issue: candidate.issue.clone(),

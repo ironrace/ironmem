@@ -93,6 +93,15 @@ pub struct ReviewFailure {
     pub timed_out: bool,
 }
 
+/// Hosted feedback can object to a change but has no independent risk
+/// classification and can never fill a local structured reviewer slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReview {
+    pub verdict: super::review::ReviewVerdict,
+    pub head: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
     pub version: u32,
@@ -111,6 +120,8 @@ pub struct Assessment {
     pub active_batch: Option<ReviewBatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<ReviewFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<HostedReview>,
     /// Keys point to separately committed records, not copied judgments.
     pub reviews: Vec<String>,
     pub checks: Vec<String>,
@@ -139,6 +150,7 @@ impl Assessment {
             missing_or_skipped: vec![],
             active_batch: None,
             failures: vec![],
+            hosted: None,
             reviews: vec![],
             checks: vec![],
         }
@@ -251,6 +263,7 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.round == 0
         || a.state != State::Incomplete
         || a.decision.is_some()
+        || a.hosted.is_some()
         || a.active_batch.is_some()
         || !a.failures.is_empty()
         || !a.missing_or_skipped.is_empty()
@@ -645,6 +658,30 @@ pub(crate) fn settle_project_tx(
     record
         .map(|r| super::review::record_review_tx(tx, r).map(|r| r.drawer_id))
         .transpose()
+}
+
+pub(super) fn record_hosted(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    result: &super::review::ReviewOutcome,
+) -> Result<(), MemoryError> {
+    let verdict = result
+        .verdict
+        .filter(|_| result.judged())
+        .ok_or_else(|| invalid("unjudged hosted review"))?;
+    let rk = round_key(key, round)?;
+    db.with_immediate_transaction(|tx|{
+        let mut a=load(db,key,round)?;
+        if !mutable(&a) || a.active_batch.is_none() || a.hosted.is_some() || a.tier!=Tier::Standard
+            || !matches!(&a.required_roles[..],[role] if role.slot==Slot::Codex && role.model=="codex-github") {
+            return Err(invalid("unexpected hosted assessment"));
+        }
+        a.active_batch=None;
+        a.hosted=Some(HostedReview{head:key.head.clone(),verdict,reason:clean(result.reason.as_deref().unwrap_or("Hosted Codex review"))});
+        a.missing_or_skipped=vec!["hosted Codex lacks independent risk classification".into()];
+        save(tx,&rk,&mut a)
+    })
 }
 
 pub(super) fn claim_batch(
