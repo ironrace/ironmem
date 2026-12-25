@@ -1,6 +1,6 @@
 //! Evidence policy for the future review coordinator. This does not authorize merges.
 use super::assessment::{Assessment, CheckEvidence, ReviewEvidence};
-use super::focused::{Check, Outcome};
+use super::focused::{Artifact, Check, Outcome};
 use super::review::structured::{Slot, OPUS_MODEL};
 use super::review::ReviewVerdict;
 use super::tier::Tier;
@@ -162,7 +162,7 @@ fn decide_inner(
                     c.check == old.check
                         && c.verification.key.head != old.reproduced_head
                         && c.verification.outcome == Outcome::NotReproduced
-                        && c.verification.artifact.is_some()
+                        && c.verification.artifact.as_ref() == Some(&old.artifact)
                 }))
     });
     let complete = a.tier >= a.key.minimum
@@ -197,6 +197,8 @@ pub enum ReplayError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replay {
     pub check: Check,
+    /// Identity of the original replay, including argv; never execute it directly.
+    pub artifact: Artifact,
     pub reproduced_head: String,
     /// Still needs a passing replay; resolved heads are retained for rollback protection.
     pub unresolved: bool,
@@ -220,18 +222,22 @@ pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>,
             }
             match evidence.verification.outcome {
                 Outcome::Reproduced => {
-                    if evidence.verification.artifact.is_none() {
-                        return Err(ReplayError::MissingArtifact);
-                    }
+                    let artifact = evidence
+                        .verification
+                        .artifact
+                        .as_ref()
+                        .ok_or(ReplayError::MissingArtifact)?;
                     for p in pending.iter_mut().filter(|p| p.check == evidence.check) {
                         p.unresolved = true;
                     }
                     if !pending.iter().any(|p| {
                         p.check == evidence.check
                             && p.reproduced_head == evidence.verification.key.head
+                            && p.artifact == *artifact
                     }) {
                         pending.push(Replay {
                             check: evidence.check.clone(),
+                            artifact: artifact.clone(),
                             reproduced_head: evidence.verification.key.head.clone(),
                             unresolved: true,
                         });
@@ -250,7 +256,10 @@ pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>,
                             && p.reproduced_head == evidence.verification.key.head
                     });
                     if !known_bad {
-                        for p in pending.iter_mut().filter(|p| p.check == evidence.check) {
+                        for p in pending.iter_mut().filter(|p| {
+                            p.check == evidence.check
+                                && Some(&p.artifact) == evidence.verification.artifact.as_ref()
+                        }) {
                             p.unresolved = false;
                         }
                     }
@@ -508,7 +517,7 @@ pub fn decide_detailed(
                             e.check == old.check
                                 && e.verification.key.head != old.reproduced_head
                                 && e.verification.outcome == Outcome::NotReproduced
-                                && e.verification.artifact.is_some()
+                                && e.verification.artifact.as_ref() == Some(&old.artifact)
                         }))
             }) {
                 HoldReason::MissingReplay
@@ -689,7 +698,20 @@ mod tests {
             exit_code: Some(0),
             artifact: Some(Artifact {
                 check: check.clone(),
-                argv: vec![],
+                argv: [
+                    "/toolchain/bin/cargo",
+                    "test",
+                    "--test",
+                    "regression",
+                    "--message-format=json",
+                    "--no-fail-fast",
+                    "regression",
+                    "--",
+                    "--exact",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             }),
         };
         (
@@ -756,6 +778,7 @@ mod tests {
                 std::slice::from_ref(&c),
                 &[Replay {
                     check: old.check.clone(),
+                    artifact: old.verification.artifact.clone().unwrap(),
                     reproduced_head: "old".into(),
                     unresolved: true
                 }]
@@ -779,6 +802,7 @@ mod tests {
                 &[c],
                 &[Replay {
                     check: old.check.clone(),
+                    artifact: old.verification.artifact.clone().unwrap(),
                     reproduced_head: "old".into(),
                     unresolved: true
                 }]
@@ -928,9 +952,10 @@ mod tests {
     fn missing_artifact_holds_and_nonblocking_observation_needs_no_check() {
         use crate::autopilot::review::structured::Category;
         let (mut a, mut r, mut c) = fixture();
-        c.verification.artifact = None;
+        let artifact = c.verification.artifact.take().unwrap();
         let replay = Replay {
             check: c.check.clone(),
+            artifact,
             reproduced_head: "old".into(),
             unresolved: true,
         };
@@ -1192,5 +1217,56 @@ mod tests {
         r.result.judgment.verdict = ReviewVerdict::NeedsChanges;
         r.result.judgment.findings[0].proposed_checks.clear();
         assert_eq!(decide(&a, Slot::Codex, &[r], &[], &[]), Decision::Hold);
+    }
+
+    #[test]
+    fn replay_with_different_command_never_clears_original_reproduction() {
+        let (mut a, mut r, mut c) = fixture();
+        c.verification.outcome = Outcome::Reproduced;
+        let original = c.clone();
+        let carried = replay_requirements(&[vec![original.clone()]]).unwrap();
+        a.key.head = "fixed".into();
+        r.key = a.key.clone();
+        r.source.commit = a.key.head.clone();
+        r.result.reviewed_sha = a.key.head.clone();
+        c.verification.key = a.key.clone();
+        c.verification.outcome = Outcome::NotReproduced;
+        c.verification
+            .artifact
+            .as_mut()
+            .unwrap()
+            .argv
+            .push("--workspace".into());
+        assert_eq!(
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &carried
+            ),
+            Decision::Hold
+        );
+        let history = replay_requirements(&[vec![original.clone()], vec![c.clone()]]).unwrap();
+        assert!(history.iter().all(|item| item.unresolved));
+        c.verification.artifact = original.verification.artifact.clone();
+        c.verification.artifact.as_mut().unwrap().argv[0] = "/other/bin/cargo".into();
+        assert_eq!(
+            decide(
+                &a,
+                Slot::Codex,
+                std::slice::from_ref(&r),
+                std::slice::from_ref(&c),
+                &carried
+            ),
+            Decision::Hold
+        );
+        let history = replay_requirements(&[vec![original.clone()], vec![c.clone()]]).unwrap();
+        assert!(history.iter().all(|item| item.unresolved));
+        c.verification.artifact = original.verification.artifact;
+        assert_eq!(
+            decide(&a, Slot::Codex, &[r], &[c], &carried),
+            Decision::Satisfied
+        );
     }
 }
