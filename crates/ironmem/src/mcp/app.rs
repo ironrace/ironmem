@@ -643,6 +643,54 @@ impl App {
         Ok(())
     }
 
+    /// Capture a clean index before a two-row transaction. A peer commit or a
+    /// stale index disables the batch shortcut; ordinary lazy refresh remains.
+    pub fn index_pair_checkpoint(&self, ids: [&str; 2]) -> Result<Option<(i64, i64)>, MemoryError> {
+        let data_version = self.db.data_version()?;
+        let generation = self.db.vector_generation()?;
+        let state = self
+            .index_state
+            .read()
+            .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?;
+        if ids[0] == ids[1]
+            || self.dirty.load(Ordering::Acquire)
+            || state.generation != generation
+            || ids
+                .iter()
+                .any(|id| state.id_map.iter().any(|existing| existing == id))
+        {
+            return Ok(None);
+        }
+        Ok(Some((generation, data_version)))
+    }
+
+    /// Acknowledge both inserts only if no other connection committed and the
+    /// transaction caused exactly two vector changes. Failures leave it stale.
+    pub fn acknowledge_index_pair(
+        &self,
+        checkpoint: (i64, i64),
+        ids: [&str; 2],
+    ) -> Result<(), MemoryError> {
+        let data_version = self.db.data_version()?;
+        let generation = self.db.vector_generation()?;
+        let mut state = self
+            .index_state
+            .write()
+            .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?;
+        if data_version == checkpoint.1
+            && checkpoint.0.checked_add(2) == Some(generation)
+            && state.generation == checkpoint.0
+            && !self.dirty.load(Ordering::Acquire)
+            && ids
+                .iter()
+                .all(|id| state.id_map.iter().any(|existing| existing == id))
+        {
+            state.generation = generation;
+            state.data_version = data_version;
+        }
+        Ok(())
+    }
+
     /// If background init just completed, swap in the real embedder.
     /// Must be called before any embed operation (add, diary write, search).
     /// Idempotent: the swap happens at most once per server lifetime.

@@ -463,3 +463,91 @@ fn zero_row_identity_changes_are_invalidated() {
     .unwrap();
     assert!(db.vector_generation().unwrap() > before);
 }
+
+#[test]
+fn paired_local_inserts_do_not_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(Config {
+        db_path: dir.path().join("db"),
+        model_dir: PathBuf::from("/nonexistent"),
+        model_dir_explicit: true,
+        state_dir: dir.path().join("state"),
+        mcp_access_mode: McpAccessMode::Trusted,
+        embed_mode: EmbedMode::Noop,
+    })
+    .unwrap();
+    let mut vector = vec![0f32; ironrace_embed::embedder::EMBED_DIM];
+    vector[0] = 1.0;
+    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let checkpoint = app
+        .index_pair_checkpoint(["parent", "synth"])
+        .unwrap()
+        .unwrap();
+    app.db
+        .with_transaction(|tx| {
+            for id in ["parent", "synth"] {
+                tx.execute(
+                    "INSERT INTO drawers (id, content, embedding, wing) VALUES (?1, ?1, ?2, 'w')",
+                    rusqlite::params![id, bytes],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    app.insert_into_index("parent", &vector).unwrap();
+    app.insert_into_index("synth", &vector).unwrap();
+    app.acknowledge_index_pair(checkpoint, ["parent", "synth"])
+        .unwrap();
+    let before = app.index_state.read().unwrap().id_map.as_ptr();
+    app.ensure_index_fresh().unwrap();
+    assert_eq!(
+        before,
+        app.index_state.read().unwrap().id_map.as_ptr(),
+        "paired insert must not rebuild"
+    );
+}
+
+#[test]
+fn paired_inserts_do_not_hide_peer_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new(Config {
+        db_path: dir.path().join("db"),
+        model_dir: PathBuf::from("/nonexistent"),
+        model_dir_explicit: true,
+        state_dir: dir.path().join("state"),
+        mcp_access_mode: McpAccessMode::Trusted,
+        embed_mode: EmbedMode::Noop,
+    })
+    .unwrap();
+    let mut vector = vec![0f32; ironrace_embed::embedder::EMBED_DIM];
+    vector[0] = 1.0;
+    let bytes: Vec<u8> = vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let checkpoint = app
+        .index_pair_checkpoint(["parent", "synth"])
+        .unwrap()
+        .unwrap();
+    app.db
+        .with_transaction(|tx| {
+            for id in ["parent", "synth"] {
+                tx.execute(
+                    "INSERT INTO drawers (id, content, embedding, wing) VALUES (?1, ?1, ?2, 'w')",
+                    rusqlite::params![id, bytes],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    app.insert_into_index("parent", &vector).unwrap();
+    app.insert_into_index("synth", &vector).unwrap();
+    let peer = rusqlite::Connection::open(&app.config.db_path).unwrap();
+    peer.execute(
+        "INSERT INTO drawers (id, content, embedding, wing) VALUES ('peer', 'peer', ?1, 'w')",
+        [&bytes],
+    )
+    .unwrap();
+    app.acknowledge_index_pair(checkpoint, ["parent", "synth"])
+        .unwrap();
+    app.ensure_index_fresh().unwrap();
+    let state = app.index_state.read().unwrap();
+    assert!(state.id_map.iter().any(|id| id == "peer"));
+}

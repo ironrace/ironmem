@@ -150,6 +150,17 @@ fn handle_add_drawer_with_embedding(
     let synth: Option<(String, String, Vec<f32>)> =
         build_synthetic(app, content, &wing, &room, &id)?;
 
+    let pair_checkpoint =
+        synth
+            .as_ref()
+            .and_then(|(sid, _, _)| match app.index_pair_checkpoint([&id, sid]) {
+                Ok(checkpoint) => checkpoint,
+                Err(e) => {
+                    tracing::warn!(error = %e, "index pair checkpoint failed");
+                    None
+                }
+            });
+
     app.db.with_transaction(|tx| {
         crate::db::schema::Database::insert_drawer_tx(
             tx,
@@ -237,6 +248,13 @@ fn handle_add_drawer_with_embedding(
                 "pref_enrich index insert failed; marking dirty for rebuild"
             );
             app.mark_dirty();
+        } else if !index_deferred {
+            if let Some(checkpoint) = pair_checkpoint {
+                if let Err(e) = app.acknowledge_index_pair(checkpoint, [&id, sid]) {
+                    tracing::warn!(error = %e, "index pair acknowledgement failed; marking dirty");
+                    app.mark_dirty();
+                }
+            }
         }
     }
 
