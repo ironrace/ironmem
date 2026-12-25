@@ -608,7 +608,7 @@ pub(crate) fn settle_project_tx(
     state: State,
     decision: String,
     record: Option<&super::review::ReviewRecord>,
-) -> Result<(), MemoryError> {
+) -> Result<Option<String>, MemoryError> {
     reject_legacy_stream(db, &supplied.key.repo, supplied.key.issue, supplied.key.pr)?;
     if get::<u64>(
         db,
@@ -618,10 +618,9 @@ pub(crate) fn settle_project_tx(
         return Err(invalid("assessment is no longer latest"));
     }
     settle_tx(db, tx, supplied, state, decision)?;
-    if let Some(record) = record {
-        super::review::record_review_tx(tx, record)?;
-    }
-    Ok(())
+    record
+        .map(|r| super::review::record_review_tx(tx, r).map(|r| r.drawer_id))
+        .transpose()
 }
 
 /// Record why work remains or is deferred without treating the round as judged.

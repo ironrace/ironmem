@@ -145,6 +145,10 @@ Choose the most severe applicable risk class:
 - security for authentication, secrets, permissions or sandboxing
 - public_api for exported interfaces
 If evidence is insufficient return needs_changes. Report every defect separately in findings even on pass.
+For nonblocking follow-ups use category other and put the comment in observed.
+For correctness or security findings, proposed_checks lists exact Rust test names, never shell commands.
+For a later round inspect the fix first, verify earlier findings, and avoid repeating earlier follow-ups.
+Always classify the entire change and report new defects.
 Use [] when clean. All strings must be nonblank. Include at least one reproduction step per finding.
 Return only a JSON object matching this schema:
 {}

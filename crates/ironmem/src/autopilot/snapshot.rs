@@ -24,6 +24,8 @@ pub struct SnapshotKey {
     pub merge_base: String,
     pub requirements_sha256: String,
     pub policy_version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_sha256: String,
     pub minimum: Tier,
 }
 
@@ -138,6 +140,18 @@ impl Snapshot {
         pr: u64,
         minimum: Tier,
     ) -> Result<Self, Incomplete> {
+        Self::resolve_with_policy(gh, source, issue, pr, minimum, &[], String::new())
+    }
+
+    pub(super) fn resolve_with_policy(
+        gh: &mut dyn GhRunner,
+        source: &Path,
+        issue: &IssueRef,
+        pr: u64,
+        minimum: Tier,
+        sensitive_paths: &[String],
+        policy_sha256: String,
+    ) -> Result<Self, Incomplete> {
         let Repository {
             pr: meta,
             issue: req,
@@ -200,7 +214,19 @@ impl Snapshot {
                 }
             }
         }
-        let selection = tier::select(&changes, &requirements, minimum);
+        let mut selection = tier::select(&changes, &requirements, minimum);
+        for path in changes.iter().flat_map(|c| &c.paths) {
+            if sensitive_paths
+                .iter()
+                .any(|p| Path::new(path).starts_with(p))
+            {
+                selection.record(
+                    Tier::Deep,
+                    "configured sensitive path",
+                    std::slice::from_ref(path),
+                );
+            }
+        }
         let key = SnapshotKey {
             repo: issue.repo.to_ascii_lowercase(),
             issue: issue.number,
@@ -211,6 +237,7 @@ impl Snapshot {
             merge_base,
             requirements_sha256: format!("{:x}", Sha256::digest(requirements.as_bytes())),
             policy_version: tier::POLICY_VERSION,
+            policy_sha256,
             minimum,
         };
         Ok(Self {
@@ -219,6 +246,25 @@ impl Snapshot {
             requirements,
             selection,
         })
+    }
+
+    /// Use the same private refs and diff restrictions as tier selection.
+    pub(super) fn patch(&self, from: &str) -> Result<String, Incomplete> {
+        git(
+            self.objects.path(),
+            &[
+                "diff",
+                "-U20",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                from,
+                &self.key.head,
+                "--",
+            ],
+        )
     }
 
     /// A new object store and refs per invocation. No linked worktree, shared

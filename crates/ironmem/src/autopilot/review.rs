@@ -1591,6 +1591,10 @@ pub(crate) fn restamp_review_for_test(db: &Database, drawer_id: &str, at: &str) 
 /// [`HoldReason::ReviewerDidNotRun`] by [`review_pr`], so the distinction is
 /// for the operator reading the error, not for control flow.
 pub trait ReviewRunner {
+    /// Live CLI policy. Legacy injected runners have no structured provider.
+    fn settings(&self) -> Option<&super::coordinator::Settings> {
+        None
+    }
     /// Return a hosted result and its authoritative head, or None for a local harness.
     /// A hosted attempt counts against the unpriced review cap.
     fn remote_review(
@@ -1975,6 +1979,7 @@ pub enum ReviewerKind {
     Muse,
     /// `codex exec`. Still supported; requires a Codex subscription.
     Codex,
+    Claude,
     /// Hosted Codex GitHub app review.
     CodexGithub,
 }
@@ -1985,6 +1990,7 @@ impl ReviewerKind {
         match self {
             ReviewerKind::Muse => "muse",
             ReviewerKind::Codex => "codex",
+            ReviewerKind::Claude => "claude",
             ReviewerKind::CodexGithub => "codex-github",
         }
     }
@@ -1998,6 +2004,7 @@ impl ReviewerKind {
         match s.trim().to_lowercase().as_str() {
             "muse" => Some(ReviewerKind::Muse),
             "codex" => Some(ReviewerKind::Codex),
+            "claude" => Some(ReviewerKind::Claude),
             "codex-github" => Some(ReviewerKind::CodexGithub),
             _ => None,
         }
@@ -2005,7 +2012,7 @@ impl ReviewerKind {
 
     /// Every spelling [`parse`](Self::parse) accepts, for error messages and
     /// for the CLI's own help text — so the two can never drift apart.
-    pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github"];
+    pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github", "claude"];
 
     /// Validate reviewer-specific options without resolving a binary.
     pub fn validate_model(self, model: Option<&str>) -> Result<(), MemoryError> {
@@ -2022,6 +2029,11 @@ impl ReviewerKind {
     pub fn resolve(self, model: Option<String>) -> Result<Box<dyn ReviewRunner>, MemoryError> {
         self.validate_model(model.as_deref())?;
         Ok(match self {
+            ReviewerKind::Claude => {
+                return Err(MemoryError::Config(
+                    "Claude requires the structured review coordinator".into(),
+                ))
+            }
             ReviewerKind::Muse => Box::new(MuseReviewer::resolve(model)?),
             ReviewerKind::Codex => Box::new(CodexReviewer::resolve(model)?),
             ReviewerKind::CodexGithub => Box::new(GithubReviewer {
@@ -2104,6 +2116,7 @@ impl ReviewRunner for CodexReviewer {
 }
 
 /// Inputs to [`review_pr`].
+#[derive(Clone)]
 pub struct ReviewRequest<'a> {
     pub issue: &'a IssueRef,
     pub pr_number: u64,
@@ -2145,6 +2158,9 @@ pub struct ReviewRequest<'a> {
 /// The result of reviewing one PR.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PrReview {
+    /// Available to report builders. Never serialize raw paths or test source.
+    #[serde(skip)]
+    pub assessment: Option<super::assessment::Assessment>,
     #[serde(serialize_with = "serialize_issue")]
     pub issue: IssueRef,
     pub pr_number: u64,
@@ -2581,10 +2597,10 @@ where
 
 /// What the earlier judged reviews of a PR already covered (#403): the
 /// inputs of a later round's prompt.
-#[derive(Debug, Clone, PartialEq)]
-struct LaterRoundContext {
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct LaterRoundContext {
     /// The head the most recent judged review of this PR read.
-    last_judged_head: String,
+    pub(super) last_judged_head: String,
     /// The head now under review. `last_judged_head` is a strict ancestor
     /// of it, with no merge commit between them.
     head_sha: String,
@@ -2636,7 +2652,7 @@ impl LaterRoundContext {
 /// still a later round. Only the reasons of rounds that returned
 /// `needs_changes` are quoted as findings, and only reviews against the
 /// current base are quoted at all.
-fn later_round_context(
+pub(super) fn later_round_context(
     db: &Database,
     request: &ReviewRequest,
     head_sha: Option<&str>,
@@ -2780,6 +2796,7 @@ pub fn review_pr(
             outcome.judgment(),
         );
         return Ok(PrReview {
+            assessment: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
             outcome,
@@ -2932,6 +2949,7 @@ pub fn review_pr(
     }
 
     Ok(PrReview {
+        assessment: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         outcome,
@@ -4503,6 +4521,7 @@ not json at all
 
     fn reported_review(outcome: ReviewOutcome) -> PrReview {
         PrReview {
+            assessment: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,
             decision: decide_merge(true, "logic", outcome.judgment()),
@@ -5899,7 +5918,10 @@ not json at all
                 "ALL lists {spelling}, which parse() rejects"
             );
         }
-        assert_eq!(ReviewerKind::ALL.len(), 3);
+        assert_eq!(
+            ReviewerKind::ALL,
+            &["muse", "codex", "codex-github", "claude"]
+        );
     }
 
     // ── the Muse reviewer ───────────────────────────────────────────────

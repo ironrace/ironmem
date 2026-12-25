@@ -1,0 +1,313 @@
+#![cfg(unix)]
+
+mod autopilot_support;
+
+use std::fs;
+use std::path::PathBuf;
+
+use autopilot_support::*;
+use ironmem::autopilot::{
+    assessment,
+    lineage::{self, AttemptOutcome, IssueStatus},
+    review, worktree, IssueRef,
+};
+use ironmem::db::schema::Database;
+use serde_json::{json, Value};
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    repo: PathBuf,
+    db: PathBuf,
+    bin: PathBuf,
+    trees: PathBuf,
+    base: String,
+}
+
+impl Fixture {
+    fn new(file: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let db = root.path().join("db");
+        let bin = root.path().join("bin");
+        let trees = root.path().join("trees");
+        make_repo(&repo);
+        approve(&db);
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&trees).unwrap();
+        let base = worktree::resolve_commit(&repo, "HEAD").unwrap();
+        worktree::ensure_worktree(&repo, &trees, &IssueRef::new(REPO, 17), "HEAD").unwrap();
+        let f = Self {
+            _root: root,
+            repo,
+            db,
+            bin,
+            trees,
+            base,
+        };
+        executable(
+            &f.bin.join("gh"),
+            r#"#!/bin/sh
+case "$1 $2" in
+  "api graphql") cat "$FIX/snapshot";;
+  "issue list") echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
+  "pr list") cat "$FIX/pr";;
+  "pr view") cat "$FIX/view";;
+  "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
+  "issue view") echo '{"labels":[{"name":"agent:ready"}]}';;
+  *) echo '[[]]';;
+esac
+"#,
+        );
+        for name in ["muse", "codex", "claude"] {
+            f.reviewer(name, "documentation", "pass");
+        }
+        f.push(file, "main");
+        f
+    }
+
+    fn push(&self, file: &str, base: &str) {
+        let issue = IssueRef::new(REPO, 17);
+        let path = worktree::worktree_path(&self.trees, &issue);
+        fs::write(path.join(file), "updated text\n").unwrap();
+        git(&path, &["add", file]);
+        git(&path, &["commit", "-qm", "update"]);
+        self.publish(base);
+    }
+
+    fn publish(&self, base: &str) {
+        let issue = IssueRef::new(REPO, 17);
+        let path = worktree::worktree_path(&self.trees, &issue);
+        let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+        let pr = json!({"number":42,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","baseRefName":base,"headRefName":worktree::branch_name(&issue),"headRefOid":head,"reviewDecision":"APPROVED","url":"u","baseRef":{"target":{"oid":self.base}}});
+        fs::write(self.bin.join("snapshot"), json!({"data":{"repository":{"pullRequest":pr,"issue":{"title":"edit","body":"text"}}}}).to_string()).unwrap();
+        fs::write(self.bin.join("pr"), json!([pr]).to_string()).unwrap();
+        fs::write(self.bin.join("view"), pr.to_string()).unwrap();
+        lineage::upsert_issue_status(
+            &self.database(),
+            &IssueStatus {
+                issue,
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some(head),
+                cumulative_attempt_n: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    fn database(&self) -> Database {
+        Database::open(&self.db).unwrap()
+    }
+
+    fn reviewer(&self, name: &str, risk: &str, verdict: &str) {
+        let reply = json!({"verdict":verdict,"risk_class":risk,"reason":format!("{name} independent"),"findings":[]}).to_string();
+        let body = match name {
+           "claude" => format!("cat > \"$dir/claude.prompt\"\necho '{}'\nprintf '%s\\n' '{}'",json!({"type":"assistant","message":{"model":"claude-opus-5"}}),json!({"type":"result","subtype":"success","is_error":false,"result":reply,"total_cost_usd":0.05})),
+           "muse" => format!("printf '%s\\n' '{}'",json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply}})),
+           _=>format!("while [ $# -gt 0 ] && [ \"$1\" != --output-last-message ]; do shift; done\nprintf '%s' '{reply}' > \"$2\"\necho '{{\"type\":\"turn.completed\"}}'")
+        };
+        executable(
+            &self.bin.join(name),
+            &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho {name} >> \"$dir/log\"\n{body}\n"),
+        );
+    }
+
+    fn run(&self, advance: bool, args: &[&str]) -> Value {
+        let mut cmd = ironmem();
+        cmd.arg("autopilot");
+        if advance {
+            cmd.args([
+                "advance",
+                "--repo",
+                &format!("{REPO}={}", self.repo.display()),
+                "--worktree-root",
+            ])
+            .arg(&self.trees);
+        } else {
+            cmd.args([
+                "review",
+                REPO,
+                "17",
+                "--pr",
+                "42",
+                "--class",
+                "documentation",
+                "--path",
+            ])
+            .arg(&self.repo);
+        }
+        let o = cmd
+            .arg("--db")
+            .arg(&self.db)
+            .arg("--json")
+            .args(args)
+            .env("PATH", isolated_path(&self.bin))
+            .env("FIX", &self.bin)
+            .env("ANTHROPIC_API_KEY", "dummy")
+            .env("MUSE_API_KEY", "dummy")
+            .env("CODEX_API_KEY", "dummy")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        if advance {
+            assert_eq!(v["problems"], json!([]), "{v}");
+            v["advanced"][0]["review"].clone()
+        } else {
+            v
+        }
+    }
+
+    fn latest(&self) -> assessment::Assessment {
+        assessment::latest(&self.database(), REPO, 17, 42)
+            .unwrap()
+            .expect("coordinator must persist the assessment")
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.bin.join("log")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn both_paths_select_full_diff_and_recover_without_rebilling() {
+    for advance in [false, true] {
+        let f = Fixture::new("README.md");
+        let r = f.run(advance, &[]);
+        assert_eq!(f.latest().state, assessment::State::Complete);
+        assert_eq!(r["outcome"]["verdict"], "pass");
+        assert_eq!(f.log(), "muse\n");
+        f.run(!advance, &[]);
+        assert_eq!(f.log(), "muse\n");
+        assert_eq!(
+            review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+                .unwrap()
+                .len(),
+            1
+        );
+        f.push("billing.rs", "main");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().state, assessment::State::Held);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\n");
+        f.run(!advance, &[]);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\n");
+        f.push("more.md", "main");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().round, 3);
+        f.publish("release");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().round, 4);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\nclaude\nmuse\nclaude\nmuse\n");
+    }
+}
+
+#[test]
+fn escalation_retries_only_missing_opus_and_preserves_codex() {
+    let f = Fixture::new("README.md");
+    f.reviewer("codex", "logic", "pass");
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    f.run(false, &["--reviewer", "codex"]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Incomplete);
+    assert!(a.missing_or_skipped.join(" ").contains("Opus"));
+    assert_eq!(a.reviews.len(), 1);
+    f.reviewer("claude", "logic", "pass");
+    f.run(true, &["--reviewer", "codex"]);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "codex\nclaude\n");
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("+updated text") && !prompt.contains("codex independent"));
+}
+
+#[test]
+fn budget_dry_run_and_missing_opus_never_fall_back() {
+    let f = Fixture::new("billing.rs");
+    f.run(true, &["--dry-run"]);
+    assert!(assessment::latest(&f.database(), REPO, 17, 42)
+        .unwrap()
+        .is_none());
+    f.run(
+        false,
+        &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+    );
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    for _ in 0..4 {
+        f.run(false, &[]);
+    }
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert!(f.latest().missing_or_skipped.join(" ").contains("Opus"));
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn deep_disagreement_holds_and_claude_gets_two_sessions() {
+    let f = Fixture::new("billing.rs");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.run(true, &[]);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "claude\nmuse\n");
+    let f = Fixture::new("README.md");
+    f.run(
+        false,
+        &["--reviewer", "claude", "--sensitive-path", "README.md"],
+    );
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.log(), "claude\nclaude\n");
+}
+
+#[test]
+fn reviewer_timeout_is_not_a_pass() {
+    let f = Fixture::new("README.md");
+    executable(&f.bin.join("claude"), "#!/bin/sh\nsleep 5\n");
+    let v = f.run(
+        false,
+        &["--reviewer", "claude", "--review-timeout-secs", "1"],
+    );
+    assert_eq!(v["outcome"]["timed_out"], true);
+    assert_eq!(f.latest().state, assessment::State::Held);
+}
+
+#[test]
+fn thorough_verification_uses_operator_toolchain_and_timeout() {
+    use ironmem::autopilot::gate_config;
+    for timed_out in [false, true] {
+        let f = Fixture::new("runtime.rs");
+        gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+            .unwrap();
+        gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+        executable(
+            &f.bin.join("cargo"),
+            if timed_out {
+                "#!/bin/sh\nsleep 5\n"
+            } else {
+                r#"#!/bin/sh
+[ "$*" = "test --no-fail-fast checks::smoke -- --exact" ] || exit 3
+echo 'test checks::smoke ... ok'
+echo 'test result: ok. 1 passed; 0 failed;'
+"#
+            },
+        );
+        let r = f.run(
+            false,
+            &[
+                "--focused-check",
+                "checks::smoke",
+                "--toolchain-bin",
+                f.bin.to_str().unwrap(),
+                "--verification-timeout-secs",
+                "1",
+            ],
+        );
+        assert_eq!(f.log(), "claude\n");
+        assert_eq!(f.latest().checks.len(), 1);
+        assert_eq!(
+            f.latest().state,
+            if timed_out {
+                assessment::State::Held
+            } else {
+                assessment::State::Complete
+            },
+            "{r}"
+        );
+    }
+}

@@ -15,6 +15,7 @@ fn key(head: &str) -> SnapshotKey {
         merge_base: "base".into(),
         requirements_sha256: "requirements".into(),
         policy_version: 1,
+        policy_sha256: String::new(),
         minimum: Tier::Standard,
     }
 }

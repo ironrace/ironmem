@@ -365,11 +365,13 @@ pub fn settle_and_project(
     selected: Slot,
     dispatch_class: &str,
 ) -> Result<Decision, crate::error::MemoryError> {
-    use super::assessment::{self, State};
-    use super::review::{self, ReviewJudgment, ReviewOutcome, ReviewRecord};
-    let decision = derive_stored(db, &supplied.key, selected, false)?;
-    let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
-    let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
+    settle_round(db, supplied, selected, dispatch_class, None, false).map(|r| r.0)
+}
+
+pub(super) fn aggregate(
+    reviews: &[ReviewEvidence],
+    decision: Decision,
+) -> super::review::ReviewOutcome {
     let risk_class = reviews
         .first()
         .map(|r| r.result.judgment.risk_class)
@@ -379,29 +381,59 @@ pub fn settle_and_project(
                 .all(|r| r.result.judgment.risk_class == *risk)
         });
     let verdict = recorded_verdict(decision);
-    let judgment = ReviewJudgment {
-        process_success: verdict.is_some(),
+    let follow_up = reviews
+        .iter()
+        .flat_map(|r| &r.result.judgment.findings)
+        .filter(|f| f.category == super::review::structured::Category::Other)
+        .map(|f| f.observed.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reason = reviews
+        .iter()
+        .map(|r| r.result.judgment.reason.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    super::review::ReviewOutcome {
         verdict,
         risk_class,
-    };
+        reason: (!reason.is_empty()).then_some(reason),
+        follow_up: (!follow_up.is_empty()).then_some(follow_up),
+        total_cost_usd: if reviews.is_empty() {
+            None
+        } else {
+            reviews.iter().map(|r| r.result.total_cost_usd).sum()
+        },
+        token_usage: None,
+        timed_out: false,
+        process_success: verdict.is_some(),
+    }
+}
+
+pub(super) fn settle_round(
+    db: &crate::db::schema::Database,
+    supplied: &Assessment,
+    selected: Slot,
+    dispatch_class: &str,
+    round: Option<super::review::ReviewRound>,
+    gate_green: bool,
+) -> Result<(Decision, Option<String>), crate::error::MemoryError> {
+    use super::assessment::{self, State};
+    use super::review::{self, ReviewRecord};
+    let decision = derive_stored(db, &supplied.key, selected, false)?;
+    let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
+    let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
+    let outcome = aggregate(&reviews, decision);
+    let judgment = outcome.judgment();
+    let verdict = outcome.verdict;
     let record = verdict.map(|_| ReviewRecord {
         issue: super::IssueRef::new(&supplied.key.repo, supplied.key.issue),
         pr_number: supplied.key.pr,
         dispatch_class: dispatch_class.to_owned(),
         head_sha: Some(supplied.key.head.clone()),
         base_branch: Some(supplied.key.base_branch.clone()),
-        outcome: ReviewOutcome {
-            verdict,
-            risk_class,
-            reason: Some("aggregate evidence assessment".into()),
-            follow_up: None,
-            total_cost_usd: None,
-            token_usage: None,
-            timed_out: false,
-            process_success: true,
-        },
-        decision: review::decide_merge(false, dispatch_class, judgment),
-        round: None,
+        outcome,
+        decision: review::decide_merge(gate_green, dispatch_class, judgment),
+        round,
     });
     let complete = supplied.reviews.len() == supplied.required_roles.len()
         && supplied.checks.len() == supplied.required_checks.len()
@@ -417,7 +449,7 @@ pub fn settle_and_project(
     } else {
         State::Held
     };
-    db.with_immediate_transaction(|tx| {
+    let drawer = db.with_immediate_transaction(|tx| {
         assessment::settle_project_tx(
             db,
             tx,
@@ -427,7 +459,7 @@ pub fn settle_and_project(
             record.as_ref(),
         )
     })?;
-    Ok(decision)
+    Ok((decision, drawer))
 }
 
 /// Machine-readable hold categories for coordinator reports. These are
@@ -637,6 +669,7 @@ mod tests {
             merge_base: "b".into(),
             requirements_sha256: "x".into(),
             policy_version: 1,
+            policy_sha256: String::new(),
             minimum: Tier::Standard,
         };
         let request = ReviewRequest::new("one", Slot::Codex, "prompt", "model", "config");
