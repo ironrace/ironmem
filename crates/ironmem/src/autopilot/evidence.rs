@@ -1489,4 +1489,32 @@ mod tests {
         assessment::create(&db, &second).unwrap();
         assert!(assessment::record_review(&db, &second.key, 2, &duplicate).is_err());
     }
+
+    #[test]
+    fn superseded_assessment_cannot_project_a_review() {
+        use crate::autopilot::{assessment, review, IssueRef};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("superseded.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (first, r, c) = fixture();
+        assessment::create(&db, &first).unwrap();
+        assessment::record_review(&db, &first.key, 1, &r).unwrap();
+        assessment::record_check(&db, &first.key, 1, &c).unwrap();
+        let supplied = assessment::latest(&db, "o/r", 1, 2).unwrap().unwrap();
+        let (mut newer, _, _) = fixture();
+        newer.round = 2;
+        newer.key.head = "new".into();
+        assessment::create(&db, &newer).unwrap();
+        assert!(settle_and_project(&db, &supplied, Slot::Codex, "logic").is_err());
+        assert!(review::reviews_for_issue(&db, &IssueRef::new("o/r", 1))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            assessment::by_round(&db, "o/r", 1, 2, 1)
+                .unwrap()
+                .unwrap()
+                .state,
+            assessment::State::Incomplete
+        );
+    }
 }
