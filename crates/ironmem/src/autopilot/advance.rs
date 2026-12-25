@@ -715,7 +715,22 @@ fn next_step_for_snapshot(
     // holds with no projected verdict and budget deferrals. Live callers
     // always supply the full identity, even before the first assessment.
     let assessment =
-        super::assessment::latest(db, &candidate.issue.repo, candidate.issue.number, pr.number)?;
+        super::assessment::latest(db, &candidate.issue.repo, candidate.issue.number, pr.number);
+    // An unreadable evidence chain cannot be repaired by paying for another
+    // review. Route it to the merge guard for a visible missing-evidence hold.
+    let merge_step = || AdvanceStep::Merge {
+        pr_number: pr.number,
+        head_sha: pr.head_sha.clone(),
+        gate_green,
+    };
+    let assessment = if key.is_some() {
+        let Some(valid) = merge::read_evidence(assessment)? else {
+            return Ok(merge_step());
+        };
+        valid
+    } else {
+        assessment?
+    };
     if key.is_some() || assessment.is_some() {
         if assessment.is_some_and(|a| {
             a.key.head.eq_ignore_ascii_case(&pr.head_sha)
@@ -726,11 +741,7 @@ fn next_step_for_snapshot(
                     super::assessment::State::Complete | super::assessment::State::Held
                 )
         }) {
-            return Ok(AdvanceStep::Merge {
-                pr_number: pr.number,
-                head_sha: pr.head_sha.clone(),
-                gate_green,
-            });
+            return Ok(merge_step());
         }
         return Ok(AdvanceStep::Review {
             pr_number: pr.number,
@@ -1332,37 +1343,44 @@ fn advance_issue_with(
     // Only a settled assessment can reach the merge guards. A hold
     // needs a real disposition even when it has no legacy projection.
     let mut current_evidence = None;
-    // No legacy drawer represents an incomplete or held assessment.
-    // Never fall through to an older verdict, even after a retarget back.
-    if let Some(snapshot) = &snapshot {
-        let current = super::assessment::latest(
+    // An incomplete assessment cannot fall through to an older verdict.
+    // For broken references, let the final merge guard record the hold.
+    if let (Some(snapshot), Some(settings)) = (&snapshot, reviewer.settings()) {
+        let current = merge::read_evidence(super::assessment::latest(
             db,
             &candidate.issue.repo,
             candidate.issue.number,
             pr_number,
-        )?;
-        let Some(a) = current.filter(|a| {
-            a.key == *snapshot.key()
-                && matches!(
-                    a.state,
-                    super::assessment::State::Complete | super::assessment::State::Held
-                )
-        }) else {
-            return Ok(Advanced {
-                issue: candidate.issue.clone(),
-                dispatch_class: class,
-                step,
-                review,
-                follow_up_retries,
-                remediation: None,
-                merge: None,
-                cleanup: None,
-            });
-        };
-        if let Some(settings) = reviewer.settings() {
-            let decision = super::evidence::decide_stored(db, &a.key, settings.selected())?;
-            current_evidence = Some(decision);
-        }
+        ))?;
+        current_evidence = Some(match current {
+            None => super::evidence::Decision::Hold,
+            Some(Some(a))
+                if a.key == *snapshot.key()
+                    && matches!(
+                        a.state,
+                        super::assessment::State::Complete | super::assessment::State::Held
+                    ) =>
+            {
+                merge::read_evidence(super::evidence::decide_stored(
+                    db,
+                    &a.key,
+                    settings.selected(),
+                ))?
+                .unwrap_or(super::evidence::Decision::Hold)
+            }
+            _ => {
+                return Ok(Advanced {
+                    issue: candidate.issue.clone(),
+                    dispatch_class: class,
+                    step,
+                    review,
+                    follow_up_retries,
+                    remediation: None,
+                    merge: None,
+                    cleanup: None,
+                })
+            }
+        });
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it

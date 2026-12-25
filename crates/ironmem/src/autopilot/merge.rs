@@ -664,6 +664,15 @@ pub(super) fn execute_live(
 
 type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
 
+/// Missing or inconsistent evidence is a hold. Preserve operational errors
+/// so a transient failure cannot remove an issue from the ready queue.
+pub(super) fn read_evidence<T>(result: Result<T, MemoryError>) -> Result<Option<T>, MemoryError> {
+    match result {
+        Err(MemoryError::Validation(_) | MemoryError::Json(_)) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
 fn execute_guarded(
     db: &Database,
     gh_runner: &mut dyn GhRunner,
@@ -673,15 +682,8 @@ fn execute_guarded(
     validate_repo(&request.issue.repo)?;
     let mut evidence = None;
     let (outcome, snapshot) = evaluate(db, gh_runner, request, |gh, pr| {
-        let (report, hold) = match guard(gh, pr) {
-            // Dangling, malformed or inconsistent evidence is a visible
-            // missing-evidence hold. Database and operational failures
-            // still propagate, never masquerading as a policy decision.
-            Err(MemoryError::Validation(_) | MemoryError::Json(_)) => {
-                (None, Some(MergeHold::MissingEvidence))
-            }
-            other => other?,
-        };
+        let (report, hold) =
+            read_evidence(guard(gh, pr))?.unwrap_or((None, Some(MergeHold::MissingEvidence)));
         evidence = report;
         Ok(hold)
     })?;

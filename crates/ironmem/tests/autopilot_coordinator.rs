@@ -1066,6 +1066,10 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     assert_eq!(records.len(), 1);
     db.delete_drawer(&records[0].id).unwrap();
     drop(db);
+    let a = f.full(true, &["--remediate"]);
+    assert_eq!(a["merge"]["hold"], "missing_evidence");
+    assert!(a["remediation"].is_null());
+    assert_eq!(f.log(), "muse\n");
     let m = f.merge(&[]);
     assert_eq!(m["hold"], "missing_evidence");
     assert_eq!(m["commented"], true);
