@@ -384,6 +384,48 @@ pub fn settle_and_project(
     settle_round(db, supplied, selected, dispatch_class, None, false).map(|r| r.0)
 }
 
+/// Avoid quoting an approval as an earlier objection. When several
+/// reviewers object, leave room for each in the next prompt's excerpt.
+pub(super) fn review_reasons<'a>(
+    votes: impl Iterator<Item = (Slot, ReviewVerdict, &'a str)>,
+) -> String {
+    let mut votes = votes.collect::<Vec<_>>();
+    if votes.len() <= 1 {
+        return votes.first().map(|v| v.2.to_owned()).unwrap_or_default();
+    }
+    let objections = votes.iter().any(|v| v.1 == ReviewVerdict::NeedsChanges);
+    if objections {
+        votes.retain(|v| v.1 == ReviewVerdict::NeedsChanges);
+    }
+    let allowance = if votes.len() > 1 && objections {
+        super::remediate::MAX_FINDINGS_CHARS / 2
+    } else {
+        super::lineage::MAX_LINEAGE_FIELD_CHARS
+    } / votes.len();
+    votes
+        .into_iter()
+        .map(|(slot, _, text)| {
+            let label = format!("{slot:?}: ");
+            let bounded = reason_excerpt(text, allowance.saturating_sub(label.len() + 1));
+            format!("{label}{bounded}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn reason_excerpt(reason: &str, limit: usize) -> String {
+    const MARKER: &str = " [review reason truncated]";
+    if reason.chars().count() <= limit {
+        return reason.to_owned();
+    }
+    let mut excerpt = reason
+        .chars()
+        .take(limit.saturating_sub(MARKER.len()))
+        .collect::<String>();
+    excerpt.push_str(MARKER);
+    excerpt
+}
+
 pub(super) fn aggregate(
     reviews: &[ReviewEvidence],
     decision: Decision,
@@ -404,11 +446,13 @@ pub(super) fn aggregate(
         .map(|f| f.observed.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let reason = reviews
-        .iter()
-        .map(|r| r.result.judgment.reason.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let reason = review_reasons(reviews.iter().map(|r| {
+        (
+            r.result.slot,
+            r.result.judgment.verdict,
+            r.result.judgment.reason.as_str(),
+        )
+    }));
     super::review::ReviewOutcome {
         verdict,
         risk_class,
@@ -451,9 +495,7 @@ pub(super) fn settle_round(
                 .iter()
                 .any(|r| r.result.judgment.verdict == ReviewVerdict::NeedsChanges))
     {
-        // The fixing IC and later reviewers consume this same projection.
-        // Never let a passing summary bury a reproduced correctness defect.
-        outcome.reason = report.brief(outcome.reason.as_deref());
+        outcome.reason = report.review_context(outcome.reason.as_deref());
     }
     let judgment = outcome.judgment();
     let held_votes: Vec<_> = reviews

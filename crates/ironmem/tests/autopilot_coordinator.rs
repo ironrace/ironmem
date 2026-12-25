@@ -1615,3 +1615,60 @@ fn enforce_moving_base_leaves_issue_ready_to_review_again() {
     assert_eq!(f.full(true, &["--merge"])["merge"]["outcome"], "merged");
     assert_eq!(f.log(), "muse\nmuse\n");
 }
+
+#[test]
+fn later_review_quotes_both_structured_finding_and_long_objection() {
+    let f = Fixture::new("README.md");
+    let reason = format!(
+        "Check the closing date. {}",
+        "Missing rollover. ".repeat(60)
+    );
+    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":reason,"findings":[{"location":"README.md:7","category":"correctness","expected":"round once","observed":"round twice","reproduction_steps":["charge one cent"],"proposed_checks":[]}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\necho '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    let a = f.full(true, &["--remediate", "--merge"]);
+    let issue = IssueRef::new(REPO, 17);
+    let brief = ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
+        .unwrap()
+        .unwrap()
+        .findings
+        .unwrap();
+    assert!(brief.starts_with("README.md:7") && brief.contains("round twice"));
+    assert!(
+        brief.chars().count() <= 1200
+            && brief.contains(a["merge"]["evidence"]["drawer_id"].as_str().unwrap())
+    );
+    f.push("fix.md", "main");
+    f.run(false, &["--reviewer", "claude"]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("README.md:7") && prompt.contains("round twice"));
+    assert!(prompt.contains("Check the closing date."));
+}
+
+#[test]
+fn later_review_quotes_objection_ahead_of_long_deep_pass() {
+    let f = Fixture::new("billing.rs");
+    let path = f.bin.join("claude");
+    let script = fs::read_to_string(&path).unwrap();
+    executable(
+        &path,
+        &script.replace("claude independent", &"All checks approved. ".repeat(210)),
+    );
+    f.reviewer("muse", "documentation", "needs_changes");
+    let first = f.run(false, &[]);
+    let votes = first["evidence"]["reviewers"].as_array().unwrap();
+    assert_eq!(votes.len(), 2);
+    assert!(votes[0]["reason"].as_str().unwrap().len() > 1200);
+    assert_eq!(votes[0]["verdict"], "pass");
+    assert_eq!(votes[1]["verdict"], "needs_changes");
+    f.push("fix.md", "main");
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("muse independent"));
+    assert!(!prompt.contains("All checks approved."));
+}

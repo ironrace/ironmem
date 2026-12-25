@@ -1394,7 +1394,7 @@ fn advance_issue_with(
                 ))?
                 .unwrap_or(super::evidence::Decision::Hold);
                 if decision == super::evidence::Decision::Remediate {
-                    remediation_assessment = Some(a);
+                    remediation_assessment = Some((a, settings.selected()));
                 }
                 decision
             }
@@ -1517,9 +1517,9 @@ fn advance_issue_with(
         };
         if let Some(objection) = objection.filter(|_| current) {
             let findings = match (remediation_assessment.as_ref(), objection.reason) {
-                (Some(a), Some(reason)) => {
-                    Some(super::evidence_report::remediation_reason(db, a, &reason)?)
-                }
+                (Some((a, selected)), Some(reason)) => Some(
+                    super::evidence_report::remediation_reason(db, a, *selected, &reason)?,
+                ),
                 (_, reason) => reason,
             };
             remediation = Some(remediate::arm_remediation(

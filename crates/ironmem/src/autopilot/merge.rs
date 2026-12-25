@@ -221,10 +221,22 @@ impl MergeHold {
             // payloads, and Debug-formatting them put
             // `ClassMismatch { dispatch_class: "documentation", .. }` into a
             // comment written for a human.
-            MergeHold::DeepHumanRequired=>"Deep requires a human to merge on GitHub. Approval or re-adding agent:ready alone cannot authorize Autopilot".into(),
-            MergeHold::MissingEvidence=>"required review evidence is missing, incomplete or no longer matches the live PR and review settings".into(),
-            MergeHold::ReviewersDisagree=>"reviewers disagree about whether this change can land".into(),
-            MergeHold::VerificationInconclusive=>"focused verification was skipped or inconclusive".into(),
+            MergeHold::DeepHumanRequired => {
+                "Deep requires a human to merge on GitHub. Approval or re-adding agent:ready \
+                 alone cannot authorize Autopilot"
+                    .into()
+            }
+            MergeHold::MissingEvidence => {
+                "required review evidence is missing, incomplete or no longer matches the \
+                 live PR and review settings"
+                    .into()
+            }
+            MergeHold::ReviewersDisagree => {
+                "reviewers disagree about whether this change can land".into()
+            }
+            MergeHold::VerificationInconclusive => {
+                "focused verification was skipped or inconclusive".into()
+            }
             MergeHold::Review(reason) => reason.summary(),
             MergeHold::NotReviewed => {
                 "no review has been recorded for this PR, and gates alone never authorize a merge"

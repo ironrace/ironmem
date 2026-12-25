@@ -292,8 +292,34 @@ impl Report {
         lines.join("\n")
     }
 
-    pub(super) fn brief(&self, reason: Option<&str>) -> Option<String> {
-        use super::remediate::MAX_FINDINGS_CHARS;
+    /// Later prompts quote the first 1,200 characters of this record.
+    /// Reserve space in that excerpt for both findings and objections.
+    pub(super) fn review_context(&self, reason: Option<&str>) -> Option<String> {
+        let brief = self.brief(reason)?;
+        if !self
+            .reviewers
+            .iter()
+            .any(|r| r.verdict == ReviewVerdict::NeedsChanges)
+        {
+            return Some(brief);
+        }
+        let Some(reason) = reason.filter(|s| !brief.contains(*s)) else {
+            return Some(brief);
+        };
+        let findings = self.render_findings(None, super::remediate::MAX_FINDINGS_CHARS / 2)?;
+        let limit =
+            super::lineage::MAX_LINEAGE_FIELD_CHARS.saturating_sub(findings.chars().count() + 1);
+        Some(format!(
+            "{findings}\n{}",
+            evidence::reason_excerpt(reason, limit)
+        ))
+    }
+
+    fn brief(&self, reason: Option<&str>) -> Option<String> {
+        self.render_findings(reason, super::remediate::MAX_FINDINGS_CHARS)
+    }
+
+    fn render_findings(&self, reason: Option<&str>, limit: usize) -> Option<String> {
         let mut items = Vec::new();
         for c in self
             .checks
@@ -349,7 +375,7 @@ impl Report {
             .map(|id| format!("Evidence: get_drawer({{\"id\":\"{id}\"}})"))
             .unwrap_or_else(|| format!("See PR assessment round {}", self.round));
         let mut out = String::new();
-        let mut remaining = MAX_FINDINGS_CHARS.saturating_sub(link.chars().count() + 1);
+        let mut remaining = limit.saturating_sub(link.chars().count() + 1);
         // Spend the budget in priority order. Reserve references for
         // later items, never an equal share for an unverified finding.
         let reference_size = |id: &str| "Evidence ".len() + id.chars().count() + 1;
@@ -390,9 +416,25 @@ impl Report {
 pub(super) fn remediation_reason(
     db: &Database,
     a: &Assessment,
+    selected: Slot,
     reason: &str,
 ) -> Result<String, MemoryError> {
     use super::remediate::MAX_FINDINGS_CHARS;
+    // Rebuild the fixing agent's brief independently of the later-review
+    // excerpt. Reproductions have first claim on its entire budget.
+    let structured = if a.hosted.is_none() {
+        let (report, _) = Report::load(db, a, selected, Decision::Remediate)?;
+        let raw = evidence::review_reasons(
+            report
+                .reviewers
+                .iter()
+                .map(|r| (r.slot, r.verdict, r.reason.as_str())),
+        );
+        report.brief(Some(&raw))
+    } else {
+        None
+    };
+    let reason = structured.as_deref().unwrap_or(reason);
     let hosted_notice = assessment::hosted_notice(a.key.pr);
     let hosted = a.hosted.is_some();
     if reason.chars().count() <= MAX_FINDINGS_CHARS && !(hosted && reason.ends_with(&hosted_notice))
