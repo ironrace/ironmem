@@ -1261,3 +1261,39 @@ fn restart_after_final_opus_failure_settles_without_a_fourth_launch() {
     assert_eq!(settled.failures, pending.failures);
     assert!(settled.missing_or_skipped.join(" ").contains("attempt 3/3"));
 }
+
+#[test]
+fn enforce_reproduced_defect_outweighs_an_inconclusive_check_even_when_held() {
+    let f = Fixture::new("bad.md");
+    let mut args = f.check().to_vec();
+    args[1] = r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
+    args.extend([
+        "--focused-check",
+        "checks::unknown",
+        "--merge",
+        "--remediate",
+    ]);
+    let a = f.full(true, &args);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    let outcomes = a["merge"]["evidence"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["outcome"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        outcomes.contains(&"reproduced") && outcomes.contains(&"inconclusive"),
+        "{outcomes:?}"
+    );
+    let brief =
+        ironmem::autopilot::remediate::get_remediation(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .unwrap()
+            .findings
+            .unwrap();
+    assert!(brief.contains("checks::smoke") && brief.contains("Reproduced"));
+    assert!(!f.bin.join("blocked").exists());
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
+}
