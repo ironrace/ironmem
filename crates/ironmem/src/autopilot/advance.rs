@@ -898,6 +898,16 @@ fn advance_with(
                     super::issue_lock::IssueLockAttempt::Held { .. } => continue,
                 }
             };
+            if dispatch_state::get_dispatch_state(db, &issue)?.is_some_and(|s| {
+                s.phase() == Some(dispatch_state::DispatchPhase::PausedCompletionUnproven)
+            }) {
+                problems.push(AdvanceProblem {
+                    what: format!("reconcile {}", issue.canonical()),
+                    detail: "dispatch completion is unproven, waiting for operator clearance"
+                        .into(),
+                });
+                continue;
+            }
             let request = MergeRequest {
                 issue: &issue,
                 pr_number,
@@ -3137,6 +3147,9 @@ mod tests {
             signing_held: false,
         };
         dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        let state = dispatch_state::get_dispatch_state(&db, &issue())
+            .unwrap()
+            .unwrap();
         let candidate = Candidate {
             issue: issue(),
             issue_title: "test".into(),
@@ -3157,6 +3170,36 @@ mod tests {
             .to_string();
         assert!(error.contains("completion is unproven"), "{error}");
         assert_eq!(gh.seen.len(), 1, "no merge API call is allowed");
+        record_success(&db, &issue(), Some(GREEN));
+        merge::record_merge(
+            &db,
+            &merge::MergeRecord {
+                issue: issue(),
+                pr_number: 322,
+                gate_green: true,
+                dry_run: false,
+                outcome: MergeOutcome::Held(merge::MergeHold::DeepHumanRequired),
+                base_branch: Some("main".into()),
+                head_sha: Some(GREEN.into()),
+                evidence: None,
+            },
+        )
+        .unwrap();
+        let mut gh = ScriptedGh::new(vec![ok("[]"), ok(&merged_pr_view_json(GREEN))]);
+        let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+        assert!(report
+            .problems
+            .iter()
+            .any(|p| p.detail.contains("completion is unproven")));
+        assert_eq!(
+            gh.seen.len(),
+            1,
+            "a parked IC prevents even terminal reconciliation"
+        );
+        assert_eq!(
+            dispatch_state::get_dispatch_state(&db, &issue()).unwrap(),
+            Some(state)
+        );
     }
 
     #[test]

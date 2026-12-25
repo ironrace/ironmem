@@ -291,6 +291,7 @@ fn reviewer_timeout_is_not_a_pass() {
     );
     assert_eq!(cached["outcome"]["timed_out"], true);
     assert_eq!(cached["dispatched"], false);
+    assert_eq!(cached["evidence"]["failures"][0]["timed_out"], true);
     assert_eq!(v["dispatched"], true);
     let stored = serde_json::to_value(f.latest()).unwrap();
     assert_eq!(stored["failures"][0]["launched"], true);
@@ -750,11 +751,26 @@ esac
         .unwrap()
         .contains("README.md:2: Incorrect count"));
     assert_eq!(f.log(), "gh\ngh\n");
+    let a = f.full(
+        true,
+        &["--reviewer", "codex-github", "--merge", "--remediate"],
+    );
+    assert_eq!(a["merge"]["outcome"], "held");
+    assert!(a["remediation"].is_object());
+    assert_eq!(a["merge"]["evidence"]["hosted"]["head"], head);
+    assert!(a["merge"]["evidence"]["hosted"]["reason"]
+        .to_string()
+        .contains("Incorrect count"));
 }
 
 impl Fixture {
     fn merge(&self, args: &[&str]) -> Value {
-        let o = ironmem()
+        let o = self.merge_output(args);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    }
+    fn merge_output(&self, args: &[&str]) -> std::process::Output {
+        ironmem()
             .args([
                 "autopilot",
                 "merge",
@@ -773,9 +789,7 @@ impl Fixture {
             .env("PATH", isolated_path(&self.bin))
             .env("FIX", &self.bin)
             .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        serde_json::from_slice(&o.stdout).unwrap()
+            .unwrap()
     }
     fn check(&self) -> [&str; 4] {
         use ironmem::autopilot::gate_config;
@@ -937,6 +951,14 @@ fn enforce_reproduced_pass_arms_and_replays_after_fix() {
         Some(findings.as_str())
     );
     assert!(findings.contains("run smoke"));
+    let ref_id = a["merge"]["evidence"]["drawer_id"].as_str().unwrap();
+    assert!(findings.contains("get_drawer") && findings.contains(ref_id));
+    let stored = f.database().get_drawer(ref_id).unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored.content).unwrap(),
+        a["merge"]["evidence"]
+    );
+    assert!(!stored.content.contains("fn smoke()"));
     for key in [
         "bad.md:1",
         "one day",
@@ -1023,7 +1045,10 @@ fn enforce_superseded_pass_and_unreadable_snapshot_never_authorize_merge() {
     let f = Fixture::new("README.md");
     f.run(false, &[]);
     fs::remove_file(f.bin.join("snapshot")).unwrap();
-    assert_eq!(f.merge(&[])["hold"], "missing_evidence");
+    let failed = f.merge_output(&[]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("GitHub snapshot"));
+    assert!(!f.bin.join("blocked").exists());
     assert!(!fs::read_to_string(f.bin.join("gh.log"))
         .unwrap()
         .contains("pr merge"));
@@ -1045,6 +1070,30 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     assert_eq!(m["hold"], "missing_evidence");
     assert_eq!(m["commented"], true);
     assert!(f.bin.join("blocked").is_file());
+}
+
+#[test]
+fn enforce_deep_reports_unreplayable_named_reproduction() {
+    let f = Fixture::new("billing.rs");
+    let args = f.check();
+    executable(
+        &f.bin.join("cargo"),
+        r#"#!/bin/sh
+echo 'test checks::smoke ... FAILED'
+echo 'test result: FAILED. 0 passed; 1 failed;'
+echo 'error: test failed, to rerun pass --lib' >&2
+echo 'error: 1 target failed:' >&2
+exit 101
+"#,
+    );
+    let bad = f.run(false, &args);
+    assert_eq!(bad["outcome"]["verdict"], "needs_changes");
+    f.push("partial.md", "main");
+    let args = f.check();
+    let a = f.full(true, &args);
+    assert_eq!(a["merge"]["hold"], "missing_evidence");
+    let missing = a["merge"]["evidence"]["skipped"].to_string();
+    assert!(missing.contains("checks::smoke") && missing.contains("replay"));
 }
 
 #[test]

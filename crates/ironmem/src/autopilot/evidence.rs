@@ -442,10 +442,12 @@ pub(super) fn settle_round(
     if let Some(hosted) = &supplied.hosted {
         outcome.reason = Some(hosted.reason.clone());
     }
+    let report_key = super::evidence_report::storage_key(supplied);
+    let mut report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
+    report.drawer_id = Some(super::logical_drawer_id(&report_key));
     if decision == Decision::Remediate {
         // The fixing IC and later reviewers consume this same projection.
         // Never let a passing summary bury a reproduced correctness defect.
-        let report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
         outcome.reason = report.brief(outcome.reason.as_deref());
     }
     let judgment = outcome.judgment();
@@ -479,6 +481,7 @@ pub(super) fn settle_round(
         State::Held
     };
     let drawer = db.with_immediate_transaction(|tx| {
+        super::write_current_tx(tx, &report_key, &serde_json::to_string(&report)?)?;
         assessment::settle_project_tx(
             db,
             tx,

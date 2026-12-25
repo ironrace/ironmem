@@ -621,9 +621,10 @@ pub(super) fn execute_live(
                 }),
             ));
         }
-        let Ok(live) = coordinator::resolve(gh, source, issue, request.pr_number, settings) else {
-            return Ok((report, missing));
-        };
+        // Never remove a ready label because GitHub or the local source
+        // could not be read. A verified mismatch below is a different case.
+        let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
+            .map_err(|err| MemoryError::NotReady(err.to_string()))?;
         if live.key() != &a.key {
             return Ok((report, missing));
         }

@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<assessment::HostedReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<assessment::ReviewFailure>,
     pub round: u64,
     pub tier: Tier,
     pub reasons: Vec<Trigger>,
@@ -51,6 +57,13 @@ fn clean(s: &str) -> String {
     crate::sanitize::collapse_whitespace_and_control(&scrubbed.text, true)
 }
 
+pub(super) fn storage_key(a: &Assessment) -> String {
+    format!(
+        "review-report:{}:{}:{}:{}",
+        a.key.repo, a.key.issue, a.key.pr, a.round
+    )
+}
+
 impl Report {
     pub(super) fn load(
         db: &Database,
@@ -60,9 +73,50 @@ impl Report {
     ) -> Result<(Self, Option<MergeHold>), MemoryError> {
         let reviews = assessment::review_results(db, &a.key, a.round)?;
         let checks = assessment::check_results(db, &a.key, a.round)?;
-        let hold = if decision == Decision::Hold {
+        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
+        let mut history = Vec::new();
+        for n in 1..a.round {
+            let Some(prior) = assessment::by_round(db, &a.key.repo, a.key.issue, a.key.pr, n)?
+            else {
+                skipped.push(format!("missing replay history for round {n}"));
+                break;
+            };
+            history.push(assessment::check_results(db, &prior.key, n)?);
+        }
+        let replay = evidence::replay_requirements(&history);
+        let missing_history = history.len() as u64 != a.round.saturating_sub(1) || replay.is_err();
+        if replay.is_err() {
+            for c in history
+                .iter()
+                .flatten()
+                .filter(|c| c.verification.outcome == Outcome::Reproduced)
+            {
+                skipped.push(format!(
+                    "{} has no verified replay artifact",
+                    clean(&c.check.name)
+                ));
+            }
+        }
+        let carried = replay.unwrap_or_default();
+        for old in &carried {
+            if a.key.head == old.reproduced_head
+                || (old.unresolved
+                    && !checks.iter().any(|c| {
+                        c.verification.artifact.as_ref() == Some(&old.artifact)
+                            && c.verification.outcome == Outcome::NotReproduced
+                    }))
+            {
+                skipped.push(format!(
+                    "{} has no passing replay on a fixed head",
+                    clean(&old.check.name)
+                ));
+            }
+        }
+        let hold = if decision == Decision::Hold && missing_history {
+            Some(MergeHold::MissingEvidence)
+        } else if decision == Decision::Hold {
             Some(
-                match evidence::decide_detailed(a, selected, &reviews, &checks, &[]) {
+                match evidence::decide_detailed(a, selected, &reviews, &checks, &carried) {
                     DecisionDetail::Hold(HoldReason::HumanApproval) => MergeHold::DeepHumanRequired,
                     DecisionDetail::Hold(HoldReason::Disagreement) => MergeHold::ReviewersDisagree,
                     DecisionDetail::Hold(HoldReason::Inconclusive) => {
@@ -96,7 +150,6 @@ impl Report {
                 }
             })
             .collect();
-        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
         for check in &a.required_checks {
             if !checks.iter().any(|e| e.check == *check) {
                 skipped.push(format!("{} was not run", clean(&check.name)));
@@ -109,22 +162,15 @@ impl Report {
             let Some(artifact) = &current.verification.artifact else {
                 continue;
             };
-            for round in (1..a.round).rev() {
-                let Some(prior) =
-                    assessment::by_round(db, &a.key.repo, a.key.issue, a.key.pr, round)?
-                else {
+            for (index, round) in history.iter().enumerate().rev() {
+                let Some(e) = round.iter().find(|c| {
+                    c.verification.outcome == Outcome::Reproduced
+                        && c.verification.artifact.as_ref() == Some(artifact)
+                }) else {
                     continue;
                 };
-                if !assessment::check_results(db, &prior.key, round)?
-                    .iter()
-                    .any(|c| {
-                        c.verification.outcome == Outcome::Reproduced
-                            && c.verification.artifact.as_ref() == Some(artifact)
-                    })
-                {
-                    continue;
-                }
-                let findings = assessment::review_results(db, &prior.key, round)?
+                let n = index as u64 + 1;
+                let findings = assessment::review_results(db, &e.verification.key, n)?
                     .into_iter()
                     .flat_map(|r| r.result.judgment.findings)
                     .filter(|f| f.proposed_checks.contains(&current.check.name));
@@ -161,6 +207,9 @@ impl Report {
             .collect();
         Ok((
             Report {
+                drawer_id: super::read_current(db, &storage_key(a))?.map(|d| d.id),
+                hosted: a.hosted.clone(),
+                failures: a.failures.clone(),
                 round: a.round,
                 tier: a.tier,
                 reasons,
@@ -181,6 +230,23 @@ impl Report {
             "Review round {} · {:?} · {}",
             self.round, self.tier, self.decision
         )];
+        if let Some(hosted) = &self.hosted {
+            lines.push(format!(
+                "  codex-github (model unreported) {} {:?} unpriced {}",
+                hosted.head,
+                hosted.verdict,
+                clean(&hosted.reason)
+            ));
+        }
+        for f in &self.failures {
+            lines.push(format!(
+                "  {:?} failed (launched {}, timed out {})",
+                f.slot, f.launched, f.timed_out
+            ));
+        }
+        if let Some(id) = &self.drawer_id {
+            lines.push(format!("  Evidence drawer {id}"));
+        }
         for r in &self.reasons {
             lines.push(format!("  {} {}", r.rule, r.paths.join(", ")));
         }
@@ -237,11 +303,21 @@ impl Report {
                 .flat_map(|r| &r.findings)
                 .chain(&c.replayed_findings)
                 .filter(|f| f.proposed_checks.contains(&c.name))
+                .collect::<Vec<_>>();
+            let locations = details
+                .iter()
+                .map(|f| clean(&f.location))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let compact = format!("{locations} {}\nEvidence {}", c.summary(), c.evidence_id);
+            let details = details
+                .into_iter()
                 .map(finding)
                 .collect::<Vec<_>>()
                 .join("\n");
             items.push((
                 format!("{}\n{}\nEvidence {}", details, c.summary(), c.evidence_id),
+                compact,
                 c.evidence_id.clone(),
             ));
         }
@@ -251,34 +327,44 @@ impl Report {
                     c.outcome == Outcome::Reproduced && f.proposed_checks.contains(&c.name)
                 })
             {
-                items.push((finding(f), format!("assessment round {}", self.round)));
+                items.push((
+                    finding(f),
+                    clean(&f.location),
+                    format!("assessment round {}", self.round),
+                ));
             }
         }
         if items.is_empty() {
             return reason.map(str::to_owned);
         }
-        let link = format!(
-            "See PR assessment round {} for all findings and check artifacts.",
-            self.round
-        );
+        let link = self
+            .drawer_id
+            .as_ref()
+            .map(|id| format!("Full evidence: get_drawer({{\"id\":\"{id}\"}})"))
+            .unwrap_or_else(|| format!("See PR assessment round {}", self.round));
         let mut out = String::new();
-        for (item, id) in &items {
-            // Reserve room for the next omitted artifact. IDs are generated
-            // locally, independent of reviewer text and temporary source.
-            if out.chars().count() + item.chars().count() + link.chars().count() + 128
-                > MAX_FINDINGS_CHARS
-            {
-                out.push_str(&format!("Evidence {id}\n{link}"));
-                return Some(out);
+        let mut remaining = MAX_FINDINGS_CHARS.saturating_sub(link.chars().count() + 1);
+        let count = items.len();
+        for (index, (item, compact, id)) in items.into_iter().enumerate() {
+            let allowance = remaining / (count - index);
+            let text = if item.chars().count() < allowance {
+                item
+            } else if compact.chars().count() < remaining {
+                compact
+            } else {
+                format!("Evidence {id}")
+            };
+            if text.chars().count() < remaining {
+                remaining -= text.chars().count() + 1;
+                out.push_str(&text);
+                out.push('\n');
             }
-            out.push_str(item);
+        }
+        if let Some(reason) = reason.filter(|s| s.chars().count() < remaining) {
+            out.push_str(reason);
             out.push('\n');
         }
-        if let Some(reason) =
-            reason.filter(|s| out.chars().count() + s.chars().count() <= MAX_FINDINGS_CHARS)
-        {
-            out.push_str(reason);
-        }
+        out.push_str(&link);
         Some(out)
     }
 }
@@ -321,7 +407,10 @@ mod tests {
             evidence_id: id.into(),
             replayed_findings: vec![],
         };
-        let report = Report {
+        let mut report = Report {
+            drawer_id: None,
+            hosted: None,
+            failures: vec![],
             round: 3,
             tier: Tier::Deep,
             reasons: vec![],
@@ -336,6 +425,28 @@ mod tests {
         let brief = report.brief(Some("approved")).unwrap();
         assert!(brief.contains("artifact-a") && brief.contains("artifact-b"));
         assert!(brief.contains("cargo test small") && !brief.contains("long"));
+        assert!(brief.chars().count() <= super::super::remediate::MAX_FINDINGS_CHARS);
+        let mut large = check("rollover", "artifact-c");
+        large.replayed_findings.push(Finding {
+            location: "src/lib.rs:77".into(),
+            expected: "count days ".repeat(200),
+            observed: "incorrect number".into(),
+            reproduction_steps: vec!["run regression".into()],
+            category: super::super::review::structured::Category::Correctness,
+            proposed_checks: vec!["rollover".into()],
+        });
+        report.checks = vec![large, check("short", "artifact-d")];
+        let brief = report.brief(Some("boundary error")).unwrap();
+        for token in [
+            "src/lib.rs:77",
+            "cargo test rollover",
+            "Reproduced",
+            "artifact-c",
+            "cargo test short",
+            "boundary error",
+        ] {
+            assert!(brief.contains(token), "{token}");
+        }
         assert!(brief.chars().count() <= super::super::remediate::MAX_FINDINGS_CHARS);
     }
 }
