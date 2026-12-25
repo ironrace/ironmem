@@ -744,3 +744,40 @@ esac
         .contains("README.md:2: Incorrect count"));
     assert_eq!(f.log(), "gh\ngh\n");
 }
+
+#[test]
+fn canonical_assessment_uses_gate_approved_for_original_repo_spelling() {
+    use ironmem::autopilot::gate_config;
+    let f = Fixture::new("README.md");
+    let db_path = f.bin.join("mixed.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    db.migrate().unwrap();
+    gate_config::propose_gate_config(&db, "Owner/Repo", vec!["true".into()], vec![]).unwrap();
+    gate_config::approve_gate_config(&db, "Owner/Repo").unwrap();
+    let o = ironmem()
+        .args([
+            "autopilot",
+            "review",
+            "Owner/Repo",
+            "17",
+            "--pr",
+            "42",
+            "--class",
+            "documentation",
+            "--path",
+        ])
+        .arg(&f.repo)
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--json")
+        .env("PATH", isolated_path(&f.bin))
+        .env("FIX", &f.bin)
+        .env("MUSE_API_KEY", "dummy")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let a = assessment::latest(&db, "owner/repo", 17, 42)
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.state, assessment::State::Complete);
+}

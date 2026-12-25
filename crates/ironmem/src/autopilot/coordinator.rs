@@ -331,6 +331,7 @@ fn dispatch(
 
 fn verify(
     db: &Database,
+    repo: &str,
     snapshot: &Snapshot,
     a: &Assessment,
     settings: &Settings,
@@ -364,7 +365,7 @@ fn verify(
         assessment::extend_requirements(db, key, a.round, a.tier, vec![], vec![], extra)?;
     }
     let a = latest(db, key)?;
-    let mut gate = gate_config::get_gate_config(db, &key.repo)?
+    let mut gate = gate_config::get_gate_config(db, repo)?
         .ok_or_else(|| MemoryError::Validation("missing approved gate".into()))?;
     gate.wall_clock_timeout_secs = Some(
         gate.wall_clock_timeout_secs
@@ -553,7 +554,7 @@ pub(super) fn run(
             .filter(|r| !reviews.iter().any(|e| e.request == **r))
             .collect::<Vec<_>>();
         if pending.is_empty() {
-            verify(db, snapshot, &a, settings, &reviews)?;
+            verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)?;
             break;
         }
         if a.required_roles
