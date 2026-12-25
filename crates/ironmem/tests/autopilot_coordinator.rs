@@ -867,3 +867,46 @@ fn held_votes_carry_prior_context_and_retry_follow_ups_without_a_verdict() {
         assert!(prompt.contains(text), "missing {text}");
     }
 }
+
+#[test]
+fn restart_after_final_opus_failure_settles_without_a_fourth_launch() {
+    let f = Fixture::new("README.md");
+    executable(
+        &f.bin.join("claude"),
+        "#!/bin/sh\necho claude >> \"$(dirname \"$0\")/log\"\nexit 1\n",
+    );
+    let args = ["--minimum-tier", "thorough"];
+    for _ in 0..2 {
+        f.run(false, &args);
+    }
+    // Interrupt only the settlement transaction, leaving failed_review committed.
+    let sql = |statement| {
+        f.database()
+            .with_connection(|conn| {
+                conn.execute_batch(statement)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    sql(
+        "CREATE TRIGGER interrupt_settlement BEFORE INSERT ON drawers
+        WHEN NEW.source_file LIKE 'logical:assessment:v1:round:%'
+          AND json_extract(NEW.content, '$.state') = 'held'
+        BEGIN SELECT RAISE(ABORT, 'interrupted settlement'); END;",
+    );
+    let interrupted = f.command(false, &args).output().unwrap();
+    assert!(!interrupted.status.success());
+    assert!(String::from_utf8_lossy(&interrupted.stderr).contains("interrupted settlement"));
+    sql("DROP TRIGGER interrupt_settlement");
+    let pending = f.latest();
+    assert_eq!(pending.state, assessment::State::Incomplete);
+    assert_eq!(pending.failures.len(), 3);
+    assert!(pending.failures.iter().all(|failure| failure.launched));
+    let result = f.run(false, &args);
+    assert_eq!(f.log(), "claude\nclaude\nclaude\n");
+    assert_eq!(result["dispatched"], false);
+    let settled = f.latest();
+    assert_eq!(settled.state, assessment::State::Held);
+    assert_eq!(settled.failures, pending.failures);
+    assert!(settled.missing_or_skipped.join(" ").contains("attempt 3/3"));
+}

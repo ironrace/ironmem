@@ -557,6 +557,15 @@ pub(super) fn run(
             verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)?;
             break;
         }
+        // A restart can observe the last committed failure before settlement.
+        // Respect each pending role's durable cap before reserving any budget.
+        let failures_for = |slot| a.failures.iter().filter(|f| f.slot == slot).count();
+        if pending
+            .iter()
+            .any(|r| failures_for(r.slot) >= ROLE_ATTEMPTS)
+        {
+            break;
+        }
         if a.required_roles
             .iter()
             .any(|r| *r != role(settings, key, r.slot, &prompt))
@@ -634,7 +643,7 @@ pub(super) fn run(
                     ReviewError::Model => "model identity unverified",
                     _ => "review failed or malformed",
                 };
-                let attempt = 1 + a.failures.iter().filter(|f| f.slot == slot).count();
+                let attempt = 1 + failures_for(slot);
                 let status = if launched {
                     "launched and charged"
                 } else {
