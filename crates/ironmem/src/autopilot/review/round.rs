@@ -80,13 +80,15 @@ fn run_in(
     path: &std::ffi::OsStr,
     today: impl Fn() -> String,
 ) -> Result<Outcome, MemoryError> {
-    execute(db, id, plan, requests, limits, (path, today), |_| Ok(()))
+    execute(db, id, plan, requests, limits, (path, today, None), |_| {
+        Ok(())
+    })
 }
 
 // Persist each completed session before the next one can incur a charge.
 pub(crate) fn run_pending(
     db: &Database,
-    id: &str,
+    batch: &crate::autopilot::assessment::ReviewBatch,
     requests: &[Request<'_>],
     limits: ReviewLimits,
     save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
@@ -99,11 +101,15 @@ pub(crate) fn run_pending(
     };
     execute(
         db,
-        id,
+        &batch.id,
         plan,
         requests,
         limits,
-        (&std::env::var_os("PATH").unwrap_or_default(), today_utc),
+        (
+            &std::env::var_os("PATH").unwrap_or_default(),
+            today_utc,
+            Some(batch.date.as_str()),
+        ),
         save,
     )
 }
@@ -114,7 +120,7 @@ fn execute(
     plan: Plan<'_>,
     requests: &[Request<'_>],
     limits: ReviewLimits,
-    (path, today): (&std::ffi::OsStr, impl Fn() -> String),
+    (path, today, reserved_date): (&std::ffi::OsStr, impl Fn() -> String, Option<&str>),
     mut save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
 ) -> Result<Outcome, MemoryError> {
     let mut out = Outcome::default();
@@ -154,7 +160,7 @@ fn execute(
             }
         }
     }
-    let date = today();
+    let date = reserved_date.map(str::to_owned).unwrap_or_else(&today);
     if let ReviewAdmission::Deferred(reason) =
         budget::reserve_reviews(db, &date, id, &roles, limits)?
     {

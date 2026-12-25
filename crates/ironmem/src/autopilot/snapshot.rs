@@ -218,7 +218,7 @@ impl Snapshot {
         for path in changes.iter().flat_map(|c| &c.paths) {
             if sensitive_paths
                 .iter()
-                .any(|p| Path::new(path).starts_with(p))
+                .any(|p| Path::new(path).starts_with(p.trim_start_matches("./")))
             {
                 selection.record(
                     Tier::Deep,

@@ -114,7 +114,7 @@ impl TestFile {
 
 /// bin is the operator's absolute Rust toolchain bin directory, never reviewer input.
 pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path) -> Verification {
-    verify_replay(snapshot, gate, check, bin, None)
+    verify_replay(snapshot, gate, check, bin, None, Duration::from_secs(1200))
 }
 
 /// Rebuild argv from the current approved gate. Reject command drift before
@@ -125,7 +125,9 @@ pub(super) fn verify_replay(
     check: &Check,
     bin: &Path,
     expected: Option<&Artifact>,
+    remaining: Duration,
 ) -> Verification {
+    let started = Instant::now();
     let mut result = Verification {
         key: snapshot.key().clone(),
         check_digest: Some(check.fingerprint()),
@@ -197,7 +199,12 @@ pub(super) fn verify_replay(
         .env("RUSTDOC", bin.join("rustdoc"));
     result.artifact = prepared;
     let timeout = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
-    match run(&mut cmd, timeout) {
+    let remaining = remaining.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        result.reason = "verification deadline exhausted".into();
+        return result;
+    }
+    match run(&mut cmd, timeout.min(remaining)) {
         Err(reason) => result.reason = reason.into(),
         Ok((code, stdout, stderr)) => {
             result.exit_code = code;

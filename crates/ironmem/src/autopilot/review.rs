@@ -2158,6 +2158,10 @@ pub struct ReviewRequest<'a> {
 /// The result of reviewing one PR.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PrReview {
+    /// Whether this invocation launched any reviewer. Legacy injected
+    /// runners use the pre-coordinator refusal convention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatched: Option<bool>,
     /// Available to report builders. Never serialize raw paths or test source.
     #[serde(skip)]
     pub assessment: Option<super::assessment::Assessment>,
@@ -2400,7 +2404,7 @@ pub enum ReviewRefusal {
 impl PrReview {
     /// Whether a reviewer process was actually launched.
     pub fn dispatched(&self) -> bool {
-        self.refusal.is_none()
+        self.dispatched.unwrap_or_else(|| self.refusal.is_none())
     }
 
     /// The plain-text report `ironmem autopilot review` prints without
@@ -2499,7 +2503,13 @@ impl PrReview {
             None if self.outcome.timed_out => format!("review: timed out / {:?}", self.decision),
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
-        if self.round.is_none() && self.refusal.is_none() && self.outcome.risk_class.is_none() {
+        if self.refusal.is_none()
+            && ((self.round.is_none() && self.outcome.risk_class.is_none())
+                || self
+                    .assessment
+                    .as_ref()
+                    .is_some_and(|a| !a.missing_or_skipped.is_empty()))
+        {
             if let Some(reason) = &self.outcome.reason {
                 lines.push(format!(
                     "review reason: {}",
@@ -2597,7 +2607,7 @@ where
 
 /// What the earlier judged reviews of a PR already covered (#403): the
 /// inputs of a later round's prompt.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct LaterRoundContext {
     /// The head the most recent judged review of this PR read.
     pub(super) last_judged_head: String,
@@ -2619,6 +2629,22 @@ pub(super) struct LaterRoundContext {
 }
 
 impl LaterRoundContext {
+    pub(super) fn structured_context(&self) -> String {
+        use super::review_prompt::quote_earlier;
+        let job = if self.last_review_asked_for_changes {
+            "Verify the fix against the earlier findings."
+        } else {
+            "Check the new commits for reopened findings."
+        };
+        format!(
+            "Later round from {} to {}. {job}\n{}{}",
+            self.last_judged_head,
+            self.head_sha,
+            quote_earlier(&self.earlier_findings, "finding").unwrap_or_default(),
+            quote_earlier(&self.earlier_follow_ups, "follow-up").unwrap_or_default()
+        )
+    }
+
     fn prompt_inputs(&self) -> super::review_prompt::LaterRound<'_> {
         super::review_prompt::LaterRound {
             last_judged_head: &self.last_judged_head,
@@ -2797,6 +2823,7 @@ pub fn review_pr(
         );
         return Ok(PrReview {
             assessment: None,
+            dispatched: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
             outcome,
@@ -2950,6 +2977,7 @@ pub fn review_pr(
 
     Ok(PrReview {
         assessment: None,
+        dispatched: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         outcome,
@@ -4522,6 +4550,7 @@ not json at all
     fn reported_review(outcome: ReviewOutcome) -> PrReview {
         PrReview {
             assessment: None,
+            dispatched: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,
             decision: decide_merge(true, "logic", outcome.judgment()),

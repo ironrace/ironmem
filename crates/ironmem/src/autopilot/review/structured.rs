@@ -147,7 +147,11 @@ Choose the most severe applicable risk class:
 If evidence is insufficient return needs_changes. Report every defect separately in findings even on pass.
 For nonblocking follow-ups use category other and put the comment in observed.
 For correctness or security findings, proposed_checks lists exact Rust test names, never shell commands.
-For a later round inspect the fix first, verify earlier findings, and avoid repeating earlier follow-ups.
+For a later round inspect the new commits first. Check whether they resolve or reopen earlier findings and add new defects.
+Do not repeat an earlier finding unless it remains unresolved or has reopened. Never repeat a recorded follow-up.
+In previously judged code untouched by the new commits, only blocking defects (wrong results, data loss, security holes or crashes) warrant needs_changes.
+Nonblocking findings there must not change the verdict. Put them in category other, outside the reason.
+For a repeated pattern name the pattern and list the other sites.
 Always classify the entire change and report new defects.
 Use [] when clean. All strings must be nonblank. Include at least one reproduction step per finding.
 Return only a JSON object matching this schema:

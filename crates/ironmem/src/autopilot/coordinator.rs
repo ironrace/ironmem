@@ -6,7 +6,10 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::assessment::{self, Assessment, CheckEvidence, ReviewEvidence, SourceIdentity, State};
+use super::assessment::{
+    self, Assessment, CheckEvidence, ReviewBatch, ReviewEvidence, ReviewFailure, SourceIdentity,
+    State,
+};
 use super::budget::ReviewLimits;
 use super::focused::{self, Artifact, Check};
 use super::gh::GhRunner;
@@ -21,8 +24,10 @@ use super::{evidence, gate_config, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
-/// Including the first unavailable Opus attempt. A budget deferral costs no attempt.
-const OPUS_ATTEMPTS: usize = 3;
+/// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
+const ROLE_ATTEMPTS: usize = 3;
+/// Untrusted proposals cannot multiply the whole verification deadline.
+const MAX_PROPOSALS: usize = 5;
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct Settings {
@@ -215,10 +220,7 @@ fn context(
                 ReviewRound::Later {
                     last_judged_head: later.last_judged_head.clone(),
                 },
-                format!(
-                    "Later round\n{}\nFix diff\n{fix}\n",
-                    serde_json::to_string(&later)?
-                ),
+                format!("{}\nFix diff\n{fix}\n", later.structured_context()),
             )
         }
         Err(why) => (ReviewRound::Whole { why }, String::new()),
@@ -273,7 +275,7 @@ fn dispatch(
     prompt: &str,
     limits: ReviewLimits,
     settings: &Settings,
-) -> Result<Option<round::Failure>, MemoryError> {
+) -> Result<round::Outcome, MemoryError> {
     let key = &a.key;
     let mut dirs = vec![];
     let mut keys = vec![];
@@ -300,8 +302,8 @@ fn dispatch(
             api_key: &keys[i],
         })
         .collect::<Vec<_>>();
-    let id = Uuid::new_v4().to_string();
-    let out = round::run_pending(db, &id, &requests, limits, |result| {
+    let batch = claim(db, a)?;
+    let out = round::run_pending(db, &batch, &requests, limits, |result| {
         let r = pending
             .iter()
             .find(|r| r.slot == result.slot)
@@ -317,14 +319,14 @@ fn dispatch(
                     provider: format!("{:?}", result.slot),
                     repo: key.repo.clone(),
                     pr: key.pr,
-                    review_id: id.clone(),
+                    review_id: batch.id.clone(),
                     commit: key.head.clone(),
                 },
                 result: result.clone(),
             },
         )
     })?;
-    Ok(out.failure)
+    Ok(out)
 }
 
 fn verify(
@@ -347,6 +349,14 @@ fn verify(
             file: None,
         };
         if !a.required_checks.iter().any(|c| c.name == *name) && !extra.contains(&check) {
+            if extra.len() >= MAX_PROPOSALS {
+                return assessment::mark_incomplete(
+                    db,
+                    key,
+                    a.round,
+                    vec![format!("reviewer check limit exceeded ({MAX_PROPOSALS})")],
+                );
+            }
             extra.push(check)
         }
     }
@@ -361,6 +371,8 @@ fn verify(
             .unwrap_or(1200)
             .min(settings.verification_timeout_secs),
     );
+    let total = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
+    let started = std::time::Instant::now();
     let carried = replay(db, key, a.round)?;
     let done = assessment::check_results(db, key, a.round)?;
     let mut missing = vec![];
@@ -373,9 +385,14 @@ fn verify(
         if done.iter().any(|c| c.check == check) {
             continue;
         }
+        let Some(remaining) = total.checked_sub(started.elapsed()) else {
+            missing.push("verification deadline exhausted".into());
+            break;
+        };
         let bin = settings.toolchain_bin.as_deref().unwrap_or(Path::new(""));
         let expected = carried.iter().find(|artifact| artifact.check == check);
-        let verification = focused::verify_replay(snapshot, &gate, &check, bin, expected);
+        let verification =
+            focused::verify_replay(snapshot, &gate, &check, bin, expected, remaining);
         assessment::record_check(
             db,
             key,
@@ -389,6 +406,32 @@ fn verify(
     assessment::mark_incomplete(db, key, a.round, missing)
 }
 
+fn claim(db: &Database, a: &Assessment) -> Result<ReviewBatch, MemoryError> {
+    let batch = ReviewBatch {
+        date: super::today_utc(),
+        id: Uuid::new_v4().to_string(),
+    };
+    assessment::claim_batch(db, a, &batch)?;
+    Ok(batch)
+}
+
+// Both entry points hold the issue lock. An abandoned batch can straddle
+// midnight. Never use today's ledger to recover yesterday's reservations.
+fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
+    let Some(batch) = &a.active_batch else {
+        return Ok(a);
+    };
+    let started = super::budget::batch_started(db, &batch.date, &batch.id)?;
+    super::budget::release_unused_reviews(db, &batch.date, &batch.id)?;
+    let missing = if started {
+        vec!["review interrupted".into()]
+    } else {
+        vec![]
+    };
+    assessment::mark_incomplete(db, &a.key, a.round, missing)?;
+    latest(db, &a.key)
+}
+
 fn initialize(
     db: &Database,
     snapshot: &Snapshot,
@@ -399,6 +442,7 @@ fn initialize(
     let previous = assessment::latest(db, &key.repo, key.issue, key.pr)?;
     let mut number = 1;
     if let Some(a) = previous {
+        let a = recover(db, a)?;
         if a.key == *key {
             return Ok(a);
         }
@@ -491,7 +535,7 @@ pub(super) fn run(
     };
     let mut a = initialize(db, snapshot, settings, &prompt)?;
     let mut refusal = None;
-    let mut timed_out = false;
+    let mut dispatched = false;
     let mut hosted = None;
     let mut drawer = None;
     let mut settle = true;
@@ -527,21 +571,12 @@ pub(super) fn run(
         }
         // If a controller died between launch and saving evidence, never
         // infer that an already paid session is safe to launch again.
-        let attempts = a
-            .missing_or_skipped
-            .iter()
-            .filter(|s| s.starts_with("Opus unavailable"))
-            .cloned()
-            .collect::<Vec<_>>();
         if a.missing_or_skipped
             .iter()
             .any(|m| m == "review interrupted")
         {
             break;
         }
-        let mut in_flight = attempts.clone();
-        in_flight.push("review interrupted".into());
-        assessment::mark_incomplete(db, key, a.round, in_flight)?;
         let failure = if settings.reviewer == ReviewerKind::CodexGithub
             && pending.iter().any(|r| r.slot == Slot::Codex)
         {
@@ -551,8 +586,9 @@ pub(super) fn run(
                 assessment::mark_incomplete(db,key,a.round,vec!["Deep requires an independent structured reviewer alongside Opus; hosted Codex cannot supply one".into()])?;
                 break;
             }
-            match hosted_review(db, key, limits)? {
+            match hosted_review(db, &a, limits)? {
                 Ok(result) => {
+                    dispatched = true;
                     assessment::mark_incomplete(
                         db,
                         key,
@@ -565,23 +601,27 @@ pub(super) fn run(
                 Err(reason) => Some(round::Failure::Deferred(reason)),
             }
         } else {
-            dispatch(db, snapshot, &a, &pending, &prompt, limits, settings)?
+            let out = dispatch(db, snapshot, &a, &pending, &prompt, limits, settings)?;
+            dispatched |= !out.evidence.is_empty()
+                || matches!(out.failure, Some(round::Failure::Launched(..)));
+            out.failure
         };
         match failure {
             None => assessment::mark_incomplete(db, key, a.round, vec![])?,
             Some(round::Failure::Deferred(reason)) => {
-                let mut missing = attempts;
-                missing.push(format!("{reason:?}"));
+                let missing = vec![format!("{reason:?}")];
                 assessment::defer(db, key, a.round, missing)?;
                 refusal = Some(reason);
                 settle = false;
                 break;
             }
-            Some(
-                round::Failure::Unavailable(slot, error) | round::Failure::Launched(slot, error),
-            ) => {
-                timed_out = matches!(error, ReviewError::Timeout);
-                let mut missing = attempts;
+            Some(failure) => {
+                let (slot, error, launched) = match failure {
+                    round::Failure::Unavailable(slot, error) => (slot, error, false),
+                    round::Failure::Launched(slot, error) => (slot, error, true),
+                    round::Failure::Deferred(_) => unreachable!(),
+                };
+                let timed_out = matches!(error, ReviewError::Timeout);
                 let detail = match error {
                     ReviewError::Timeout => "timed out",
                     ReviewError::InvalidRequest => "missing API key or invalid request",
@@ -589,9 +629,27 @@ pub(super) fn run(
                     ReviewError::Model => "model identity unverified",
                     _ => "review failed or malformed",
                 };
-                missing.push(format!("{slot:?} unavailable ({detail})"));
-                settle = slot != Slot::Opus || missing.len() >= OPUS_ATTEMPTS;
-                assessment::mark_incomplete(db, key, a.round, missing)?;
+                let attempt = 1 + a.failures.iter().filter(|f| f.slot == slot).count();
+                let status = if launched {
+                    "launched and charged"
+                } else {
+                    "not launched"
+                };
+                let missing = vec![format!(
+                    "{slot:?} unavailable ({detail}, {status}, attempt {attempt}/{ROLE_ATTEMPTS})"
+                )];
+                settle = attempt >= ROLE_ATTEMPTS;
+                assessment::failed_review(
+                    db,
+                    key,
+                    a.round,
+                    missing,
+                    ReviewFailure {
+                        slot,
+                        launched,
+                        timed_out,
+                    },
+                )?;
                 break;
             }
         }
@@ -615,7 +673,10 @@ pub(super) fn run(
     let a = latest(db, key)?;
     let reviews = assessment::review_results(db, key, a.round)?;
     let mut outcome = hosted.unwrap_or_else(|| evidence::aggregate(&reviews, decision));
-    outcome.timed_out |= timed_out;
+    outcome.timed_out |= a
+        .failures
+        .last()
+        .is_some_and(|f| f.timed_out && !reviews.iter().any(|r| r.result.slot == f.slot));
     if !a.missing_or_skipped.is_empty() {
         outcome.reason = Some(a.missing_or_skipped.join("; "));
     }
@@ -639,19 +700,20 @@ pub(super) fn run(
         follow_up_comment: None,
         follow_up_truncated,
         round: Some(round),
+        dispatched: Some(dispatched),
         assessment: Some(a),
     })
 }
 
 fn hosted_review(
     db: &Database,
-    key: &SnapshotKey,
+    a: &Assessment,
     limits: ReviewLimits,
 ) -> Result<Result<ReviewOutcome, review::ReviewRefusal>, MemoryError> {
     use super::budget::{self, ReviewAdmission, ReviewCharge};
     let bin = super::gh::resolve_gh_binary()?;
-    let date = super::today_utc();
-    let id = Uuid::new_v4().to_string();
+    let key = &a.key;
+    let ReviewBatch { date, id } = claim(db, a)?;
     if let ReviewAdmission::Deferred(reason) =
         budget::reserve_reviews(db, &date, &id, &[Slot::Codex], limits)?
     {

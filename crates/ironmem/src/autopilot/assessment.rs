@@ -77,6 +77,22 @@ pub struct CheckEvidence {
     pub verification: Verification,
 }
 
+/// Persisted before admission so recovery can release the exact batch
+/// even after UTC rollover. Started debits must remain charged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBatch {
+    pub date: String,
+    pub id: String,
+}
+
+/// Only launched failures retain a debit. No raw provider output is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFailure {
+    pub slot: Slot,
+    pub launched: bool,
+    pub timed_out: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
     pub version: u32,
@@ -91,6 +107,10 @@ pub struct Assessment {
     pub state: State,
     pub decision: Option<String>,
     pub missing_or_skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<ReviewBatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ReviewFailure>,
     /// Keys point to separately committed records, not copied judgments.
     pub reviews: Vec<String>,
     pub checks: Vec<String>,
@@ -117,6 +137,8 @@ impl Assessment {
             state: State::Incomplete,
             decision: None,
             missing_or_skipped: vec![],
+            active_batch: None,
+            failures: vec![],
             reviews: vec![],
             checks: vec![],
         }
@@ -229,6 +251,8 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.round == 0
         || a.state != State::Incomplete
         || a.decision.is_some()
+        || a.active_batch.is_some()
+        || !a.failures.is_empty()
         || !a.missing_or_skipped.is_empty()
         || !a.reviews.is_empty()
         || !a.checks.is_empty()
@@ -623,6 +647,38 @@ pub(crate) fn settle_project_tx(
         .transpose()
 }
 
+pub(super) fn claim_batch(
+    db: &Database,
+    observed: &Assessment,
+    batch: &ReviewBatch,
+) -> Result<(), MemoryError> {
+    let rk = round_key(&observed.key, observed.round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, &observed.key, observed.round)?;
+        if !mutable(&a)
+            || a.active_batch.is_some()
+            || a.revision != observed.revision
+            || get::<u64>(db, &latest_key(&a.key.repo, a.key.issue, a.key.pr)?)? != Some(a.round)
+        {
+            return Err(invalid("review assessment changed before dispatch"));
+        }
+        a.active_batch = Some(batch.clone());
+        a.state = State::Incomplete;
+        a.missing_or_skipped = vec!["review interrupted".into()];
+        save(tx, &rk, &mut a)
+    })
+}
+
+pub(super) fn failed_review(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    missing: Vec<String>,
+    failure: ReviewFailure,
+) -> Result<(), MemoryError> {
+    set_pending(db, key, round, State::Incomplete, missing, Some(failure))
+}
+
 /// Record why work remains or is deferred without treating the round as judged.
 pub fn mark_incomplete(
     db: &Database,
@@ -630,7 +686,7 @@ pub fn mark_incomplete(
     round: u64,
     missing: Vec<String>,
 ) -> Result<(), MemoryError> {
-    set_pending(db, key, round, State::Incomplete, missing)
+    set_pending(db, key, round, State::Incomplete, missing, None)
 }
 
 pub fn defer(
@@ -642,7 +698,7 @@ pub fn defer(
     if missing.is_empty() {
         return Err(invalid("budget deferral requires a reason"));
     }
-    set_pending(db, key, round, State::DeferredBudget, missing)
+    set_pending(db, key, round, State::DeferredBudget, missing, None)
 }
 
 fn set_pending(
@@ -651,6 +707,7 @@ fn set_pending(
     round: u64,
     state: State,
     missing: Vec<String>,
+    failure: Option<ReviewFailure>,
 ) -> Result<(), MemoryError> {
     let rk = round_key(key, round)?;
     db.with_immediate_transaction(|tx| {
@@ -659,6 +716,8 @@ fn set_pending(
             return Err(invalid("assessment already settled"));
         }
         a.state = state;
+        a.active_batch = None;
+        a.failures.extend(failure);
         a.missing_or_skipped = missing.iter().map(|s| clean(s)).collect();
         save(tx, &rk, &mut a)
     })

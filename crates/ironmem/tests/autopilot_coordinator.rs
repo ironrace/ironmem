@@ -111,7 +111,7 @@ esac
         );
     }
 
-    fn run(&self, advance: bool, args: &[&str]) -> Value {
+    fn command(&self, advance: bool, args: &[&str]) -> std::process::Command {
         let mut cmd = ironmem();
         cmd.arg("autopilot");
         if advance {
@@ -135,18 +135,19 @@ esac
             ])
             .arg(&self.repo);
         }
-        let o = cmd
-            .arg("--db")
+        cmd.arg("--db")
             .arg(&self.db)
-            .arg("--json")
             .args(args)
             .env("PATH", isolated_path(&self.bin))
             .env("FIX", &self.bin)
             .env("ANTHROPIC_API_KEY", "dummy")
             .env("MUSE_API_KEY", "dummy")
-            .env("CODEX_API_KEY", "dummy")
-            .output()
-            .unwrap();
+            .env("CODEX_API_KEY", "dummy");
+        cmd
+    }
+
+    fn run(&self, advance: bool, args: &[&str]) -> Value {
+        let o = self.command(advance, args).arg("--json").output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();
         if advance {
@@ -215,6 +216,11 @@ fn escalation_retries_only_missing_opus_and_preserves_codex() {
     assert_eq!(f.log(), "codex\nclaude\n");
     let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
     assert!(prompt.contains("+updated text") && !prompt.contains("codex independent"));
+    assert!(
+        prompt.contains("must not change the verdict")
+            && prompt.contains("other sites")
+            && prompt.contains("unless it remains unresolved")
+    );
 }
 
 #[test]
@@ -264,6 +270,24 @@ fn reviewer_timeout_is_not_a_pass() {
         &["--reviewer", "claude", "--review-timeout-secs", "1"],
     );
     assert_eq!(v["outcome"]["timed_out"], true);
+    for _ in 1..3 {
+        assert_eq!(f.latest().state, assessment::State::Incomplete);
+        let retry = f.run(
+            false,
+            &["--reviewer", "claude", "--review-timeout-secs", "1"],
+        );
+        assert_eq!(retry["outcome"]["timed_out"], true);
+    }
+    let cached = f.run(
+        false,
+        &["--reviewer", "claude", "--review-timeout-secs", "1"],
+    );
+    assert_eq!(cached["outcome"]["timed_out"], true);
+    assert_eq!(cached["dispatched"], false);
+    assert_eq!(v["dispatched"], true);
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    assert_eq!(stored["failures"][0]["launched"], true);
+    assert_eq!(stored["failures"][0]["timed_out"], true);
     assert_eq!(f.latest().state, assessment::State::Held);
 }
 
@@ -483,4 +507,150 @@ fn policy_rejects_unverified_opus_and_zero_timeouts_even_during_dry_run() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn preflight_failure_names_opus_without_claiming_billed_work() {
+    let f = Fixture::new("billing.rs");
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    let o = f.command(true, &[]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success()
+            && stdout.contains("Opus unavailable")
+            && stdout.contains("not launched"),
+        "{stdout}"
+    );
+    let r = f.run(false, &[]);
+    assert_eq!(r["dispatched"], false);
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    assert_eq!(stored["failures"][0]["launched"], false);
+    assert_eq!(stored["failures"][0]["timed_out"], false);
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn interrupted_deep_recovery_releases_only_the_unused_slot() {
+    use ironmem::autopilot::budget;
+    use std::time::{Duration, Instant};
+    let f = Fixture::new("billing.rs");
+    executable(
+        &f.bin.join("claude"),
+        r#"#!/bin/sh
+echo claude >> "$(dirname "$0")/log"
+exec sleep 4
+"#,
+    );
+    let mut controller = f.command(false, &[]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while f.log().is_empty() {
+        assert!(Instant::now() < deadline && controller.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    controller.kill().unwrap();
+    controller.wait().unwrap();
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    let date = stored["active_batch"]["date"]
+        .as_str()
+        .expect("interrupted review must retain the original UTC date");
+    assert!(stored["active_batch"]["id"].is_string());
+    let ledger = || {
+        budget::get_daily_spend(&f.database(), date)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(ledger().unpriced_review_count, 1);
+    assert_eq!(ledger().total_cost_usd, 2.0);
+    let recovered = f.run(true, &[]);
+    assert_eq!(recovered["dispatched"], false);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(ledger().unpriced_review_count, 0);
+    assert_eq!(ledger().total_cost_usd, 2.0);
+    assert_eq!(f.log(), "claude\n");
+}
+
+#[test]
+fn later_round_quotes_the_five_newest_reasons_and_followups_per_kind() {
+    use ironmem::autopilot::remediate::MAX_FINDINGS_CHARS;
+    let f = Fixture::new("README.md");
+    for i in 0..6 {
+        let outcome = review::ReviewOutcome {
+            process_success: true,
+            verdict: Some(review::ReviewVerdict::NeedsChanges),
+            risk_class: Some(review::RiskClass::Documentation),
+            reason: Some(format!(
+                "finding-{i} {}",
+                "x".repeat(MAX_FINDINGS_CHARS + 20)
+            )),
+            follow_up: Some(format!(
+                "follow-{i} {}",
+                "y".repeat(MAX_FINDINGS_CHARS + 20)
+            )),
+            ..review::ReviewOutcome::did_not_run()
+        };
+        review::record_review(
+            &f.database(),
+            &review::ReviewRecord {
+                issue: IssueRef::new(REPO, 17),
+                pr_number: 42,
+                dispatch_class: "documentation".into(),
+                head_sha: Some(f.base.clone()),
+                base_branch: Some("main".into()),
+                decision: review::decide_merge(false, "documentation", outcome.judgment()),
+                outcome,
+                round: None,
+            },
+        )
+        .unwrap();
+    }
+    let r = f.run(false, &["--reviewer", "claude"]);
+    assert_eq!(r["round"]["kind"], "later");
+    let p = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(!p.contains("finding-0") && !p.contains("follow-0"));
+    for i in 1..6 {
+        assert!(p.contains(&format!("finding-{i}")) && p.contains(&format!("follow-{i}")));
+    }
+    assert!(
+        !p.contains(&"x".repeat(MAX_FINDINGS_CHARS))
+            && !p.contains(&"y".repeat(MAX_FINDINGS_CHARS))
+    );
+    assert_eq!(p.matches("[cut at 1200 characters").count(), 10);
+}
+
+#[test]
+fn a_missing_selected_reviewer_recovers_without_rerunning_opus() {
+    let f = Fixture::new("billing.rs");
+    executable(&f.bin.join("muse"), "#!/bin/sh\nexit 1\n");
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Incomplete);
+    assert_eq!(f.latest().reviews.len(), 1);
+    f.reviewer("muse", "documentation", "pass");
+    f.run(true, &[]);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "claude\nmuse\n");
+}
+
+#[test]
+fn dot_relative_sensitive_paths_still_escalate() {
+    let f = Fixture::new("README.md");
+    f.run(false, &["--sensitive-path", "./README.md"]);
+    assert_eq!(f.latest().tier, ironmem::autopilot::tier::Tier::Deep);
+}
+
+#[test]
+fn too_many_proposed_checks_stop_before_any_test_runs() {
+    let f = Fixture::new("README.md");
+    let names = (0..20).map(|i| format!("test_{i}")).collect::<Vec<_>>();
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"test","findings":[{"location":"x","category":"correctness","expected":"one","observed":"zero","reproduction_steps":["run regression"],"proposed_checks":names}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    f.run(false, &[]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Held);
+    assert!(a.checks.is_empty() && a.missing_or_skipped.join(" ").contains("check limit"));
 }
