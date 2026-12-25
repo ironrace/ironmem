@@ -582,7 +582,8 @@ pub(super) fn run(
         {
             // A hosted verdict cannot attest risk or structured findings.
             // Preserve its separate diagnostic, never synthesize a local vote.
-            if pending.len() != 1 {
+            // An Opus escalation can leave just Codex pending at Deep.
+            if a.tier == Tier::Deep || pending.len() != 1 {
                 assessment::mark_incomplete(db,key,a.round,vec!["Deep requires an independent structured reviewer alongside Opus; hosted Codex cannot supply one".into()])?;
                 break;
             }

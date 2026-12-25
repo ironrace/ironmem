@@ -781,3 +781,39 @@ fn canonical_assessment_uses_gate_approved_for_original_repo_spelling() {
         .unwrap();
     assert_eq!(a.state, assessment::State::Complete);
 }
+
+#[test]
+fn opus_escalation_to_deep_excludes_hosted_codex_before_billing() {
+    use ironmem::autopilot::{budget, tier::Tier};
+
+    let f = Fixture::new("README.md");
+    f.reviewer("claude", "security", "pass");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\"",
+            r#"case "$*" in
+  "api repos/owner/repo/pulls/42") echo hosted >> "$FIX/log"; exit 1;;
+esac
+case "$1 $2""#,
+        ),
+    );
+    let today = || chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let start = today();
+    f.run(
+        false,
+        &["--minimum-tier", "thorough", "--reviewer", "codex-github"],
+    );
+    let a = f.latest();
+    assert_eq!(a.tier, Tier::Deep);
+    assert_eq!(f.log(), "claude\n");
+    assert_eq!(a.state, assessment::State::Held);
+    assert!(a.missing_or_skipped.join(" ").contains("Deep requires"));
+    assert_eq!(a.reviews.len(), 1);
+    for date in [start, today()] {
+        if let Some(entry) = budget::get_daily_spend(&f.database(), &date).unwrap() {
+            assert_eq!(entry.unpriced_review_count, 0);
+        }
+    }
+}
