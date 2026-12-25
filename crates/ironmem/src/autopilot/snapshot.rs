@@ -267,6 +267,53 @@ impl Snapshot {
         )
     }
 
+    /// The reviewer cannot open the checkout. Supplement the complete patch
+    /// with bounded reference excerpts for symbols visible in its hunks.
+    /// Search committed blobs only, using fixed strings and no textconv.
+    pub(super) fn references(&self, patch: &str) -> Result<String, Incomplete> {
+        let declaration=regex::Regex::new(r"\b(?:fn|func|def|function|fun|struct|enum|class|trait|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,99})\b")
+            .expect("static declaration pattern");
+        let mut names = std::collections::BTreeSet::new();
+        for line in patch
+            .lines()
+            .filter(|line| line.starts_with(['+', '-', ' ']) || line.starts_with("@@"))
+        {
+            for capture in declaration.captures_iter(line) {
+                names.insert(capture[1].to_owned());
+                if names.len() == 32 {
+                    break;
+                }
+            }
+            if names.len() == 32 {
+                break;
+            }
+        }
+        if names.is_empty() {
+            return Ok(String::new());
+        }
+        let mut args = vec![
+            "grep",
+            "-I",
+            "--no-color",
+            "--no-textconv",
+            "-F",
+            "-w",
+            "-n",
+            "-C",
+            "3",
+        ];
+        for name in &names {
+            args.extend(["-e", name.as_str()]);
+        }
+        args.extend([self.key.head.as_str(), "--"]);
+        let mut excerpt = git(self.objects.path(), &args)?;
+        if excerpt.len() > 128 * 1024 {
+            excerpt.truncate(excerpt.floor_char_boundary(128 * 1024));
+            excerpt.push_str("\n[reference excerpts truncated]");
+        }
+        Ok(excerpt)
+    }
+
     /// A new object store and refs per invocation. No linked worktree, shared
     /// index, copied repo configuration, remotes or template hooks.
     pub fn checkout(&self) -> Result<Checkout, Incomplete> {

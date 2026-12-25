@@ -401,3 +401,86 @@ fi
         .join("tests/repro.rs")
         .exists());
 }
+
+#[test]
+fn thorough_review_sees_unchanged_callers_and_tests_from_the_reviewed_head() {
+    let f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    fs::write(
+        path.join("lib.rs"),
+        "pub fn calculate_total() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("caller.rs"),
+        "pub fn display() -> u32 { calculate_total() }\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("tests.rs"),
+        "#[test] fn check_sum(){ assert_eq!(calculate_total(), 1); }\n",
+    )
+    .unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "seed callers"]);
+    let mut f = f;
+    f.base = worktree::resolve_commit(&path, "HEAD").unwrap();
+    fs::write(
+        path.join("lib.rs"),
+        "pub fn calculate_total() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    git(&path, &["commit", "-qam", "change"]);
+    f.publish("main");
+    fs::write(path.join("caller.rs"), "dirty worktree content").unwrap();
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(
+        prompt.contains("fn display()") && prompt.contains("fn check_sum()"),
+        "missing caller or test"
+    );
+    assert!(!prompt.contains("dirty worktree content"));
+}
+
+#[test]
+fn gate_is_opt_in_and_a_raised_floor_invalidates_same_head() {
+    let f = Fixture::new("README.md");
+    let r = f.run(false, &[]);
+    assert_eq!(r["decision"]["reason"], "gate_not_green");
+    let r = f.run(false, &["--gate-green"]);
+    assert_eq!(r["decision"]["decision"], "eligible_for_merge");
+    assert_eq!(f.log(), "muse\n");
+    let r = f.run(true, &["--minimum-tier", "thorough"]);
+    assert!(r["outcome"]["verdict"].is_null());
+    assert_eq!(f.latest().tier, ironmem::autopilot::tier::Tier::Thorough);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.log(), "muse\nclaude\n");
+}
+
+#[test]
+fn policy_rejects_unverified_opus_and_zero_timeouts_even_during_dry_run() {
+    for pair in [
+        ["--opus-model", "sonnet"],
+        ["--verification-timeout-secs", "0"],
+        ["--review-timeout-secs", "0"],
+        ["--max-review-budget-usd", "NaN"],
+    ] {
+        let o = ironmem()
+            .args([
+                "autopilot",
+                "advance",
+                "--repo",
+                "owner/repo=.",
+                "--dry-run",
+            ])
+            .args(pair)
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            stderr.contains("unverified Opus") || stderr.contains("finite and positive"),
+            "{stderr}"
+        );
+    }
+}

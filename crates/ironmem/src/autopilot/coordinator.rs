@@ -223,7 +223,13 @@ fn context(
         }
         Err(why) => (ReviewRound::Whole { why }, String::new()),
     };
-    Ok((round, format!("{prior}Full PR diff\n{full}")))
+    let references = snapshot.references(&full).map_err(incomplete)?;
+    Ok((
+        round,
+        format!(
+            "{prior}Full PR diff\n{full}\nCaller and test excerpts at reviewed head\n{references}"
+        ),
+    ))
 }
 
 fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
