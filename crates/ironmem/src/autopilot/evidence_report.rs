@@ -1,0 +1,153 @@
+//! Public projection of an assessment. Keep prompts, paths to private checkouts,
+//! raw output and temporary test source out of reports and GitHub comments.
+use serde::{Deserialize, Serialize};
+use super::assessment::{self, Assessment};
+use super::evidence::{self, Decision, DecisionDetail, HoldReason};
+use super::focused::Outcome;
+use super::merge::MergeHold;
+use super::review::structured::{Finding, Slot};
+use super::review::{ReviewVerdict, RiskClass};
+use super::tier::{Tier, Trigger};
+use crate::db::schema::Database;
+use crate::error::MemoryError;
+
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct Report {
+    pub round: u64,
+    pub tier: Tier,
+    pub reasons: Vec<Trigger>,
+    pub reviewers: Vec<Reviewer>,
+    pub checks: Vec<CheckResult>,
+    pub skipped: Vec<String>,
+    pub decision: String,
+}
+
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct Reviewer {
+    pub slot: Slot,
+    pub requested_model:String,
+    pub actual_model:String,
+    pub reviewed_sha:String,
+    pub verdict:ReviewVerdict,
+    pub risk_class:RiskClass,
+    pub total_cost_usd:Option<f64>,
+    pub findings:Vec<Finding>,
+}
+
+#[derive(Debug,Clone,PartialEq,Serialize,Deserialize)]
+pub struct CheckResult {
+    pub name:String,
+    pub command:Option<String>,
+    pub outcome:Outcome,
+    pub exit_code:Option<i32>,
+    pub reason:String,
+    pub evidence_id:String,
+}
+
+fn clean(s:&str)->String {
+    let scrubbed=super::scrub::scrub_and_bound(s,super::lineage::MAX_LINEAGE_FIELD_CHARS);
+    crate::sanitize::collapse_whitespace_and_control(&scrubbed.text,true)
+}
+
+impl Report {
+    pub(super) fn load(db:&Database,a:&Assessment,selected:Slot,decision:Decision)->Result<(Self,Option<MergeHold>),MemoryError>{
+        let reviews=assessment::review_results(db,&a.key,a.round)?;
+        let checks=assessment::check_results(db,&a.key,a.round)?;
+        let hold=if decision==Decision::Hold {
+            Some(match evidence::decide_detailed(a,selected,&reviews,&checks,&[]) {
+                DecisionDetail::Hold(HoldReason::HumanApproval)=>MergeHold::DeepHumanRequired,
+                DecisionDetail::Hold(HoldReason::Disagreement)=>MergeHold::ReviewersDisagree,
+                DecisionDetail::Hold(HoldReason::Inconclusive)=>MergeHold::VerificationInconclusive,
+                _=>MergeHold::MissingEvidence,
+            })
+        } else {None};
+        let mut reasons=a.reasons.clone();
+        for reason in &mut reasons {
+            reason.rule=clean(&reason.rule);
+            reason.paths=reason.paths.iter().map(|s|clean(s)).collect();
+        }
+        let reviewers=reviews.into_iter().map(|r|{
+            let result=r.result;
+            Reviewer{
+                slot:result.slot,
+                requested_model:clean(&result.requested_model),
+                actual_model:clean(&result.actual_model),
+                reviewed_sha:result.reviewed_sha,
+                verdict:result.judgment.verdict,
+                risk_class:result.judgment.risk_class,
+                total_cost_usd:result.total_cost_usd,
+                // assessment::record_review scrubs all finding fields.
+                findings:result.judgment.findings,
+            }
+        }).collect();
+        let mut skipped:Vec<_>=a.missing_or_skipped.iter().map(|s|clean(s)).collect();
+        for check in &a.required_checks {
+            if !checks.iter().any(|e|e.check==*check){
+                skipped.push(format!("{} was not run",clean(&check.name)));
+            }
+        }
+        let checks=checks.into_iter().zip(&a.checks).map(|(c,id)|{
+            let v=c.verification;
+            let name=clean(&c.check.name);
+            if v.outcome==Outcome::Skipped {skipped.push(format!("{name} {}",clean(&v.reason)));}
+            CheckResult{
+                name,command:v.artifact.map(|a|clean(&a.argv.join(" "))),outcome:v.outcome,
+                exit_code:v.exit_code,reason:clean(&v.reason),evidence_id:id.clone(),
+            }
+        }).collect();
+        Ok((Report{round:a.round,tier:a.tier,reasons,reviewers,checks,skipped,decision:hold.as_ref().map(|h|format!("Hold ({})",h.summary())).unwrap_or_else(||format!("{decision:?}"))},hold))
+    }
+
+    pub fn text(&self)->String {
+        let mut lines=vec![format!("Review round {} · {:?} · {}",self.round,self.tier,self.decision)];
+        for r in &self.reasons { lines.push(format!("  {} {}",r.rule,r.paths.join(", "))); }
+        for r in &self.reviewers {
+            let cost=r.total_cost_usd.map(|n|format!("${n:.4}")).unwrap_or_else(||"unpriced".into());
+            let verdict=match r.verdict {ReviewVerdict::Pass=>"pass",ReviewVerdict::NeedsChanges=>"needs_changes"};
+            lines.push(format!("  {:?} {} (requested {}) {} {} {:?} {}",r.slot,r.actual_model,r.requested_model,r.reviewed_sha,verdict,r.risk_class,cost));
+        }
+        for c in &self.checks {lines.push(format!("  {}",c.summary()));}
+        for s in &self.skipped {lines.push(format!("  Skipped or missing {s}"));}
+        for f in self.reviewers.iter().flat_map(|r|&r.findings){
+            lines.push(format!("  {} ({})",finding(f),clean(&f.proposed_checks.join(", "))));
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn brief(&self,reason:Option<&str>)->Option<String>{
+        use super::remediate::MAX_FINDINGS_CHARS;
+        let mut items=Vec::new();
+        for c in self.checks.iter().filter(|c|c.outcome==Outcome::Reproduced){
+            let details=self.reviewers.iter().flat_map(|r|&r.findings)
+                .filter(|f|f.proposed_checks.contains(&c.name)).map(finding).collect::<Vec<_>>().join("\n");
+            items.push(format!("{}\n{}\nEvidence {}",details,c.summary(),c.evidence_id));
+        }
+        if items.is_empty(){return reason.map(str::to_owned);}
+        let link=format!("See PR assessment round {} for all findings and check artifacts.",self.round);
+        let mut out=String::new();
+        for item in &items {
+            if out.chars().count()+item.chars().count()+link.chars().count()+1>MAX_FINDINGS_CHARS {
+                if out.is_empty() {
+                    let id=item.lines().last().unwrap_or_default();
+                    out.push_str(&format!("{id}\n"));
+                }
+                out.push_str(&link);
+                return Some(out);
+            }
+            out.push_str(item);
+            out.push('\n');
+        }
+        if let Some(reason)=reason.filter(|s|out.chars().count()+s.chars().count()<=MAX_FINDINGS_CHARS){out.push_str(reason);}
+        Some(out)
+    }
+}
+
+fn finding(f:&Finding)->String {
+    format!("{} expected {}, observed {}",clean(&f.location),clean(&f.expected),clean(&f.observed))
+}
+impl CheckResult {
+    fn summary(&self)->String{
+        let status=self.exit_code.map(|n|format!(" (exit {n})")).unwrap_or_default();
+        format!("{} — {:?}{status} {}",self.command.as_ref().unwrap_or(&self.name),self.outcome,self.reason)
+    }
+}

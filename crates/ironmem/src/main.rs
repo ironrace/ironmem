@@ -520,7 +520,7 @@ enum AutopilotCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Execute the merge decision for a reviewed PR (build-ladder rung 6)
+    /// Recheck live PR evidence and merge guards. Deep requires a human merge on GitHub.
     Merge {
         /// Path to the database
         #[arg(long)]
@@ -532,8 +532,15 @@ enum AutopilotCmd {
         /// Pull request number to merge
         #[arg(long)]
         pr: u64,
-        /// Directory `gh` runs in. Only affects `gh`'s own configuration
-        /// resolution — every command names --repo explicitly.
+        /// Reviewer used by review or advance. Repeat the same policy options.
+        #[arg(long,default_value="muse")]
+        reviewer:String,
+        /// Selected reviewer model used during review.
+        #[arg(long)]
+        model:Option<String>,
+        #[command(flatten)]
+        settings:ironmem::autopilot::coordinator::Settings,
+        /// Checkout containing the live PR base and head commits for evidence validation.
         #[arg(long, default_value = ".")]
         path: String,
         /// Assert the repo's gate is green **right now**.
@@ -1387,6 +1394,7 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
                 println!("    {line}");
             }
         }
+        if let Some(report)=step.merge.as_ref().and_then(|m|m.evidence.as_ref()).or_else(||step.review.as_ref().and_then(|r|r.evidence.as_ref())) {println!("{}",report.text());}
         match &step.remediation {
             None => {}
             Some(ArmOutcome::Armed {
@@ -2515,7 +2523,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 Ok(())
             }
             AutopilotCmd::Merge {
-                db,
+                reviewer,model,mut settings,db,
                 repo,
                 issue,
                 pr,
@@ -2535,7 +2543,10 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 let issue_ref = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_migrated_db(db)?;
                 let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
-                let exec = ironmem::autopilot::merge::execute_merge(
+                settings.reviewer=parse_reviewer(&reviewer)?;
+                settings.model=model;
+                settings.validate()?;
+                let exec = ironmem::autopilot::merge::standalone(
                     &database,
                     &mut gh,
                     &ironmem::autopilot::merge::MergeRequest {
@@ -2546,13 +2557,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                         delete_branch,
                         dry_run,
                         round_limit: None,
-                    },
+                    },std::path::Path::new(&path),&settings,
                 )?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&exec)?);
                 } else {
                     println!("Issue {} PR #{}", exec.issue.canonical(), exec.pr_number);
+                    if let Some(report)=&exec.evidence{println!("{}",report.text());}
                     match &exec.outcome {
                         ironmem::autopilot::merge::MergeOutcome::Merged { strategy, head_sha } => {
                             println!("  MERGED ({} of {head_sha})", strategy.as_str());
@@ -4027,7 +4039,7 @@ mod tests {
         blocked: bool,
     ) -> ironmem::autopilot::merge::MergeExecution {
         ironmem::autopilot::merge::MergeExecution {
-            issue: ironmem::autopilot::IssueRef::new("owner/repo", 7),
+            evidence:None,            issue: ironmem::autopilot::IssueRef::new("owner/repo", 7),
             pr_number: 9,
             outcome,
             snapshot: None,

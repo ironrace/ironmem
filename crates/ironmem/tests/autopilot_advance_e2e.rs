@@ -18,7 +18,13 @@ use ironmem::autopilot::gh::{GhCli, MergeStrategy};
 use ironmem::autopilot::lead::RepoTarget;
 use ironmem::autopilot::lineage::{self, AttemptOutcome, IssueStatus};
 use ironmem::autopilot::merge::MergeOutcome;
-use ironmem::autopilot::review::MuseReviewer;
+use ironmem::autopilot::coordinator::Settings;
+
+#[derive(clap::Parser)]
+struct ReviewOptions {
+    #[command(flatten)]
+    settings: Settings,
+}
 use ironmem::autopilot::worktree::{self, WorktreeRemoval};
 use ironmem::autopilot::{dispatch_state, gate_config, DispatchState, IssueRef};
 use ironmem::db::schema::Database;
@@ -89,6 +95,7 @@ fn the_loop_closes_end_to_end() {
         r#"#!/bin/bash
 echo "gh $*" >> "$AP_LOG"
 case "$1 $2" in
+  "api graphql") cat "$AP_FIXTURES/snapshot.json"; exit 0 ;;
   "issue list") cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
   # `--state open` and `--state all` are two different questions, and the
   # whole PR-opening guard turns on telling them apart.
@@ -135,8 +142,10 @@ exit 0
         &stubs,
         "muse",
         r#"#!/bin/bash
-echo "muse $*" >> "$AP_LOG"
-verdict='{\"verdict\":\"pass\",\"risk_class\":\"documentation\",\"reason\":\"stubbed reviewer\"}'
+dir=$(dirname "$0")/..
+AP_FIXTURES="$dir/fixtures"
+echo "muse $*" >> "$dir/calls.log"
+verdict='{\"verdict\":\"pass\",\"risk_class\":\"documentation\",\"reason\":\"stubbed reviewer\",\"findings\":[]}'
 printf '{"record_type":"event","payload_type":"run.terminal.completed","payload":{"kind":"run_terminal","terminal":"completed","text":"%s","reason":null}}\n' "$verdict"
 exit 0
 "#,
@@ -147,6 +156,7 @@ exit 0
         "PATH",
         format!("{}:{original_path}", stubs.to_string_lossy()),
     );
+    std::env::set_var("MUSE_API_KEY","fixture-key");
     std::env::set_var("AP_LOG", &log);
     std::env::set_var("AP_FIXTURES", &fixtures);
 
@@ -174,10 +184,15 @@ exit 0
     std::fs::write(checkout.join("README.md"), "seed\n").unwrap();
     git(&checkout, &["add", "README.md"]);
     git(&checkout, &["commit", "-qm", "seed"]);
+    let base=worktree::resolve_commit(&checkout,"HEAD").unwrap();
     let wt = worktree::ensure_worktree(&checkout, &worktree_root, &issue(), "HEAD").unwrap();
+    std::fs::write(wt.path.join("README.md"), "new text\n").unwrap();
+    git(&wt.path,&["commit","-qam","update documentation"]);
     let head_sha = worktree::resolve_commit(&wt.path, "HEAD").expect("a real commit");
 
     let write_fixtures = |labels: &str, pr_list: &str, head: &str| {
+        let snapshot=serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"baseRefName":"main","headRefOid":head,"baseRef":{"target":{"oid":base}}}}}});
+        std::fs::write(fixtures.join("snapshot.json"),snapshot.to_string()).unwrap();
         std::fs::write(
             fixtures.join("issue_list.json"),
             format!(
@@ -246,7 +261,7 @@ exit 0
     };
     let run = |merge: bool, dry_run: bool| {
         let mut gh = GhCli::resolve(&checkout).unwrap();
-        let mut reviewer = MuseReviewer::resolve(None).unwrap();
+        let mut reviewer = <ReviewOptions as clap::Parser>::parse_from(["test"]).settings;
         advance_pass(&db, &mut gh, &mut reviewer, &base_config(merge, dry_run)).unwrap()
     };
     // Every logged `gh` invocation whose line starts with `prefix`.
@@ -440,7 +455,7 @@ exit 0
     );
     // The real argv, asserted rather than assumed.
     assert!(
-        calls.contains("muse exec --json --approval-mode never --disable-write --sandbox-network restricted --no-session-log"),
+        calls.contains("muse exec --preset empty --json --api-key-stdin --approval-mode never --disable-write --disable-shell --disable-web-tools --disable-reminders --no-foreign-personal-context --disable-request-user-input --sandbox-network restricted --no-session-log"),
         "{calls}"
     );
     assert!(

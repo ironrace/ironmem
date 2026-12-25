@@ -22,7 +22,13 @@ use ironmem::autopilot::gh::{GhCli, MergeStrategy};
 use ironmem::autopilot::lead::RepoTarget;
 use ironmem::autopilot::merge::MergeOutcome;
 use ironmem::autopilot::remediate::{self, ArmOutcome};
-use ironmem::autopilot::review::MuseReviewer;
+use ironmem::autopilot::coordinator::Settings;
+
+#[derive(clap::Parser)]
+struct ReviewOptions {
+    #[command(flatten)]
+    settings: Settings,
+}
 use ironmem::autopilot::run::{run_issue, ClaudeDispatcher, IssueBrief, RunConfig, TerminalReason};
 use ironmem::autopilot::worktree;
 use ironmem::autopilot::{gate_config, IssueRef};
@@ -95,6 +101,7 @@ fn the_red_path_closes_end_to_end() {
         r#"#!/bin/bash
 echo "gh $*" >> "$AP_LOG"
 case "$1 $2" in
+  "api graphql") cat "$AP_FIXTURES/snapshot.json"; exit 0 ;;
   "issue list") cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
   "pr list")    cat "$AP_FIXTURES/pr_list.json"; exit 0 ;;
   "pr view")    cat "$AP_FIXTURES/pr_view.json"; exit 0 ;;
@@ -114,7 +121,7 @@ exit 0
     );
 
     // The reviewer's verdict comes from a fixture file, so the same real
-    // `MuseReviewer` can say NEEDS CHANGES on one pass and PASS on the next.
+    // structured Muse runner can say NEEDS CHANGES on one pass and PASS on the next.
     // `muse exec --json` carries the final message in the run's terminal
     // event, so the fixture is escaped into that event's `text` — the same
     // JSONL line shape `parse_muse_terminal` reads off a real 1.3.0 stream.
@@ -122,7 +129,9 @@ exit 0
         &stubs,
         "muse",
         r#"#!/bin/bash
-echo "muse $*" >> "$AP_LOG"
+dir=$(dirname "$0")/..
+AP_FIXTURES="$dir/fixtures"
+echo "muse $*" >> "$dir/calls.log"
 verdict=$(sed 's/"/\\"/g' "$AP_FIXTURES/verdict.json" | tr -d '\n')
 printf '{"record_type":"event","payload_type":"run.terminal.completed","payload":{"kind":"run_terminal","terminal":"completed","text":"%s","reason":null}}\n' "$verdict"
 exit 0
@@ -157,8 +166,8 @@ for a in "$@"; do
   prev="$a"
 done
 if [ -n "$dispatch" ] && [ -f "$AP_FIXTURES/ic_should_commit" ]; then
-  echo "fix $(date +%s%N)" >> fix.txt
-  git add fix.txt || exit 1
+  echo "fix $(date +%s%N)" >> README.md
+  git add README.md || exit 1
   git -c user.email=ic@example.com -c user.name=IC commit -qm "address review findings" || exit 1
 fi
 printf '{"total_cost_usd":0.0,"num_turns":2,"duration_ms":5,"is_error":false,"session_id":"11111111-2222-3333-4444-555555555555","structured_output":{"verdict":"met"}}'
@@ -171,6 +180,7 @@ exit 0
         "PATH",
         format!("{}:{original_path}", stubs.to_string_lossy()),
     );
+    std::env::set_var("MUSE_API_KEY","fixture-key");
     std::env::set_var("AP_LOG", &log);
     std::env::set_var("AP_FIXTURES", &fixtures);
 
@@ -204,7 +214,10 @@ exit 0
     std::fs::write(checkout.join("README.md"), "seed\n").unwrap();
     git(&checkout, &["add", "README.md"]);
     git(&checkout, &["commit", "-qm", "seed"]);
+    let base=worktree::resolve_commit(&checkout,"HEAD").unwrap();
     let wt = worktree::ensure_worktree(&checkout, &worktree_root, &issue(), "HEAD").unwrap();
+    std::fs::write(wt.path.join("README.md"), "new text\n").unwrap();
+    git(&wt.path,&["commit","-qam","update documentation"]);
 
     let db_path = root.path().join("mem.sqlite3");
     let db = Database::open(&db_path).unwrap();
@@ -214,6 +227,8 @@ exit 0
 
     let head = || worktree::resolve_commit(&wt.path, "HEAD").expect("a real commit");
     let write_fixtures = |head_sha: &str| {
+        let snapshot=serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"baseRefName":"main","headRefOid":head_sha,"baseRef":{"target":{"oid":base}}}}}});
+        std::fs::write(fixtures.join("snapshot.json"),snapshot.to_string()).unwrap();
         std::fs::write(
             fixtures.join("issue_list.json"),
             r#"[{"number":7,"title":"t","body":"b","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]"#,
@@ -240,7 +255,7 @@ exit 0
         std::fs::write(
             fixtures.join("verdict.json"),
             format!(
-                r#"{{"verdict":"{verdict}","risk_class":"documentation","reason":"{reason}"}}"#
+                r#"{{"verdict":"{verdict}","risk_class":"documentation","reason":"{reason}","findings":[]}}"#
             ),
         )
         .unwrap();
@@ -272,7 +287,7 @@ exit 0
     };
     let advance = |remediate: bool| {
         let mut gh = GhCli::resolve(&checkout).unwrap();
-        let mut reviewer = MuseReviewer::resolve(None).unwrap();
+        let mut reviewer = <ReviewOptions as clap::Parser>::parse_from(["test"]).settings;
         advance_pass(&db, &mut gh, &mut reviewer, &advance_config(remediate)).unwrap()
     };
     let dispatch_ic = || {
@@ -394,7 +409,7 @@ commit having moved"
     // ── nothing was ever paid for ───────────────────────────────────────
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(
-        calls.contains("muse exec --json --approval-mode never --disable-write --sandbox-network restricted --no-session-log"),
+        calls.contains("muse exec --preset empty --json --api-key-stdin --approval-mode never --disable-write --disable-shell --disable-web-tools --disable-reminders --no-foreign-personal-context --disable-request-user-input --sandbox-network restricted --no-session-log"),
         "the real reviewer argv ran"
     );
     assert!(
