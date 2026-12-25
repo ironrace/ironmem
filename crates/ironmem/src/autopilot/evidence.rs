@@ -116,7 +116,7 @@ fn decide_inner(
                     .filter(|other| other.request == r.request)
                     .count()
                     == 1
-                && r.source.repo == a.key.repo
+                && r.source.repo.eq_ignore_ascii_case(&a.key.repo)
                 && r.source.pr == a.key.pr
                 && r.source.commit == a.key.head
                 && !r.source.provider.is_empty()
@@ -227,7 +227,10 @@ pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>,
                         .artifact
                         .as_ref()
                         .ok_or(ReplayError::MissingArtifact)?;
-                    for p in pending.iter_mut().filter(|p| p.check == evidence.check) {
+                    for p in pending
+                        .iter_mut()
+                        .filter(|p| p.check == evidence.check && p.artifact == *artifact)
+                    {
                         p.unresolved = true;
                     }
                     if !pending.iter().any(|p| {
@@ -909,9 +912,9 @@ mod tests {
                             for evidence in
                                 [Decision::Hold, Decision::Remediate, Decision::Satisfied]
                             {
-                                assert!(
-                                    !eligible_to_merge(gate, dispatch, judgment, evidence)
-                                        || old.is_eligible()
+                                assert_eq!(
+                                    eligible_to_merge(gate, dispatch, judgment, evidence),
+                                    evidence == Decision::Satisfied && old.is_eligible()
                                 );
                             }
                         }
@@ -1100,6 +1103,24 @@ mod tests {
             remediate::consecutive_needs_changes(&rows, &issue.canonical(), 2, None).len(),
             3
         );
+        assert_eq!(
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue,
+                    pr_number: 2,
+                    head_sha: "h3",
+                    findings: None,
+                    attempt_cap: 5,
+                    max_review_rounds: 3,
+                }
+            )
+            .unwrap(),
+            remediate::ArmOutcome::RoundLimitReached {
+                rounds: 3,
+                limit: 3
+            }
+        );
     }
 
     #[test]
@@ -1268,5 +1289,204 @@ mod tests {
             decide(&a, Slot::Codex, &[r], &[c], &carried),
             Decision::Satisfied
         );
+    }
+
+    #[test]
+    fn reproduction_reopens_only_matching_command_artifact() {
+        let (_, _, mut a_fail) = fixture();
+        a_fail.verification.key.head = "h1".into();
+        a_fail.verification.outcome = Outcome::Reproduced;
+        let mut a_pass = a_fail.clone();
+        a_pass.verification.key.head = "h2".into();
+        a_pass.verification.outcome = Outcome::NotReproduced;
+        let mut b_fail = a_fail.clone();
+        b_fail.verification.key.head = "h3".into();
+        b_fail
+            .verification
+            .artifact
+            .as_mut()
+            .unwrap()
+            .argv
+            .push("--workspace".into());
+        let mut b_pass = b_fail.clone();
+        b_pass.verification.key.head = "h4".into();
+        b_pass.verification.outcome = Outcome::NotReproduced;
+        let history =
+            replay_requirements(&[vec![a_fail], vec![a_pass], vec![b_fail], vec![b_pass]]).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|item| !item.unresolved));
+    }
+
+    #[test]
+    fn mixed_case_repo_uses_same_assessment_history() {
+        use crate::autopilot::{assessment, focused::Outcome};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("case.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (mut first, mut r, mut c) = fixture();
+        first.key.repo = "O/R".into();
+        r.key = first.key.clone();
+        r.source.repo = first.key.repo.clone();
+        c.verification.key = first.key.clone();
+        c.verification.outcome = Outcome::Reproduced;
+        assessment::create(&db, &first).unwrap();
+        assessment::record_review(&db, &first.key, 1, &r).unwrap();
+        assessment::record_check(&db, &first.key, 1, &c).unwrap();
+        let latest = assessment::latest(&db, "o/r", 1, 2).unwrap().unwrap();
+        assessment::settle(
+            &db,
+            &latest,
+            assessment::State::Complete,
+            "needs_changes".into(),
+        )
+        .unwrap();
+        let (mut second, mut review, _) = fixture();
+        second.round = 2;
+        second.key.head = "fixed".into();
+        second.required_checks.clear();
+        review.key = second.key.clone();
+        review.source.commit = second.key.head.clone();
+        review.source.review_id = "2".into();
+        review.result.reviewed_sha = second.key.head.clone();
+        review.result.judgment.findings.clear();
+        assessment::create(&db, &second).unwrap();
+        assessment::record_review(&db, &second.key, 2, &review).unwrap();
+        let latest = assessment::latest(&db, "O/r", 1, 2).unwrap().unwrap();
+        assessment::settle(&db, &latest, assessment::State::Complete, "pass".into()).unwrap();
+        assert_eq!(
+            decide_stored(&db, &second.key, Slot::Codex).unwrap(),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn legacy_noncanonical_assessment_cannot_be_silently_ignored() {
+        use crate::autopilot::assessment;
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("legacy.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (mut old, _, _) = fixture();
+        old.key.repo = "O/R".into();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&("O/R", 1u64, 2u64, 1u64)).unwrap())
+        );
+        super::super::write_current(
+            &db,
+            &format!("assessment:v1:round:{digest}"),
+            &serde_json::to_string(&old).unwrap(),
+        )
+        .unwrap();
+        assert!(assessment::latest(&db, "o/r", 1, 2).is_err());
+        assert!(assessment::create(&db, &fixture().0).is_err());
+    }
+
+    #[test]
+    fn projection_hold_pass_and_stale_revision_are_atomic() {
+        use crate::autopilot::{assessment, review, IssueRef};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("projection.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (mut a, mut r, c) = fixture();
+        assessment::create(&db, &a).unwrap();
+        assert_eq!(
+            settle_and_project(&db, &a, Slot::Codex, "logic").unwrap(),
+            Decision::Hold
+        );
+        let issue = IssueRef::new("o/r", 1);
+        assert!(review::reviews_for_issue(&db, &issue).unwrap().is_empty());
+        a.round = 2;
+        a.key.head = "h2".into();
+        r.key = a.key.clone();
+        r.source.commit = a.key.head.clone();
+        r.result.reviewed_sha = a.key.head.clone();
+        let mut c = c;
+        c.verification.key = a.key.clone();
+        assessment::create(&db, &a).unwrap();
+        assessment::record_review(&db, &a.key, 2, &r).unwrap();
+        assessment::record_check(&db, &a.key, 2, &c).unwrap();
+        assert!(settle_and_project(&db, &a, Slot::Codex, "logic").is_err());
+        assert!(review::reviews_for_issue(&db, &issue).unwrap().is_empty());
+        let latest = assessment::latest(&db, "o/r", 1, 2).unwrap().unwrap();
+        assert_eq!(
+            settle_and_project(&db, &latest, Slot::Codex, "logic").unwrap(),
+            Decision::Satisfied
+        );
+        let rows = review::reviews_for_issue(&db, &issue).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].verdict, Some(ReviewVerdict::Pass));
+    }
+
+    #[test]
+    fn earlier_pending_or_unreplayable_round_holds_later_needs_changes() {
+        use crate::autopilot::{assessment, review::ReviewVerdict};
+        for mode in ["incomplete", "deferred", "missing_artifact"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::db::schema::Database::open(&dir.path().join("history.sqlite")).unwrap();
+            db.migrate().unwrap();
+            let (first, r, mut c) = fixture();
+            assessment::create(&db, &first).unwrap();
+            if mode == "deferred" {
+                assessment::defer(&db, &first.key, 1, vec!["budget".into()]).unwrap();
+            }
+            if mode == "missing_artifact" {
+                c.verification.outcome = Outcome::Reproduced;
+                c.verification.artifact = None;
+                assessment::record_review(&db, &first.key, 1, &r).unwrap();
+                assessment::record_check(&db, &first.key, 1, &c).unwrap();
+                let latest = assessment::latest(&db, "o/r", 1, 2).unwrap().unwrap();
+                assessment::settle(
+                    &db,
+                    &latest,
+                    assessment::State::Complete,
+                    "needs_changes".into(),
+                )
+                .unwrap();
+            }
+            let (mut next, mut review, mut check) = fixture();
+            next.round = 2;
+            next.key.head = "next".into();
+            review.key = next.key.clone();
+            review.source.commit = next.key.head.clone();
+            review.source.review_id = "new".into();
+            review.result.reviewed_sha = next.key.head.clone();
+            review.result.judgment.verdict = ReviewVerdict::NeedsChanges;
+            check.verification.key = next.key.clone();
+            assessment::create(&db, &next).unwrap();
+            assessment::record_review(&db, &next.key, 2, &review).unwrap();
+            assessment::record_check(&db, &next.key, 2, &check).unwrap();
+            let latest = assessment::latest(&db, "o/r", 1, 2).unwrap().unwrap();
+            assessment::settle(
+                &db,
+                &latest,
+                assessment::State::Complete,
+                "needs_changes".into(),
+            )
+            .unwrap();
+            assert_eq!(
+                decide_stored(&db, &next.key, Slot::Codex).unwrap(),
+                Decision::Hold,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_source_claim_is_case_insensitive() {
+        use crate::autopilot::assessment;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::schema::Database::open(&dir.path().join("claim.sqlite")).unwrap();
+        db.migrate().unwrap();
+        let (mut first, mut r, _) = fixture();
+        first.key.repo = "O/R".into();
+        r.key = first.key.clone();
+        r.source.repo = "O/R".into();
+        assessment::create(&db, &first).unwrap();
+        assessment::record_review(&db, &first.key, 1, &r).unwrap();
+        let (mut second, duplicate, _) = fixture();
+        second.round = 2;
+        assessment::create(&db, &second).unwrap();
+        assert!(assessment::record_review(&db, &second.key, 2, &duplicate).is_err());
     }
 }

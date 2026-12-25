@@ -122,7 +122,10 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         exit_code: None,
         artifact: None,
     };
-    if !cfg!(unix) || gate.repo != result.key.repo || gate.state != GateConfigState::Approved {
+    if !cfg!(unix)
+        || !gate.repo.eq_ignore_ascii_case(&result.key.repo)
+        || gate.state != GateConfigState::Approved
+    {
         return result;
     }
     let workspace = gate
