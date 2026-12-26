@@ -78,12 +78,15 @@ fn scan_with_hidden(
     if visited >= limits.max_entries || start.elapsed() >= limits.max_time {
         return result;
     }
-    let (global, error) = if hidden {
-        (Gitignore::empty(), None)
+    let global = if hidden {
+        Gitignore::empty()
     } else {
-        Gitignore::global()
+        let Some(global) = global_rules(ignore::gitignore::gitconfig_excludes_path()) else {
+            return result;
+        };
+        global
     };
-    let mut clean = error.is_none();
+    let mut clean = true;
     let mut rules = Vec::new();
     if !hidden {
         for parent in root
@@ -97,14 +100,20 @@ fn scan_with_hidden(
             if start.elapsed() >= limits.max_time {
                 return result;
             }
-            rules.push(Rules::load(root, parent, hidden, &mut clean));
+            let Some(layer) = Rules::load(root, parent, hidden) else {
+                return result;
+            };
+            rules.push(layer);
         }
     }
     let Ok(entries) = root.as_path().read_dir() else {
         return result;
     };
     let mut stack = vec![entries];
-    rules.push(Rules::load(root, root.as_path(), hidden, &mut clean));
+    let Some(layer) = Rules::load(root, root.as_path(), hidden) else {
+        return result;
+    };
+    rules.push(layer);
     while visited < limits.max_entries && start.elapsed() < limits.max_time {
         let Some(entries) = stack.last_mut() else {
             result.complete = clean;
@@ -132,9 +141,13 @@ fn scan_with_hidden(
             continue;
         }
         if kind.is_dir() {
+            let Some(layer) = Rules::load(root, &path, hidden) else {
+                clean = false;
+                continue;
+            };
             match path.read_dir() {
                 Ok(entries) => {
-                    rules.push(Rules::load(root, &path, hidden, &mut clean));
+                    rules.push(layer);
                     stack.push(entries);
                 }
                 Err(_) => clean = false,
@@ -151,6 +164,33 @@ fn scan_with_hidden(
     result
 }
 
+// Gitignore::global discards I/O errors. Keep its pattern base and
+// configuration lookup, but distinguish absent rules from unreadable ones.
+fn global_rules(path: Option<PathBuf>) -> Option<Gitignore> {
+    let Some(path) = path else {
+        return Some(Gitignore::empty());
+    };
+    load_rules(&std::env::current_dir().ok()?, path, None)
+}
+
+fn load_rules(dir: &Path, path: PathBuf, root: Option<&MiningRoot>) -> Option<Gitignore> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Gitignore::empty()),
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    let source = match root {
+        Some(root) => rule_file(root, &path)?,
+        None if path.is_file() => path,
+        None => return None,
+    };
+    let mut builder = GitignoreBuilder::new(dir);
+    if builder.add(source).is_some() {
+        return None;
+    }
+    builder.build().ok()
+}
+
 // Match candidate_walk's standard_filters(!hidden), git_ignore(true) and
 // git_exclude(true). Within each rule type the closest directory wins.
 struct Rules {
@@ -161,50 +201,42 @@ struct Rules {
 }
 
 impl Rules {
-    fn load(root: &MiningRoot, dir: &Path, hidden: bool, clean: &mut bool) -> Self {
+    // A missing optional file means no rules. If a rule source exists but
+    // cannot be trusted or parsed, no descendant is safe to select.
+    fn load(root: &MiningRoot, dir: &Path, hidden: bool) -> Option<Self> {
         let git = dir.join(".git");
-        let repo = git.exists() || dir.join(".jj").exists();
-        let exclude_path = if git.is_file() {
-            match git_layout(root, &git) {
-                Some(GitLayout::Worktree(exclude)) => Some(exclude),
-                Some(GitLayout::Submodule) => None,
-                None => {
-                    *clean = false;
-                    None
-                }
+        let git_present = match git.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+            Ok(_) => true,
+        };
+        let repo = git_present || dir.join(".jj").try_exists().ok()?;
+        let exclude_path = if !git_present {
+            None
+        } else if git.metadata().ok()?.is_file() {
+            match git_layout(root, &git)? {
+                GitLayout::Worktree(exclude) => Some(exclude),
+                GitLayout::Submodule => None,
             }
         } else {
             Some(git.join("info/exclude"))
         };
-        let mut load = |path: PathBuf| {
-            if !path.is_file() && !path.is_symlink() {
-                return Gitignore::empty();
-            }
-            let Some(path) = rule_file(root, &path) else {
-                *clean = false;
-                return Gitignore::empty();
-            };
-            let mut builder = GitignoreBuilder::new(dir);
-            if builder.add(path).is_some() {
-                *clean = false;
-            }
-            builder.build().unwrap_or_else(|_| {
-                *clean = false;
-                Gitignore::empty()
-            })
-        };
+        let load = |path| load_rules(dir, path, Some(root));
         let ignore = if hidden {
             Gitignore::empty()
         } else {
-            load(dir.join(".ignore"))
+            load(dir.join(".ignore"))?
         };
-        let exclude = exclude_path.map(&mut load).unwrap_or_else(Gitignore::empty);
-        Self {
+        let exclude = match exclude_path {
+            Some(path) => load(path)?,
+            None => Gitignore::empty(),
+        };
+        Some(Self {
             repo,
             ignore,
-            git: load(dir.join(".gitignore")),
+            git: load(dir.join(".gitignore"))?,
             exclude,
-        }
+        })
     }
 }
 
@@ -470,14 +502,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn outside_ignore_link_cannot_hide_workspace_files() {
+    fn missing_global_rules_are_optional_but_broken_links_are_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rules = tmp.path().join("ignore");
+        assert!(global_rules(Some(rules.clone())).is_some());
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &rules).unwrap();
+        assert!(global_rules(Some(rules)).is_none());
+    }
+
+    #[test]
+    fn unreadable_nested_rules_skip_only_the_affected_tree() {
+        let (_tmp, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("private/nested")).unwrap();
+        fs::write(dir.join("private/nested/data.md"), "private").unwrap();
+        fs::write(dir.join("private/.gitignore"), [0xff]).unwrap();
+        let sibling = dir.join("public.md");
+        fs::write(&sibling, "public").unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert!(!result.complete);
+        assert_eq!(
+            result.listed,
+            HashSet::from([sibling.display().to_string()])
+        );
+        assert_eq!(result.changed.len(), 1);
+        assert_eq!(result.changed[0].path, sibling);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_ignore_link_blocks_workspace_scan() {
         let (tmp, root) = fixture();
         let outside = tmp.path().join("rules");
         fs::write(&outside, "*.rs\n").unwrap();
         std::os::unix::fs::symlink(outside, root.as_path().join(".ignore")).unwrap();
         fs::write(root.as_path().join("lib.rs"), "test").unwrap();
         let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
-        assert_eq!(result.changed.len(), 1);
+        assert!(result.changed.is_empty());
         assert!(!result.complete);
     }
 
@@ -506,7 +568,7 @@ mod tests {
         let blocked = || {
             let result = run();
             assert!(!result.complete);
-            assert_eq!(result.changed.len(), 1);
+            assert!(result.changed.is_empty());
         };
         for path in [&commondir, &exclude] {
             let redirected = tmp.path().join("outside");
