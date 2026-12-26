@@ -580,3 +580,147 @@ fn an_unusable_database_skips_the_mined_row_check() {
         "{stdout}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn background_mining_reports_store_results_and_stalled_requests() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let db = temp.path().join("memory.sqlite3");
+    fs::create_dir_all(&home).unwrap();
+    init_db(&home, &db);
+    let program = fake_program(temp.path());
+    let command = format!("{program} hook stop; IRONMEM_HOOK_MINING=yes {program} hook stop");
+    write_claude_settings(&home, hooks_doc(&[("Stop", &command)]));
+    let check = |status: &str| {
+        let out = doctor_command(&home, &db)
+            .env_remove("IRONMEM_MCP_MODE")
+            .env_remove("IRONMEM_HOOK_MINING")
+            .env("IRONMEM_EMBED_MODE", "noop")
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let line = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "hook_mining")
+            .unwrap();
+        assert_eq!(line["status"], status, "{line}");
+        line.clone()
+    };
+    let state = home.join(".ironrace-memory/hook_state");
+    check("info");
+    assert!(!state.join("mine_queue").exists());
+    assert!(!state.join("mine_status").exists());
+    let key = |path: &Path| {
+        format!(
+            "{:x}",
+            Sha256::digest(path.canonicalize().unwrap().to_string_lossy().as_bytes())
+        )[..16]
+            .to_owned()
+    };
+    let results = state.join("mine_status").join(key(&db));
+    let queue = state.join("mine_queue").join(key(&db));
+    fs::create_dir_all(&results).unwrap();
+    fs::create_dir_all(&queue).unwrap();
+    let root = home.join("workspace");
+    fs::create_dir(&root).unwrap();
+    let request = queue.join(format!("{}.json", key(&root)));
+    fs::write(&request, serde_json::to_vec(&root).unwrap()).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(960);
+    fs::File::options()
+        .write(true)
+        .open(&request)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let stalled = check("warn");
+    assert!(stalled["hint"]
+        .as_str()
+        .unwrap()
+        .contains("mine-worker.log"));
+    assert!(request.exists());
+    assert!(!queue.join("worker.lock").exists());
+    let lock = fs::File::create(queue.join("worker.lock")).unwrap();
+    lock.lock().unwrap();
+    check("info");
+    drop(lock);
+    let snapshot = results.join(format!("{}.json", key(&root)));
+    let mut run = serde_json::json!({
+        "root":root, "time":chrono::Utc::now(), "outcome":"partial", "files":1, "chunks":1,
+        "removed":0, "files_left":3, "walk_incomplete":false, "oversized_count":1,
+        "oversized":[["large.md",600000]], "given_up":[], "error":null
+    });
+    let save = |value: &serde_json::Value| fs::write(&snapshot, value.to_string()).unwrap();
+    save(&run);
+    let line = check("ok");
+    let summary = line["summary"].as_str().unwrap();
+    for phrase in ["ago", "3 files left", "large.md", "512 KB"] {
+        assert!(summary.contains(phrase), "{line}");
+    }
+    for (field, value, reason) in [
+        ("walk_incomplete", serde_json::json!(true), "walk limit"),
+        ("given_up", serde_json::json!(["bad.md"]), "bad.md"),
+        ("outcome", serde_json::json!("refused"), "refused"),
+        ("outcome", serde_json::json!("failed"), "failed"),
+    ] {
+        let mut problem = run.clone();
+        problem[field] = value;
+        save(&problem);
+        let warning = check("warn");
+        let text = warning["summary"].as_str().unwrap();
+        assert!(
+            text.contains("workspace") && text.contains(reason),
+            "{warning}"
+        );
+        if field == "walk_incomplete" {
+            assert!(text.contains("unreadable"), "{warning}");
+            assert!(!text.contains("reached the walk limit"), "{warning}");
+        }
+        assert!(warning["hint"].is_string());
+    }
+    // One folder's success neither hides another's failure nor is hidden by it.
+    let summary = |status: &str| check(status)["summary"].as_str().unwrap().to_owned();
+    let failed = run.clone();
+    run["outcome"] = serde_json::json!("complete");
+    run["files_left"] = serde_json::json!(0);
+    run["oversized_count"] = serde_json::json!(0);
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    run["root"] = serde_json::json!(other);
+    fs::remove_file(&snapshot).unwrap();
+    fs::remove_file(&request).unwrap();
+    assert!(summary("info").contains("no complete or partial run yet"));
+    fs::write(
+        results.join(format!("{}.json", key(&other))),
+        run.to_string(),
+    )
+    .unwrap();
+    let mut problem = failed;
+    problem["error"] = serde_json::json!("reason");
+    for (outcome, status) in [("failed", "warn"), ("refused", "ok")] {
+        problem["outcome"] = serde_json::json!(outcome);
+        save(&problem);
+        let text = summary(status);
+        let note = format!("workspace: {outcome} reason");
+        assert!(text.contains("ago") && text.contains(&note), "{text}");
+    }
+    // An unreadable result is named without hiding the readable ones.
+    fs::write(&snapshot, "{").unwrap();
+    let text = summary("warn");
+    let name = snapshot.file_name().unwrap().to_str().unwrap();
+    assert!(text.contains("ago") && text.contains(name), "{text}");
+    // A deleted workspace needs no attention.
+    problem["outcome"] = serde_json::json!("failed");
+    save(&problem);
+    fs::remove_dir(root).unwrap();
+    let text = summary("ok");
+    assert!(text.contains("ago") && !text.contains("failed"), "{text}");
+}

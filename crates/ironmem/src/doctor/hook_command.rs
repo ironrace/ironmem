@@ -1,16 +1,17 @@
 //! A small model of the commands in Claude Code hook entries (#377).
 //!
-//! Answers two questions about a hook entry ([`HookCommand`], shell form or
-//! exec form): does it run `ironmem hook <name>`, and in which
-//! `IRONMEM_MCP_MODE` does it run. For shell form it is a simple-command
+//! Identifies `ironmem hook <name>` runs and their effective access mode and
+//! mining permission in shell and exec form. For shell form it is a simple-command
 //! reader, not a shell; the limits are documented on
-//! [`HookCommand::runs_hook`] and [`HookCommand::hook_modes`]. Diagnose-only:
+//! [`HookCommand::runs_hook`] and [`HookCommand::hook_runs`]. Diagnose-only:
 //! it parses strings and never runs anything or touches the filesystem; it
 //! names the literal program path a run starts ([`RunMode::program`]) for
 //! `hooks.rs` to check.
 
 use crate::config::McpAccessMode;
+use crate::ingest::permission::{hook_mining, HookMining};
 
+const MINING_VAR: &str = "IRONMEM_HOOK_MINING";
 const MODE_VAR: &str = "IRONMEM_MCP_MODE";
 
 /// The mode the plugin wrapper `.claude-plugin/bin/ironmem-mcp.sh` gives a
@@ -18,12 +19,12 @@ const MODE_VAR: &str = "IRONMEM_MCP_MODE";
 /// (`${IRONMEM_MCP_MODE:-trusted}`). A unit test pins it to that line.
 pub(super) const WRAPPER_DEFAULT: McpAccessMode = McpAccessMode::Trusted;
 
-/// Where a hook can get `IRONMEM_MCP_MODE` from besides its own command.
+/// Sources for one variable (access mode or mining permission) outside the command.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ModeEnv<'a> {
-    /// `env.IRONMEM_MCP_MODE` in settings.json.
+    /// The variable in settings.json's `env`.
     pub(super) settings: Option<&'a str>,
-    /// `IRONMEM_MCP_MODE` in doctor's own environment, used as a stand-in for
+    /// The variable in doctor's own environment, used as a stand-in for
     /// the environment Claude Code passes to its hooks.
     pub(super) process: Option<&'a str>,
 }
@@ -33,7 +34,7 @@ pub(super) struct ModeEnv<'a> {
 pub(super) enum ModeSource {
     /// `IRONMEM_MCP_MODE=...` in the hook command itself.
     Inline,
-    /// `env.IRONMEM_MCP_MODE` in settings.json. Claude Code's docs say it
+    /// The variable in settings.json's `env`. Claude Code's docs say it
     /// writes each `env` entry into its process environment, replacing the
     /// value inherited from the shell, and that a hook process inherits that
     /// environment; so this beats [`Self::Environment`].
@@ -135,6 +136,8 @@ pub(super) enum Program {
 /// default and the unset default), so hints can quote what the file says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunMode {
+    /// None if a shell decides the result or the hook cannot start.
+    pub(super) mining: Option<HookMining>,
     pub(super) mode: Result<McpAccessMode, ModeError>,
     pub(super) source: ModeSource,
     pub(super) raw: Option<String>,
@@ -162,6 +165,7 @@ impl RunMode {
     /// A mode nothing in the hook's command or environment set.
     fn defaulted(mode: McpAccessMode, source: ModeSource) -> Self {
         Self {
+            mining: None,
             mode: Ok(mode),
             source,
             raw: None,
@@ -246,11 +250,13 @@ impl HookCommand {
     /// ironmem hook stop` is wired to doctor, and the installer appends a
     /// second copy).
     pub(super) fn runs_hook(&self, hook: &str) -> bool {
-        self.invocations().iter().any(|i| i.hook == hook)
+        self.invocations(MODE_VAR).iter().any(|i| i.hook == hook)
     }
 
     /// The [`RunMode`] of every run of `hook` in the entry, in order.
     ///
+    /// Mining permission follows the same assignment and inheritance rules
+    /// as the mode. Only the mode has a plugin wrapper default.
     /// The mode comes from the assignment words (or `env` assignments) of the
     /// simple command that runs the hook, which win, or, in shell form, from
     /// what earlier simple commands in the same string did to the variable:
@@ -271,28 +277,51 @@ impl HookCommand {
     /// builds (`$`, a backtick) or, in exec form, one holding `${`, is
     /// [`ModeError::Unknown`]. The run's [`Program`] says what `hooks.rs`
     /// checks. The command-reading limits are listed on [`Self::runs_hook`].
-    pub(super) fn hook_modes(&self, hook: &str, env: ModeEnv<'_>) -> Vec<RunMode> {
-        self.invocations()
+    pub(super) fn hook_runs(
+        &self,
+        hook: &str,
+        env: ModeEnv<'_>,
+        mining: ModeEnv<'_>,
+    ) -> Vec<RunMode> {
+        // Assignment tracking never affects program or hook recognition.
+        let modes = self.invocations(MODE_VAR);
+        let permissions = self.invocations(MINING_VAR);
+        debug_assert_eq!(modes.len(), permissions.len());
+        modes
             .iter()
-            .filter(|i| i.hook == hook)
-            .map(|i| RunMode {
-                program: i.program.clone(),
-                form: i.form,
-                ..invocation_mode(i, env)
+            .zip(&permissions)
+            .filter(|(i, _)| i.hook == hook)
+            .map(|(i, permission)| {
+                let mut run = invocation_mode(i, env);
+                run.program = i.program.clone();
+                run.form = i.form;
+                run.mining = match (&run.mode, run.source, invocation_value(permission, mining)) {
+                    (Err(_), _, _) | (_, ModeSource::Default, Some((_, true, _))) => None,
+                    (Ok(_), ModeSource::Default, value) => {
+                        hook_mining(None, value.map(|v| v.0)).ok()
+                    }
+                    (Ok(mode), _, _) => hook_mining(Some(mode.as_str()), None).ok(),
+                };
+                run
             })
             .collect()
     }
 
-    fn invocations(&self) -> Vec<Invocation> {
+    #[cfg(test)]
+    pub(super) fn hook_modes(&self, hook: &str, env: ModeEnv<'_>) -> Vec<RunMode> {
+        self.hook_runs(hook, env, ModeEnv::default())
+    }
+
+    fn invocations(&self, variable: &str) -> Vec<Invocation> {
         match self {
-            Self::Shell(command) => invocations(command, None, &[]),
+            Self::Shell(command) => invocations(variable, command, None, &[]),
             Self::Exec { program, args } => {
                 let words: Vec<Word> = std::iter::once(program)
                     .chain(args)
                     .map(|text| Word::exec(text))
                     .collect();
                 let mut found = Vec::new();
-                simple_command(&words, None, None, &mut found);
+                simple_command(variable, &words, None, None, &mut found);
                 found
             }
         }
@@ -663,9 +692,9 @@ struct ModeValue {
     dynamic: bool,
 }
 
-fn mode_assignment(word: &Word, to_shell: bool) -> Option<ModeValue> {
+fn variable_assignment(variable: &str, word: &Word, to_shell: bool) -> Option<ModeValue> {
     match assignment(word, to_shell) {
-        Some((MODE_VAR, value)) => Some(ModeValue {
+        Some((name, value)) if name == variable => Some(ModeValue {
             raw: value.to_owned(),
             dynamic: word.decided_at_run_time(),
         }),
@@ -889,10 +918,10 @@ const ENV_ARG_FLAGS: [&str; 4] = ["-u", "--unset", "-C", "--chdir"];
 const SHELL_ARG_FLAGS: [&str; 4] = ["-o", "+o", "-O", "+O"];
 
 /// Consume leading assignment words (and, for `env`, option flags) from `rest`.
-fn take_assignments(rest: &mut &[Word], inline: &mut Option<ModeValue>, env: bool) {
+fn take_assignments(variable: &str, rest: &mut &[Word], inline: &mut Option<ModeValue>, env: bool) {
     while let Some(word) = rest.first() {
         let mut taken = 1;
-        if let Some(value) = mode_assignment(word, !env) {
+        if let Some(value) = variable_assignment(variable, word, !env) {
             *inline = Some(value);
         } else if env && ENV_ARG_FLAGS.contains(&word.text.as_str()) {
             taken = 2;
@@ -905,11 +934,12 @@ fn take_assignments(rest: &mut &[Word], inline: &mut Option<ModeValue>, env: boo
 
 /// The `ironmem hook` runs in shell-form `command`, run by a shell whose
 /// environment holds `inherited`; see [`HookCommand::runs_hook`] and
-/// [`HookCommand::hook_modes`] for the model. `expanded_before` is the byte
+/// [`HookCommand::hook_runs`] for the model. `expanded_before` is the byte
 /// offset in `command` of each `$` that a shell which read the string
 /// earlier had already expanded ([`Word::expanded`] of the word it came
 /// from).
 fn invocations(
+    variable: &str,
     command: &str,
     inherited: Option<ModeSet>,
     expanded_before: &[usize],
@@ -919,10 +949,10 @@ fn invocations(
     for words in split_commands(command, expanded_before) {
         let mut inline = None;
         let mut rest: &[Word] = &words;
-        take_assignments(&mut rest, &mut inline, false);
+        take_assignments(variable, &mut rest, &mut inline, false);
         let change = match (rest.is_empty(), inline) {
             (true, Some(value)) => Some(VarChange::Assign(value)),
-            (_, inline) => simple_command(rest, inline, var.seen().as_ref(), &mut found),
+            (_, inline) => simple_command(variable, rest, inline, var.seen().as_ref(), &mut found),
         };
         if let Some(change) = change {
             var.apply(change);
@@ -937,6 +967,7 @@ fn invocations(
 /// the earlier commands of the string left for it. Returns what an `export`
 /// or `unset` of `IRONMEM_MCP_MODE` does, for the simple commands after it.
 fn simple_command(
+    variable: &str,
     words: &[Word],
     mut inline: Option<ModeValue>,
     seen: Option<&ModeSet>,
@@ -959,7 +990,7 @@ fn simple_command(
         after_execvp = name != "command";
         rest = &rest[1..];
         if name == "env" {
-            take_assignments(&mut rest, &mut inline, true);
+            take_assignments(variable, &mut rest, &mut inline, true);
         }
     }
     let (program_word, args) = rest.split_first()?;
@@ -980,8 +1011,8 @@ fn simple_command(
             }
             let unexports = flags().any(|c| c == 'n');
             return args.iter().rev().find_map(|w| {
-                let value = mode_assignment(w, false);
-                if value.is_none() && w.text != MODE_VAR {
+                let value = variable_assignment(variable, w, false);
+                if value.is_none() && w.text != variable {
                     return None;
                 }
                 Some(if unexports {
@@ -993,7 +1024,7 @@ fn simple_command(
         }
         // `unset -f` removes functions, not variables.
         "unset" => {
-            let names_it = args.iter().any(|w| w.text == MODE_VAR);
+            let names_it = args.iter().any(|w| w.text == variable);
             let functions = args.iter().any(|w| w.text == "-f");
             return (names_it && !functions).then_some(VarChange::Unset);
         }
@@ -1020,7 +1051,7 @@ fn simple_command(
                 push(&hook.text, true);
             }
         }
-        "bash" | "sh" => shell_args(args, mode.clone(), found),
+        "bash" | "sh" => shell_args(variable, args, mode.clone(), found),
         _ => {}
     }
     None
@@ -1031,7 +1062,7 @@ fn simple_command(
 /// their option name; other `-x`/`+x` words are flags; the first other
 /// argument is the script, and `ironmem-hook.sh <name>` or
 /// `ironmem-mcp.sh hook [--harness <v>] <name>` is the hook.
-fn shell_args(args: &[Word], mode: Option<ModeSet>, found: &mut Vec<Invocation>) {
+fn shell_args(variable: &str, args: &[Word], mode: Option<ModeSet>, found: &mut Vec<Invocation>) {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let text = arg.text.as_str();
@@ -1039,7 +1070,7 @@ fn shell_args(args: &[Word], mode: Option<ModeSet>, found: &mut Vec<Invocation>)
         // `-ce`) as `-c`.
         if text.starts_with('-') && !text.starts_with("--") && text.contains('c') {
             if let Some(script) = args.get(i + 1) {
-                let runs = invocations(&script.text, mode, &script.expanded);
+                let runs = invocations(variable, &script.text, mode, &script.expanded);
                 // A string from an exec-form entry's args: a fix edits it.
                 found.extend(runs.into_iter().map(|mut run| {
                     if script.is_exec() {
@@ -1091,7 +1122,7 @@ pub(super) fn runs_hook(command: &str, hook: &str) -> bool {
 }
 
 /// The best mode of the `hook` runs in shell-form `command`, without its raw
-/// value: test shorthand for [`best_result`] over [`HookCommand::hook_modes`].
+/// value: test shorthand for [`best_result`] over [`HookCommand::hook_runs`].
 #[cfg(test)]
 pub(super) fn hook_mode(
     command: &str,
@@ -1126,7 +1157,10 @@ pub(super) fn best_result(runs: Vec<RunMode>) -> RunMode {
         .unwrap_or_else(|| RunMode::defaulted(McpAccessMode::UNSET_DEFAULT, ModeSource::Default))
 }
 
-fn invocation_mode(run: &Invocation, env: ModeEnv<'_>) -> RunMode {
+fn invocation_value<'a>(
+    run: &'a Invocation,
+    env: ModeEnv<'a>,
+) -> Option<(&'a str, bool, ModeSource)> {
     // settings.json `env` and the environment both reach the hook's shell
     // as inherited variables.
     let inherited = env.settings.is_some() || env.process.is_some();
@@ -1136,18 +1170,24 @@ fn invocation_mode(run: &Invocation, env: ModeEnv<'_>) -> RunMode {
         Some(ModeSet::IfInherited(_)) | None => (None, env),
         Some(ModeSet::Unset) => (None, ModeEnv::default()),
     };
-    let (raw, dynamic, source) = match (own, env.settings, env.process) {
+    Some(match (own, env.settings, env.process) {
         (Some(v), _, _) => (v.raw.as_str(), v.dynamic, ModeSource::Inline),
         (None, Some(v), _) => (v, false, ModeSource::SettingsEnv),
         (None, None, Some(v)) => (v, false, ModeSource::Environment),
-        (None, None, None) if run.wrapper => {
-            return RunMode::defaulted(WRAPPER_DEFAULT, ModeSource::PluginWrapper)
-        }
-        (None, None, None) => {
-            return RunMode::defaulted(McpAccessMode::UNSET_DEFAULT, ModeSource::Default)
-        }
+        (None, None, None) => return None,
+    })
+}
+
+fn invocation_mode(run: &Invocation, env: ModeEnv<'_>) -> RunMode {
+    let Some((raw, dynamic, source)) = invocation_value(run, env) else {
+        return if run.wrapper {
+            RunMode::defaulted(WRAPPER_DEFAULT, ModeSource::PluginWrapper)
+        } else {
+            RunMode::defaulted(McpAccessMode::UNSET_DEFAULT, ModeSource::Default)
+        };
     };
     let read = |mode| RunMode {
+        mining: None,
         mode,
         source,
         raw: Some(raw.to_owned()),

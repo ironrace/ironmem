@@ -7,9 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Optional background mining for non-plugin Claude Code hooks (#418).**
+  On Unix run `scripts/install-ironmem.sh --hook-mining` with
+  `IRONMEM_MCP_MODE` unset. Remove `IRONMEM_HOOK_MINING=1` from Stop and
+  PreCompact and unset any inherited opt-in to disable it. Explicit modes
+  take precedence. The worker mines changed source, docs and configuration
+  under `cwd`, skipping ignored, binary, external and over-512-KiB files,
+  and hidden paths by default. Hooks wait up to 250 ms to queue work.
+  One worker per store runs up to 10 minutes with a default 60-second
+  interval after writes. Each folder gets 50,000 entries, 64 files,
+  128 chunks or 20 seconds of mining (the first file can finish), and up
+  to 256 removals per run. Check `ironmem doctor` for `hook_mining` results
+  and `mined_rows` age. See the [guide](README.md#background-workspace-mining).
+
 ### Changed
 
 - Autopilot selects Standard, Thorough or Deep review from the full PR and issue requirements. Review and advance share independent reviewer sessions, focused checks and durable evidence. Standalone merge rechecks the same policy and live PR. Legacy verdicts alone cannot authorize a merge. Deep requires a human merge on GitHub. See [configuration and recovery](docs/AUTOPILOT.md#review-policy-and-evidence) (#455, #463).
+
+- **Mining state is kept per store (#418).** Stores other than
+  `~/.ironrace-memory/memory.sqlite3` used to share its mining manifests, so
+  one store could skip files another had mined. Each now has its own. After
+  upgrading, the first mine of a folder rechecks its files against the
+  database once and re-embeds only missing or changed ones.
+
+### Fixed
+
+- **A folder name that is not a valid wing or room no longer stops mining
+  (#418).** Names such as `x` or `日本語` now use `workspace` or `general`.
 
 ## [0.8.0] - 2026-12-21
 

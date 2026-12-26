@@ -20,6 +20,7 @@ use crate::db::schema::{Database, LATEST_SCHEMA_VERSION};
 mod hook_command;
 mod hooks;
 mod mined;
+mod mining_status;
 mod render;
 pub use render::render_text;
 
@@ -102,13 +103,24 @@ pub(super) const DOCTOR_DB_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 pub fn run_doctor(cfg: &Config) -> DoctorReport {
     let home = dirs::home_dir();
     let process_mode = std::env::var("IRONMEM_MCP_MODE").ok();
-    run_doctor_in(cfg, home.as_deref(), process_mode.as_deref())
+    let process_mining = std::env::var("IRONMEM_HOOK_MINING").ok();
+    run_doctor_in(
+        cfg,
+        home.as_deref(),
+        process_mode.as_deref(),
+        process_mining.as_deref(),
+    )
 }
 
 /// [`run_doctor`] with the home directory and doctor's own
-/// `IRONMEM_MCP_MODE` passed in, so unit tests read a temp home rather than
+/// hook environment passed in, so unit tests read a temp home rather than
 /// the developer's `~/.claude`.
-fn run_doctor_in(cfg: &Config, home: Option<&Path>, process_mode: Option<&str>) -> DoctorReport {
+fn run_doctor_in(
+    cfg: &Config,
+    home: Option<&Path>,
+    process_mode: Option<&str>,
+    process_mining: Option<&str>,
+) -> DoctorReport {
     let binary = check_binary(env!("IRONMEM_VERSION"));
     let database = check_database(&cfg.db_path);
     let database_status = database.status;
@@ -130,7 +142,12 @@ fn run_doctor_in(cfg: &Config, home: Option<&Path>, process_mode: Option<&str>) 
         std::env::var_os("AGY_CONFIG_JSON").as_deref(),
         std::env::var_os("AGY_HOOKS_JSON").as_deref(),
     );
-    checks.extend(hooks::claude_hook_checks(home, process_mode));
+    checks.extend(hooks::claude_hook_checks_with_env(
+        cfg,
+        home,
+        process_mode,
+        process_mining,
+    ));
     checks.push(mined::check_mined_rows(
         &cfg.db_path,
         database_status,
@@ -1699,7 +1716,7 @@ mod tests {
             mcp_access_mode: McpAccessMode::ReadOnly,
             embed_mode: EmbedMode::Noop,
         };
-        let report = run_doctor_in(&cfg, Some(dir.path()), None);
+        let report = run_doctor_in(&cfg, Some(dir.path()), None, None);
         let names: Vec<&str> = report.checks.iter().map(|c| c.name).collect();
         assert_eq!(
             names,
@@ -1842,10 +1859,10 @@ mod tests {
     /// [`run_doctor_with_daemon`]'s report, read with `home` as the home
     /// directory rather than the developer's.
     async fn daemon_report(cfg: &Config, home: &Path) -> DoctorReport {
-        with_daemon_checks(cfg, run_doctor_in(cfg, Some(home), None)).await
+        with_daemon_checks(cfg, run_doctor_in(cfg, Some(home), None, None)).await
     }
 
-    fn test_doctor_config(dir: &Path) -> Config {
+    pub(super) fn test_doctor_config(dir: &Path) -> Config {
         Config {
             db_path: dir.join("m.sqlite3"),
             model_dir: dir.join("models"),

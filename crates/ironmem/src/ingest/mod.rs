@@ -1,5 +1,14 @@
 //! Ingestion pipeline — mine files into memory with incremental updates.
 
+pub(crate) mod bounded;
+pub mod lock;
+pub mod permission;
+#[allow(dead_code)] // Used by the worker and doctor.
+pub(crate) mod queue;
+mod scan;
+pub(crate) mod status;
+pub mod worker;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bootstrap::record_workspace_mine;
+use crate::db::schema::Database;
 use crate::error::MemoryError;
 use crate::mcp::app::App;
 
@@ -23,11 +33,78 @@ struct MineManifest {
     files: HashMap<String, MineManifestEntry>,
 }
 
+impl MineManifest {
+    /// Recheck every entry against the database before relying on it again.
+    fn distrust(&mut self) {
+        for entry in self.files.values_mut() {
+            entry.verified = false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MineManifestEntry {
+    /// Old manifests were shared by all stores. Trust each legacy fingerprint
+    /// only after confirming that its chunks exist in this database.
+    #[serde(default)]
+    verified: bool,
     content_hash: String,
     chunk_count: usize,
     updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtime_ns: Option<u64>,
+}
+
+impl MineManifestEntry {
+    fn matches(
+        &self,
+        db: &Database,
+        root: &Path,
+        file: &CandidateFile,
+    ) -> Result<bool, MemoryError> {
+        if self.content_hash != file.content_hash {
+            return Ok(false);
+        }
+        if self.verified {
+            return Ok(true);
+        }
+        // A different database can have the same chunk count but older text.
+        // Compare deterministic row IDs, including the empty set for secrets.
+        let prepared = PreparedFile::new(root, root.join(".git").exists(), file)?;
+        let expected = prepared
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                mined_drawer_id(
+                    chunk,
+                    &prepared.wing,
+                    &prepared.room,
+                    &prepared.source_file,
+                    index,
+                )
+            })
+            .collect::<HashSet<_>>();
+        db.with_connection(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM drawers WHERE source_file = ?1 AND added_by = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![
+                prepared.source_file,
+                crate::db::drawers::MINED_ADDED_BY
+            ])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if !expected.contains(&row.get::<_, String>(0)?) {
+                    return Ok(false);
+                }
+                count += 1;
+            }
+            Ok(count == expected.len() && count == self.chunk_count)
+        })
+    }
 }
 
 struct CandidateFile {
@@ -43,6 +120,16 @@ const BLOCKED_SYSTEM_PREFIXES: &[&str] = &[
 ];
 
 pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
+    mine_directory_if(app, path, |_| Ok(true)).map(|_| ())
+}
+
+/// Evaluate the bootstrap predicate under the same lock as the manifest
+/// and workspace state writes. False means another caller already mined.
+pub(crate) fn mine_directory_if(
+    app: &App,
+    path: &str,
+    should_mine: impl FnOnce(&Path) -> Result<bool, MemoryError>,
+) -> Result<bool, MemoryError> {
     // Fail closed on a DB-only `App` (`App::new_server_ready` before warm-up,
     // as read-only hooks open it): its noop embedder would store all-zero
     // vectors no search can match, and the manifest would mark the files done.
@@ -66,117 +153,171 @@ pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
         )));
     }
 
-    let manifest_path = manifest_path_for_root(&app.config.state_dir, &root);
-    let mut manifest = load_manifest(&manifest_path, &root)?;
+    let _lock = match lock::RootLock::acquire_within(
+        &app.config.state_dir,
+        &root,
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(lock) => Some(lock),
+        Err(MemoryError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            tracing::warn!(%e, path = %root.display(), "File locking unsupported, mining without a lock");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if !should_mine(&root)? {
+        return Ok(false);
+    }
+    let (manifest_path, mut manifest) = load_store_manifest(&app.config, &root)?;
     let current_files = collect_candidate_files(&root, include_hidden_paths())?;
     let current_paths: HashSet<String> = current_files
         .iter()
         .map(|file| file.absolute_path.display().to_string())
         .collect();
 
-    for removed in manifest
-        .files
-        .keys()
+    let mut pending = std::collections::BTreeSet::new();
+    let worker_lost = status::worker_intent(&app.config, &root, &mut pending)?;
+    let (journal, manual_lost) = status::ManualJournal::open(&app.config, &root, &mut pending)?;
+    let intent_lost = worker_lost || manual_lost;
+    if intent_lost {
+        manifest.distrust();
+        // Survive another interruption before the final save.
+        save_manifest(&manifest_path, &manifest)?;
+    }
+    // Include interrupted first inserts even if no manifest ever listed them.
+    pending.extend(
+        manifest
+            .files
+            .keys()
+            .filter(|path| !current_paths.contains(path.as_str()))
+            .cloned(),
+    );
+    for file in &current_files {
+        let key = file.absolute_path.display().to_string();
+        if let Some(entry) = manifest.files.get_mut(&key) {
+            if entry.matches(&app.db, &root, file)? {
+                entry.verified = true;
+                continue;
+            }
+        }
+        pending.insert(key);
+    }
+    journal.save(&pending)?;
+    for removed in pending
+        .iter()
         .filter(|path| !current_paths.contains(path.as_str()))
-        .cloned()
-        .collect::<Vec<_>>()
     {
-        app.db.delete_drawers_by_source_file(&removed)?;
-        manifest.files.remove(&removed);
+        app.db.delete_drawers_by_source_file(removed)?;
+        manifest.files.remove(removed);
     }
 
     let root_has_git = root.join(".git").exists();
 
     for file in current_files {
         let source_file = file.absolute_path.display().to_string();
-        let unchanged = manifest
-            .files
-            .get(&source_file)
-            .map(|entry| entry.content_hash == file.content_hash)
-            .unwrap_or(false);
-        if unchanged {
+        if !pending.contains(&source_file) {
             continue;
         }
 
-        let (wing, room) = derive_location(&root, &file.absolute_path, root_has_git)?;
-
-        if file_contains_secrets(&file.content) {
-            tracing::debug!(
-                path = %file.absolute_path.display(),
-                "skipping file: possible secrets detected"
-            );
-            // Evict any previously-indexed drawers so stale sensitive content
-            // does not remain searchable after a file gains credentials.
-            app.db.delete_drawers_by_source_file(&source_file)?;
-            // Record in the manifest with chunk_count=0 so subsequent mine
-            // runs see the current hash and skip without retrying.
-            manifest.files.insert(
-                source_file,
-                MineManifestEntry {
-                    content_hash: file.content_hash,
-                    chunk_count: 0,
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                },
-            );
-            continue;
-        }
-
-        let chunks = chunk_text(&file.content);
-
-        let embeddings = if chunks.is_empty() {
-            Vec::new()
-        } else {
-            let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        let prepared = PreparedFile::new(&root, root_has_git, &file)?;
+        let embeddings = prepared.embed(&mut |chunks| {
             let mut embedder = app
                 .embedder
                 .write()
                 .map_err(|e| MemoryError::Lock(format!("Embedder lock poisoned: {e}")))?;
-            embedder
-                .embed_batch(&chunk_refs)
-                .map_err(MemoryError::Embed)?
-        };
+            embedder.embed_batch(chunks).map_err(MemoryError::Embed)
+        })?;
+        prepared.write(&app.db, &embeddings)?;
+        manifest.files.insert(
+            source_file,
+            MineManifestEntry {
+                verified: true,
+                content_hash: file.content_hash,
+                chunk_count: prepared.chunks.len(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                size: None,
+                mtime_ns: None,
+            },
+        );
+        app.mark_dirty();
+    }
 
-        app.db.with_transaction(|tx| {
-            crate::db::schema::Database::delete_drawers_by_source_file_tx(tx, &source_file)?;
+    save_manifest(&manifest_path, &manifest)?;
+    if !pending.is_empty() || intent_lost {
+        status::clear_worker_intent(&app.config, &root)?;
+        journal.clear()?;
+    }
+    record_workspace_mine(&app.config, &root)?;
+    Ok(true)
+}
+
+type EmbedBatch<'a> = dyn FnMut(&[&str]) -> Result<Vec<f32>, MemoryError> + 'a;
+
+struct PreparedFile {
+    source_file: String,
+    wing: String,
+    room: String,
+    chunks: Vec<String>,
+}
+
+impl PreparedFile {
+    fn new(root: &Path, root_has_git: bool, file: &CandidateFile) -> Result<Self, MemoryError> {
+        let (wing, room) = derive_location(root, &file.absolute_path, root_has_git)?;
+        // Empty chunks evict prior rows when a file gains credentials.
+        let chunks = if file_contains_secrets(&file.content) {
+            tracing::debug!(path = %file.absolute_path.display(), "skipping file: possible secrets detected");
+            Vec::new()
+        } else {
+            chunk_text(&file.content)
+        };
+        Ok(Self {
+            source_file: file.absolute_path.display().to_string(),
+            wing,
+            room,
+            chunks,
+        })
+    }
+
+    fn embed(&self, embed: &mut EmbedBatch<'_>) -> Result<Vec<f32>, MemoryError> {
+        if self.chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<_> = self.chunks.iter().map(String::as_str).collect();
+        embed(&refs)
+    }
+
+    fn write(&self, db: &Database, embeddings: &[f32]) -> Result<(), MemoryError> {
+        let Self {
+            source_file,
+            wing,
+            room,
+            chunks,
+        } = self;
+        // This reads before it writes. A deferred transaction would fail at
+        // once, instead of waiting, whenever another process is writing.
+        db.with_immediate_transaction(|tx| {
+            Database::delete_drawers_by_source_file_tx(tx, source_file)?;
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 let start = chunk_index * ironrace_embed::embedder::EMBED_DIM;
                 let end = start + ironrace_embed::embedder::EMBED_DIM;
                 let embedding = embeddings.get(start..end).ok_or_else(|| {
                     MemoryError::Validation("Embedding batch length mismatch during mining".into())
                 })?;
-                let id = mined_drawer_id(chunk, &wing, &room, &source_file, chunk_index);
-                crate::db::schema::Database::insert_drawer_tx(
+                let id = mined_drawer_id(chunk, wing, room, source_file, chunk_index);
+                Database::insert_drawer_tx(
                     tx,
                     &id,
                     chunk,
                     embedding,
-                    &wing,
-                    &room,
-                    &source_file,
+                    wing,
+                    room,
+                    source_file,
                     crate::db::drawers::MINED_ADDED_BY,
                 )?;
             }
             Ok(())
-        })?;
-
-        if chunks.is_empty() {
-            manifest.files.remove(&source_file);
-        } else {
-            manifest.files.insert(
-                source_file,
-                MineManifestEntry {
-                    content_hash: file.content_hash,
-                    chunk_count: chunks.len(),
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                },
-            );
-        }
-        app.mark_dirty();
+        })
     }
-
-    save_manifest(&manifest_path, &manifest)?;
-    record_workspace_mine(&app.config, &root)?;
-    Ok(())
 }
 
 fn include_hidden_paths() -> bool {
@@ -194,14 +335,7 @@ fn collect_candidate_files(
     root: &Path,
     include_hidden: bool,
 ) -> Result<Vec<CandidateFile>, MemoryError> {
-    let walker = WalkBuilder::new(root)
-        .standard_filters(!include_hidden)
-        .hidden(!include_hidden)
-        .git_ignore(true)
-        .git_exclude(true)
-        .filter_entry(|entry| !should_skip_entry(entry.path()))
-        .build();
-
+    let walker = candidate_walk(root, include_hidden);
     let mut files = Vec::new();
     for entry in walker {
         let entry = entry.map_err(|err| MemoryError::Io(std::io::Error::other(err.to_string())))?;
@@ -210,26 +344,37 @@ fn collect_candidate_files(
             continue;
         }
         let bytes = std::fs::read(path)?;
-        if bytes.contains(&0) {
-            continue;
+        if let Some(file) = candidate_from_bytes(path, bytes) {
+            files.push(file);
         }
-        let content = match String::from_utf8(bytes) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(trimmed.as_bytes());
-        files.push(CandidateFile {
-            absolute_path: path.to_path_buf(),
-            content: trimmed.to_string(),
-            content_hash: format!("{:x}", hasher.finalize()),
-        });
     }
     Ok(files)
+}
+
+fn candidate_walk(root: &Path, include_hidden: bool) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .standard_filters(!include_hidden)
+        .hidden(!include_hidden)
+        .git_ignore(true)
+        .git_exclude(true)
+        .filter_entry(|entry| !should_skip_entry(entry.path()))
+        .build()
+}
+
+fn candidate_from_bytes(path: &Path, bytes: Vec<u8>) -> Option<CandidateFile> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(CandidateFile {
+        absolute_path: path.to_path_buf(),
+        content: trimmed.to_string(),
+        content_hash: format!("{:x}", Sha256::digest(trimmed.as_bytes())),
+    })
 }
 
 fn should_skip_entry(path: &Path) -> bool {
@@ -263,6 +408,10 @@ fn is_candidate_file(path: &Path) -> bool {
         return false;
     }
 
+    has_candidate_name(path)
+}
+
+fn has_candidate_name(path: &Path) -> bool {
     let allowed = [
         "md", "txt", "rst", "py", "toml", "json", "yaml", "yml", "swift", "kt", "java", "js", "ts",
         "tsx", "jsx", "go", "rs", "sql", "html", "css", "sh",
@@ -287,7 +436,7 @@ fn is_candidate_file(path: &Path) -> bool {
 /// root-level files: the name of the directory mined, so a linked worktree gets its
 /// own rather than its main checkout's.
 pub(crate) fn checkout_wing(root: &Path) -> String {
-    sanitize_segment(
+    location_name(
         root.file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("workspace"),
@@ -310,7 +459,7 @@ fn derive_location(
             parent
                 .components()
                 .filter_map(|component| component.as_os_str().to_str())
-                .map(|part| sanitize_segment(part, "general"))
+                .map(|part| location_name(part, "general"))
                 .collect()
         })
         .unwrap_or_default();
@@ -413,13 +562,45 @@ fn mined_drawer_id(
     format!("{:x}", hasher.finalize())[..32].to_string()
 }
 
-fn manifest_path_for_root(state_dir: &Path, root: &Path) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(root.to_string_lossy().as_bytes());
-    let key = format!("{:x}", hasher.finalize());
-    state_dir
+fn root_key(root: &Path) -> String {
+    format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()))[..16].to_owned()
+}
+
+fn manifest_path_for_root(config: &crate::config::Config, root: &Path) -> PathBuf {
+    status::store_dir(&config.state_dir, &config.db_path, "mine_manifests")
+        .join(format!("{}.json", root_key(root)))
+}
+
+/// The manifest for `root` in this store, and the path to save it at. Before
+/// manifests were kept per store, every database shared one file per root.
+/// Start a store without its own manifest from that file: matching rows are
+/// not embedded again, and files deleted since are still removed.
+fn load_store_manifest(
+    config: &crate::config::Config,
+    root: &Path,
+) -> Result<(PathBuf, MineManifest), MemoryError> {
+    let path = manifest_path_for_root(config, root);
+    let shared = config
+        .state_dir
         .join("mine_manifests")
-        .join(format!("{}.json", &key[..16]))
+        .join(format!("{}.json", root_key(root)));
+    if path.is_file() || path == shared || !shared.is_file() {
+        let manifest = load_manifest(&path, root)?;
+        return Ok((path, manifest));
+    }
+    let manifest = match load_manifest(&shared, root) {
+        Ok(mut manifest) => {
+            // It can describe the default store instead of this one.
+            manifest.distrust();
+            manifest
+        }
+        // Another store's file. Without it this is an ordinary first mine.
+        Err(error) => {
+            tracing::warn!(%error, path = %shared.display(), "Ignoring unreadable shared mining manifest");
+            load_manifest(&path, root)?
+        }
+    };
+    Ok((path, manifest))
 }
 
 fn load_manifest(path: &Path, root: &Path) -> Result<MineManifest, MemoryError> {
@@ -467,7 +648,14 @@ fn save_manifest(path: &Path, manifest: &MineManifest) -> Result<(), MemoryError
     Ok(())
 }
 
-pub(crate) fn sanitize_segment(raw: &str, fallback: &str) -> String {
+/// A folder name as a valid wing or room. Names such as `x` or `日本語` are
+/// legal folders but not legal wings: one must not stop the whole workspace.
+pub(crate) fn location_name(raw: &str, fallback: &str) -> String {
+    let name = sanitize_segment(raw, fallback);
+    crate::sanitize::sanitize_name(&name, "name").unwrap_or_else(|_| fallback.to_owned())
+}
+
+fn sanitize_segment(raw: &str, fallback: &str) -> String {
     let mut sanitized = raw
         .trim_matches(|c: char| !c.is_alphanumeric())
         .chars()
@@ -515,6 +703,20 @@ mod tests {
         let (wing, room) = derive_location(root, &file, false).unwrap();
         assert_eq!(wing, "glp1-companion-frontend");
         assert_eq!(room, "Views");
+    }
+
+    #[test]
+    fn folder_names_which_are_not_valid_locations_use_the_fallback() {
+        let root = Path::new("/tmp/x");
+        for (file, git, expected) in [
+            ("a/util.go", true, ("workspace", "general")),
+            ("日本語/util.go", true, ("workspace", "general")),
+            ("src/util.go", true, ("workspace", "src")),
+            ("a/b/util.go", false, ("general", "general")),
+        ] {
+            let (wing, room) = derive_location(root, &root.join(file), git).unwrap();
+            assert_eq!((wing.as_str(), room.as_str()), expected, "{file}");
+        }
     }
 
     #[test]

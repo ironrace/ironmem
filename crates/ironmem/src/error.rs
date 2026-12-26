@@ -104,6 +104,9 @@ pub enum MemoryError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    #[error("Mining already in progress for {0}")]
+    MiningBusy(String),
+
     #[error("Lock error: {0}")]
     Lock(String),
 
