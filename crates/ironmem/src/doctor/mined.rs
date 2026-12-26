@@ -119,7 +119,7 @@ fn mined_rows_check(newest: Result<Option<String>, MemoryError>, now: NaiveDateT
         )
         .with_hint(
             "only changed files are mined, so a workspace left unchanged that long looks the \
-             same; MCP writes do not count; the hook_mining line says whether the hooks mine",
+             same; MCP writes do not count; see hook_mining for hook settings and background results",
         )
     } else {
         Check::new(

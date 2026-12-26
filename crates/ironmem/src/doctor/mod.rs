@@ -20,6 +20,7 @@ use crate::db::schema::{Database, LATEST_SCHEMA_VERSION};
 mod hook_command;
 mod hooks;
 mod mined;
+mod mining_status;
 mod render;
 pub use render::render_text;
 
@@ -142,6 +143,7 @@ fn run_doctor_in(
         std::env::var_os("AGY_HOOKS_JSON").as_deref(),
     );
     checks.extend(hooks::claude_hook_checks_with_env(
+        cfg,
         home,
         process_mode,
         process_mining,
@@ -1860,7 +1862,7 @@ mod tests {
         with_daemon_checks(cfg, run_doctor_in(cfg, Some(home), None, None)).await
     }
 
-    fn test_doctor_config(dir: &Path) -> Config {
+    pub(super) fn test_doctor_config(dir: &Path) -> Config {
         Config {
             db_path: dir.join("m.sqlite3"),
             model_dir: dir.join("models"),

@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::config::McpAccessMode;
+use crate::config::{Config, McpAccessMode};
+use crate::ingest::permission::HookMining;
 
 use super::hook_command::{
     best_result, source_label, HookCommand, ModeEnv, ModeError, ModeSource, Program,
@@ -203,8 +204,8 @@ fn read_only_hint(events: &[&str], fix: ReadOnlyFix) -> String {
         ),
     };
     format!(
-        "expected outside a plugin install: MCP writes and prompt recall still work. A cheaper \
-         way to mine without the plugin is tracked in #418. To mine now, {fix}; each run then \
+        "expected outside a plugin install: MCP writes and prompt recall still work. For background mining, run \
+         scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; each run then \
          loads the embedding model and rebuilds the vector index"
     )
 }
@@ -268,7 +269,7 @@ const SETTINGS_SIZE_CAP: u64 = 8 << 20;
 /// (C0, DEL, C1) in its `escape_default` form, so a path or mode holding a
 /// newline or an escape sequence cannot break or restyle doctor's lines.
 /// Other text is unchanged.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
@@ -399,6 +400,7 @@ impl SettingsEnv {
 /// Doctor's mode and mining permission are passed in so tests
 /// don't mutate the process environment.
 pub(super) fn claude_hook_checks_with_env(
+    cfg: &Config,
     home: Option<&Path>,
     process_env_mode: Option<&str>,
     process_mining: Option<&str>,
@@ -500,7 +502,7 @@ pub(super) fn claude_hook_checks_with_env(
             // A `Maybe` here needs a dynamic hand-wired copy (the plugin's copy
             // never has one), which `split_hand_wired` already reports.
             let (failures, _) = startup_failures(&candidates, ctx);
-            let mut mining = mining_check(&candidates, ctx, Some(&hand_wired));
+            let mut mining = mining_check(cfg, &candidates, ctx, Some(&hand_wired));
             if mined_only_by_hand_wired(&wired, &candidates, ctx) {
                 add_hint(&mut mining, PLUGIN_OVERRIDE_HINT);
             }
@@ -534,7 +536,7 @@ pub(super) fn claude_hook_checks_with_env(
                 &may_fail,
                 trusted_env,
             );
-            let mut mining = mining_check(&wired, ctx, None);
+            let mut mining = mining_check(cfg, &wired, ctx, None);
             if env.not_string {
                 add_hint(&mut hooks_line, ENV_NOT_STRING_HINT);
                 add_hint(&mut mining, ENV_NOT_STRING_HINT);
@@ -1364,7 +1366,12 @@ fn mining_headline(mined: &[&str], not_mined: &[&str], unknown: &[&str]) -> Stri
 /// with [`HINT_JOINER`]. `hand_wired` is `Some` on the plugin path, where
 /// the miners are the plugin's hooks plus those hand-wired copies; a miner
 /// that mines only through the plugin's copy gets [`PLUGIN_HEDGE`].
-fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredHooks>) -> Check {
+fn mining_check(
+    cfg: &Config,
+    wired: &WiredHooks,
+    ctx: Context<'_>,
+    hand_wired: Option<&WiredHooks>,
+) -> Check {
     let plugin = hand_wired.is_some();
     // True when the hand-wired copies of `hook` mine without the plugin's.
     let hand_wired_mines = |hook: &PluginHook| {
@@ -1380,9 +1387,21 @@ fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredH
     let (mut mined, mut not_mined, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
     let mut causes: Vec<CauseGroup> = Vec::new();
+    let mut background = Vec::new();
     for (hook, commands) in miners {
         let event = hook.event;
-        let run = event_mode(hook, commands, ctx);
+        let candidates = runs(hook, commands, ctx);
+        // best_result ranks access modes, which tie for bare and opted-in
+        // commands. A trusted run still takes precedence for this event.
+        let worker = !plugin
+            && candidates
+                .iter()
+                .any(|r| r.mining == Some(HookMining::Background));
+        let run = best_result(candidates);
+        if worker && !can_mine(&run) {
+            background.push(event);
+            continue;
+        }
         let label = source_label(run.source);
         let mines = can_mine(&run);
         lines.push(match run.mode {
@@ -1444,6 +1463,17 @@ fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredH
             }
         });
     }
+    if !background.is_empty() {
+        let mut check = super::mining_status::check(cfg, &background);
+        if !lines.is_empty() {
+            check.summary.push_str(&format!("; {}", lines.join("; ")));
+        }
+        for group in causes {
+            check.status = CheckStatus::Warn;
+            add_hint(&mut check, &group.cause.hint(&group.events));
+        }
+        return check;
+    }
     let summary = format!(
         "{} — {}",
         mining_headline(&mined, &not_mined, &unknown),
@@ -1495,7 +1525,8 @@ mod tests {
     use super::*;
 
     fn claude_hook_checks(home: Option<&Path>, mode: Option<&str>) -> [Check; 2] {
-        claude_hook_checks_with_env(home, mode, None)
+        let cfg = super::super::tests::test_doctor_config(home.unwrap_or(Path::new("")));
+        claude_hook_checks_with_env(&cfg, home, mode, None)
     }
 
     #[test]
@@ -1718,7 +1749,11 @@ mod tests {
             "{}",
             checks[1].summary
         );
-        assert!(checks[1].hint.as_deref().unwrap().contains("#418"));
+        assert!(checks[1]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("scripts/install-ironmem.sh --hook-mining"));
     }
 
     #[test]
@@ -2712,7 +2747,7 @@ mod tests {
     fn read_only_text(commands: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, \
              prefix the {commands} with IRONMEM_MCP_MODE=trusted; each run then loads \
              the embedding model and rebuilds the vector index"
         )
@@ -3942,7 +3977,7 @@ mod tests {
     fn exec_read_only_text(entries: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, in \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, in \
              the {entries} (exec form, args set) make env the command and put \
              IRONMEM_MCP_MODE=trusted, then the program, first in args; each run then loads \
              the embedding model and rebuilds the vector index"
@@ -4075,7 +4110,7 @@ mod tests {
     fn read_only_text_fixed_by(fix: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, {fix}; \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; \
              each run then loads the embedding model and rebuilds the vector index"
         )
     }
@@ -4219,11 +4254,11 @@ mod tests {
             c[1].summary
         );
     }
-    /// The bare-read-only hint with `fix` as its "To mine now" clause.
+    /// The bare-read-only hint with `fix` as its "To mine synchronously" clause.
     fn read_only_with(fix: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, {fix}; \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; \
              each run then loads the embedding model and rebuilds the vector index"
         )
     }
