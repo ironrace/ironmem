@@ -285,7 +285,10 @@ fn mine(
             break;
         }
         // Keep deferred paths in files_left without walking the tree again.
-        if !scan.exclusions.can_remove(root, Path::new(&key)) {
+        if !scan
+            .exclusions
+            .can_remove(root, Path::new(&key), &scan.listed)
+        {
             continue;
         }
         attempted = true;
@@ -1279,6 +1282,60 @@ mod tests {
         .unwrap();
         assert_eq!((result.removed, result.files_left), (3, 1));
         assert_eq!(contents(&app), ["new", "restored.md"]);
+    }
+
+    #[test]
+    fn case_only_rename_retires_the_previous_source() {
+        let (_tmp, app, root) = fixture();
+        let old = root.as_path().join("Note.md");
+        let new = root.as_path().join("note.md");
+        fs::write(&old, "note").unwrap();
+        assert_eq!(once(&app, &root).files, 1);
+        fs::rename(&old, &new).unwrap();
+        let result = once(&app, &root);
+        assert_eq!((result.removed, result.outcome), (1, Outcome::Complete));
+        let rows = app.db.get_drawers(None, None, 2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source_file, new.display().to_string());
+    }
+
+    #[test]
+    fn directory_replaced_by_file_retires_descendants() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path().join("sub");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("note.md"), "old").unwrap();
+        fs::write(root.as_path().join("keep.md"), "keep").unwrap();
+        assert_eq!(once(&app, &root).files, 2);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, "file").unwrap();
+        let result = once(&app, &root);
+        assert_eq!((result.removed, result.outcome), (1, Outcome::Complete));
+        assert_eq!(contents(&app), ["keep"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_link_retires_descendants_only_inside_workspace() {
+        let (tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("note.md"), "note").unwrap();
+        fs::write(dir.join("keep.md"), "keep").unwrap();
+        assert_eq!(once(&app, &root).files, 2);
+        let outside = tmp.path().join("outside");
+        fs::rename(&sub, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+        assert_eq!(once(&app, &root).removed, 0);
+        assert_eq!(contents(&app), ["keep", "note"]);
+        fs::remove_file(&sub).unwrap();
+        let moved = dir.join("moved");
+        fs::rename(&outside, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &sub).unwrap();
+        let result = once(&app, &root);
+        assert_eq!((result.removed, result.outcome), (1, Outcome::Complete));
+        assert_eq!(contents(&app), ["keep", "note"]);
     }
 
     #[cfg(unix)]

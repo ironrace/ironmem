@@ -56,24 +56,49 @@ pub(crate) struct Oversized {
 #[derive(Default)]
 pub(super) struct Exclusions {
     ignored: HashSet<PathBuf>,
+    links: HashSet<PathBuf>,
     ineligible: HashSet<PathBuf>,
 }
 
 impl Exclusions {
-    pub fn can_remove(&self, root: &MiningRoot, path: &Path) -> bool {
-        // A checkout can replace a file while we embed. A metadata error
-        // does not prove absence, and a reappearing file needs another run.
-        match path.symlink_metadata() {
-            Err(e) => return e.kind() == io::ErrorKind::NotFound,
-            Ok(_) if path.ancestors().any(|p| self.ignored.contains(p)) => return true,
-            Ok(_) if !self.ineligible.contains(path) => return false,
-            Ok(_) => {}
+    pub fn can_remove(&self, root: &MiningRoot, path: &Path, listed: &HashSet<String>) -> bool {
+        // The walker deliberately never enters directory links. Only retire
+        // descendants of an observed link if it still points inside the root.
+        let link = path.ancestors().skip(1).find(|p| self.links.contains(*p));
+        if let Some(parent) = link {
+            if !parent.is_symlink() || !root.contains_target(parent) {
+                return false;
+            }
+        }
+        // A checkout can replace a file while we embed. Only absence or a
+        // non-directory ancestor proves this path can no longer be a file.
+        let metadata = match path.symlink_metadata() {
+            Err(e) => {
+                return matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                )
+            }
+            Ok(metadata) => metadata,
+        };
+        let Ok(target) = path.canonicalize() else {
+            return false;
+        };
+        if !target.starts_with(root.as_path()) {
+            return false;
+        }
+        if link.is_some() || path.ancestors().any(|p| self.ignored.contains(p)) {
+            return true;
+        }
+        if !self.ineligible.contains(path) {
+            // Case-insensitive volumes still resolve the old spelling after
+            // a rename. Require the walk to have seen its replacement.
+            return !metadata.is_symlink()
+                && target != path
+                && listed.contains(target.to_string_lossy().as_ref());
         }
         // Recheck only this candidate. An empty, binary or oversized file
         // may have become mineable again since the walk.
-        if !root.contains_target(path) {
-            return false;
-        }
         let Ok(metadata) = path.metadata() else {
             return false;
         };
@@ -185,6 +210,9 @@ fn scan_with_hidden(
             continue;
         };
         let path = entry.path();
+        if kind.is_symlink() {
+            result.exclusions.links.insert(path.clone());
+        }
         if should_skip_entry(&path) || ignored(&rules, &global, &path, kind.is_dir(), hidden) {
             result.exclusions.ignored.insert(path);
             continue;
