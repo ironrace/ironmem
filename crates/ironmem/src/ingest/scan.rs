@@ -157,26 +157,30 @@ fn scan_with_hidden(
     };
     let mut clean = true;
     let mut rules = Vec::new();
-    if !hidden {
-        // Git rules above the nearest repository can never match. Do not let
-        // an unrelated file such as ~/.gitignore decide whether we can scan.
-        let repo = root.as_path().ancestors().find(|dir| is_repo(dir));
-        for parent in root
-            .as_path()
-            .ancestors()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
+    // Check each directory before loading its own rules, just as a walk
+    // from the repository root would. An excluded cwd is not a complete
+    // inventory and must never authorize removal of existing rows.
+    let repo = root.as_path().ancestors().find(|dir| is_repo(dir));
+    let ancestors: Vec<_> = root.as_path().ancestors().collect();
+    for pair in ancestors.windows(2).rev() {
+        if start.elapsed() >= limits.max_time {
+            return result;
+        }
+        let (parent, child) = (pair[1], pair[0]);
+        let git = repo.is_some_and(|repo| parent.starts_with(repo));
+        if hidden && !git {
+            continue;
+        }
+        let Some(layer) = Rules::load_ancestor(root, parent, git, hidden) else {
+            return result;
+        };
+        rules.push(layer);
+        // Above the repository only explicit .ignore rules apply. A hidden
+        // ancestor may itself host checkouts, including agent worktrees.
+        if (git && should_skip_entry(child))
+            || ignored(&rules, &global, child, true, hidden || !git)
         {
-            if start.elapsed() >= limits.max_time {
-                return result;
-            }
-            let git = repo.is_some_and(|repo| parent.starts_with(repo));
-            let Some(layer) = Rules::load_ancestor(root, parent, git) else {
-                return result;
-            };
-            rules.push(layer);
+            return result;
         }
     }
     let Ok(entries) = root.as_path().read_dir() else {
@@ -245,12 +249,17 @@ fn scan_with_hidden(
 }
 
 // Gitignore::global discards I/O errors and anchors patterns to the process
-// cwd. The worker runs in hook_state, so anchor them to the checked workspace.
+// cwd. Use the nearest repository even when a hook starts in a subfolder.
 fn global_rules(root: &MiningRoot, path: Option<PathBuf>) -> Option<Gitignore> {
     let Some(path) = path else {
         return Some(Gitignore::empty());
     };
-    load_rules(root.as_path(), path, None)
+    let base = root
+        .as_path()
+        .ancestors()
+        .find(|dir| is_repo(dir))
+        .unwrap_or(root.as_path());
+    load_rules(base, path, None)
 }
 
 fn load_rules(dir: &Path, path: PathBuf, root: Option<&MiningRoot>) -> Option<Gitignore> {
@@ -294,7 +303,7 @@ impl Rules {
     // Directories above the workspace are not part of the project being
     // scanned. Follow a linked ignore file there (dotfile managers create
     // them), as the manual walker does. `git` is false above the repository.
-    fn load_ancestor(root: &MiningRoot, dir: &Path, git: bool) -> Option<Self> {
+    fn load_ancestor(root: &MiningRoot, dir: &Path, git: bool, hidden: bool) -> Option<Self> {
         let (repo, exclude) = if git {
             Self::repository(root, dir)?
         } else {
@@ -302,7 +311,11 @@ impl Rules {
         };
         Some(Self {
             repo,
-            ignore: load_rules(dir, dir.join(".ignore"), None)?,
+            ignore: if hidden {
+                Gitignore::empty()
+            } else {
+                load_rules(dir, dir.join(".ignore"), None)?
+            },
             git: if git {
                 load_rules(dir, dir.join(".gitignore"), None)?
             } else {
@@ -611,6 +624,38 @@ mod tests {
     }
 
     #[test]
+    fn starting_inside_an_excluded_directory_cannot_bypass_ancestor_rules() {
+        let (tmp, root) = fixture();
+        let repo = root.as_path();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".gitignore"), "private/\npublic/\n!public/\n").unwrap();
+        fs::write(repo.join(".git/info/exclude"), "local/\n").unwrap();
+        fs::write(repo.join(".ignore"), "excluded/\n").unwrap();
+        for (name, hidden, allowed) in [
+            ("private", false, false),
+            ("private/nested", false, false),
+            ("private/nested", true, false),
+            ("local/nested", false, false),
+            ("excluded/nested", false, false),
+            ("public/nested", false, true),
+        ] {
+            let path = repo.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("note.md"), "note").unwrap();
+            let cwd = MiningRoot::check(&path, tmp.path(), &tmp.path().join("state")).unwrap();
+            let result =
+                scan_with_hidden(&cwd, &MineManifest::default(), &Limits::default(), hidden);
+            assert_eq!(
+                result.changed.len(),
+                usize::from(allowed),
+                "{name} hidden={hidden}"
+            );
+            assert_eq!(result.listed.len(), usize::from(allowed));
+            assert_eq!(result.complete, allowed);
+        }
+    }
+
+    #[test]
     fn limits_and_missing_root_prohibit_removal() {
         let (_tmp, root) = fixture();
         fs::write(root.as_path().join("text.md"), "text").unwrap();
@@ -671,6 +716,22 @@ mod tests {
         let excluded = |name: &str| ignored(&rules, &global, &dir.join(name), false, false);
         assert!(excluded("private.md"));
         assert!(!excluded("nested/private.md"));
+    }
+
+    #[test]
+    fn global_directory_exclusions_stay_anchored_when_cwd_is_nested() {
+        let (tmp, root) = fixture();
+        let repo = root.as_path();
+        fs::create_dir(repo.join(".git")).unwrap();
+        let private = repo.join("private");
+        let nested = private.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let cwd = MiningRoot::check(&nested, tmp.path(), &tmp.path().join("state")).unwrap();
+        let path = tmp.path().join("global-ignore");
+        fs::write(&path, "/private/\n").unwrap();
+        let global = global_rules(&cwd, Some(path)).unwrap();
+        assert!(global.matched(&private, true).is_ignore());
+        assert!(!global.matched(nested.join("private"), true).is_ignore());
     }
 
     #[cfg(unix)]
