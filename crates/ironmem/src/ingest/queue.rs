@@ -245,7 +245,7 @@ impl WorkerLock {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ingest::queue::*;
     use std::sync::Barrier;
 
     fn fixture() -> (tempfile::TempDir, Queue, MiningRoot) {

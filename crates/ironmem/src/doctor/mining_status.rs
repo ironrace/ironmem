@@ -12,8 +12,8 @@ use crate::error::MemoryError;
 use crate::ingest::queue::Queue;
 use crate::ingest::status::{self, Outcome, RunResult};
 
-use super::hooks::{shown, HOOK_MINING_KEY};
-use super::{Check, CheckStatus};
+use crate::doctor::hooks::{shown, HOOK_MINING_KEY};
+use crate::doctor::{Check, CheckStatus};
 
 pub(super) fn check(cfg: &Config, events: &[&str]) -> Check {
     let label = format!("{} background mining", events.join(" and "));

@@ -145,7 +145,7 @@ mod locking {
     use sha2::{Digest, Sha256};
     use tracing_subscriber::prelude::*;
 
-    use super::{mine_directory, App};
+    use crate::{mine_directory, App};
 
     fn key(root: &Path) -> String {
         format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()))[..16].to_owned()

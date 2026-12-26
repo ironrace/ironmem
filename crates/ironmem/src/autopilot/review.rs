@@ -2652,7 +2652,7 @@ pub(super) struct LaterRoundContext {
 
 impl LaterRoundContext {
     pub(super) fn structured_context(&self) -> String {
-        use super::review_prompt::quote_earlier;
+        use crate::autopilot::review_prompt::quote_earlier;
         let job = if self.last_review_asked_for_changes {
             "Verify the fix against the earlier findings."
         } else {

@@ -1,12 +1,12 @@
 //! Public projection of an assessment. Keep prompts, paths to private checkouts,
 //! raw output and temporary test source out of reports and GitHub comments.
-use super::assessment::{self, Assessment};
-use super::evidence::{self, Decision, DecisionDetail, HoldReason};
-use super::focused::Outcome;
-use super::merge::MergeHold;
-use super::review::structured::{Finding, Slot};
-use super::review::{ReviewVerdict, RiskClass};
-use super::tier::{Tier, Trigger};
+use crate::autopilot::assessment::{self, Assessment};
+use crate::autopilot::evidence::{self, Decision, DecisionDetail, HoldReason};
+use crate::autopilot::focused::Outcome;
+use crate::autopilot::merge::MergeHold;
+use crate::autopilot::review::structured::{Finding, Slot};
+use crate::autopilot::review::{ReviewVerdict, RiskClass};
+use crate::autopilot::tier::{Tier, Trigger};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 use serde::{Deserialize, Serialize};
@@ -419,7 +419,7 @@ pub(super) fn remediation_reason(
     selected: Slot,
     reason: &str,
 ) -> Result<String, MemoryError> {
-    use super::remediate::MAX_FINDINGS_CHARS;
+    use crate::autopilot::remediate::MAX_FINDINGS_CHARS;
     // Rebuild the fixing agent's brief independently of the later-review
     // excerpt. Reproductions have first claim on its entire budget.
     let mut objections = Vec::new();
@@ -504,7 +504,7 @@ impl CheckResult {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::autopilot::evidence_report::*;
     #[test]
     fn oversized_second_finding_is_replaced_with_its_artifact_reference() {
         let check = |name: &str, id: &str| CheckResult {

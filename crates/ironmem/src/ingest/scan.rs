@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(saved["files"]["new"]["mtime_ns"], 123);
         assert!(saved["files"]["old"].get("size").is_none());
     }
-    use super::*;
+    use crate::ingest::scan::*;
 
     fn scan(root: &MiningRoot, manifest: &MineManifest, limits: &Limits) -> Scan {
         scan_with_hidden(root, manifest, limits, limits.mine_hidden)

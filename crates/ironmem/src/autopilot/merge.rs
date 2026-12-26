@@ -93,7 +93,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::evidence_report::Report;
 use super::gh::{self, BranchProtection, GhRunner, MergeStrategy, PrSnapshot};
 use super::labels::{self, AgentLabel};
 use super::lineage::MAX_LINEAGE_FIELD_CHARS;
@@ -103,6 +102,7 @@ use super::{
     validate_repo, zero_embedding, IssueRef, ADDED_BY, ISSUE_ENTITY_TYPE, MAX_ISSUE_EDGES, ROOM,
     WING,
 };
+use crate::autopilot::evidence_report::Report;
 use crate::db::knowledge_graph::KnowledgeGraph;
 use crate::db::schema::Database;
 use crate::error::MemoryError;
@@ -603,7 +603,7 @@ pub(super) fn execute_live(
     settings: &super::coordinator::Settings,
     advance_snapshot: Option<&super::snapshot::SnapshotKey>,
 ) -> Result<MergeExecution, MemoryError> {
-    use super::{assessment, coordinator, evidence};
+    use crate::autopilot::{assessment, coordinator, evidence};
     execute_guarded(db, gh, request, |gh, pr| {
         let issue = request.issue;
         let missing = Some(MergeHold::MissingEvidence);

@@ -127,11 +127,11 @@ fn blocked_system_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ingest::permission::*;
 
     #[test]
     fn explicit_mode_takes_precedence_over_opt_in() {
-        use HookMining::{Background, InHook, Off};
+        use crate::ingest::permission::HookMining::{Background, InHook, Off};
 
         for (mode, mining, expected) in [
             (Some("trusted"), None, InHook),

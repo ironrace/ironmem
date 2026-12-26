@@ -368,9 +368,9 @@ fn store_fault(error: &MemoryError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::bootstrap::mined_workspace_roots;
     use crate::config::McpAccessMode;
+    use crate::ingest::bounded::*;
     use crate::ingest::{load_manifest, manifest_path_for_root, mine_directory, root_key};
     use crate::mcp::app::App;
     use std::fs;

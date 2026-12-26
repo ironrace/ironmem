@@ -254,7 +254,7 @@ fn absent_model_keeps_noop() {
 
 #[cfg(unix)]
 mod stages {
-    use super::*;
+    use crate::*;
     use ironrace_embed::{embedder::ensure_model_in_dir, Embedder};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};

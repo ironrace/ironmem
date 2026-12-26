@@ -6,21 +6,21 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::assessment::{
+use crate::autopilot::assessment::{
     self, Assessment, CheckEvidence, ReviewBatch, ReviewEvidence, ReviewFailure, SourceIdentity,
     State,
 };
-use super::budget::ReviewLimits;
-use super::focused::{self, Artifact, Check};
-use super::gh::GhRunner;
-use super::review::{
+use crate::autopilot::budget::ReviewLimits;
+use crate::autopilot::focused::{self, Artifact, Check};
+use crate::autopilot::gh::GhRunner;
+use crate::autopilot::review::{
     self, round,
     structured::{Category, Request, ReviewError, Slot, OPUS_MODEL},
     PrReview, ReviewOutcome, ReviewRequest, ReviewRound, ReviewerKind,
 };
-use super::snapshot::{Snapshot, SnapshotKey};
-use super::tier::Tier;
-use super::{evidence, gate_config, IssueRef};
+use crate::autopilot::snapshot::{Snapshot, SnapshotKey};
+use crate::autopilot::tier::Tier;
+use crate::autopilot::{evidence, gate_config, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -745,7 +745,7 @@ fn hosted_review(
     limits: ReviewLimits,
     timeout: Duration,
 ) -> Result<Result<ReviewOutcome, review::ReviewRefusal>, MemoryError> {
-    use super::budget::{self, ReviewAdmission, ReviewCharge};
+    use crate::autopilot::budget::{self, ReviewAdmission, ReviewCharge};
     let bin = super::gh::resolve_gh_binary()?;
     let key = &a.key;
     let ReviewBatch { date, id } = claim(db, a)?;

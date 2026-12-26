@@ -477,8 +477,8 @@ pub(super) fn settle_round(
     round: Option<super::review::ReviewRound>,
     gate_green: bool,
 ) -> Result<(Decision, Option<String>), crate::error::MemoryError> {
-    use super::assessment::{self, State};
-    use super::review::{self, ReviewRecord};
+    use crate::autopilot::assessment::{self, State};
+    use crate::autopilot::review::{self, ReviewRecord};
     let decision = derive_stored(db, &supplied.key, selected, false)?;
     let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
     let checks = assessment::check_results(db, &supplied.key, supplied.round)?;

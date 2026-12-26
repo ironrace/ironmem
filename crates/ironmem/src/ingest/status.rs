@@ -278,9 +278,9 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[cfg(unix)]
     use crate::ingest::queue::{Queue, WorkerLock};
+    use crate::ingest::status::*;
 
     #[test]
     fn relative_store_is_scoped_to_working_directory() {
