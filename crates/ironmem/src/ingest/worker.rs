@@ -47,12 +47,8 @@ pub(crate) fn request(
 
     let home = dirs::home_dir()
         .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
-    let root = match MiningRoot::check(path, &home, &config.state_dir) {
-        Ok(root) => root,
-        Err(error) => {
-            record(config, path, Outcome::Refused, &error.to_string());
-            return Ok(());
-        }
+    let Some(root) = checked_root(config, &home, path) else {
+        return Ok(());
     };
     let queue = Queue::for_store(&config.state_dir, &config.db_path);
     queue.request(&root)?;
@@ -167,8 +163,7 @@ fn mine(
     path: &Path,
     embedder: &mut Option<Embedder>,
 ) -> Result<bool, MemoryError> {
-    let Ok(root) = MiningRoot::check(path, home, &config.state_dir) else {
-        record(config, path, Outcome::Refused, "workspace refused");
+    let Some(root) = checked_root(config, home, path) else {
         return Ok(false);
     };
     let db = Database::open(&config.db_path)?;
@@ -194,8 +189,40 @@ fn mine(
     db.with_connection(|conn| Ok(conn.total_changes() != before))
 }
 
+fn checked_root(config: &Config, home: &Path, path: &Path) -> Option<MiningRoot> {
+    match MiningRoot::check(path, home, &config.state_dir) {
+        Ok(root) => Some(root),
+        Err(error) => {
+            record(config, path, Outcome::Refused, &error.to_string());
+            None
+        }
+    }
+}
+
 fn record(config: &Config, path: &Path, outcome: Outcome, message: &str) {
     if status::record(config, path, outcome, message).is_err() {
         tracing::warn!("Could not save workspace mining status");
     }
+}
+
+#[test]
+fn worker_refusal_records_the_reason_before_opening_the_store() {
+    use crate::config::{EmbedMode, McpAccessMode};
+
+    let home = tempfile::tempdir().unwrap();
+    let config = Config {
+        db_path: home.path().join("memory.sqlite"),
+        state_dir: home.path().join(".ironrace-memory/hook_state"),
+        model_dir: home.path().join("model"),
+        model_dir_explicit: true,
+        mcp_access_mode: McpAccessMode::ReadOnly,
+        embed_mode: EmbedMode::Noop,
+    };
+    fs::create_dir_all(&config.state_dir).unwrap();
+    assert!(!mine(&config, home.path(), home.path(), &mut None).unwrap());
+    let status = status::load(&config, home.path()).unwrap().unwrap();
+    assert_eq!(status.outcome, Outcome::Refused);
+    let error = status.error.unwrap();
+    assert!(error.contains("home directory"), "{error}");
+    assert!(!config.db_path.exists());
 }

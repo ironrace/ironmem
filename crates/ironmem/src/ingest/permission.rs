@@ -56,14 +56,24 @@ impl MiningRoot {
         // independently in case hook_state is itself a symlink.
         let in_data_dir = state_dir.ends_with("hook_state")
             && root.starts_with(state_dir.with_file_name("").canonicalize()?);
-        if !root.is_dir()
-            || home.canonicalize()?.starts_with(&root)
-            || blocked_system_path(&root)
-            || in_data_dir
-            || root.starts_with(state_dir.canonicalize()?)
-        {
+        if !root.is_dir() {
             return Err(MemoryError::Validation(
-                "Refused background mining root".into(),
+                "Mining root is not a directory".into(),
+            ));
+        }
+        if home.canonicalize()?.starts_with(&root) {
+            return Err(MemoryError::Validation(
+                "Cannot mine the home directory or its ancestors".into(),
+            ));
+        }
+        if blocked_system_path(&root) {
+            return Err(MemoryError::Validation(
+                "Cannot mine a protected system directory".into(),
+            ));
+        }
+        if in_data_dir || root.starts_with(state_dir.canonicalize()?) {
+            return Err(MemoryError::Validation(
+                "Cannot mine inside the ironmem data directory".into(),
             ));
         }
         Ok(Self(root))

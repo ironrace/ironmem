@@ -4456,12 +4456,22 @@ mod tests {
         let queue = Queue::for_store(&config.state_dir, &config.db_path);
         assert!(!queue.dir().exists());
 
-        let refused = Path::new("relative");
-        assert_eq!(run(refused, missing), run(refused, None));
-        let status = status::load(config, refused).unwrap().unwrap();
-        assert_eq!(status.outcome, Outcome::Refused);
-        assert!(status.error.unwrap().contains("absolute path"));
-        assert!(!queue.dir().exists());
+        let home = dirs::home_dir().unwrap();
+        let file = project.join("README.md");
+        fs::write(&file, "test").unwrap();
+        for (refused, reason) in [
+            (Path::new("relative"), "absolute path"),
+            (&home, "home directory"),
+            (config.state_dir.parent().unwrap(), "data directory"),
+            (&file, "not a directory"),
+        ] {
+            assert_eq!(run(refused, missing), run(refused, None));
+            let status = status::load(config, refused).unwrap().unwrap();
+            assert_eq!(status.outcome, Outcome::Refused);
+            let error = status.error.unwrap();
+            assert!(error.contains(reason), "{refused:?}: {error}");
+            assert!(!queue.dir().exists());
+        }
 
         let blocked = config.state_dir.join("mine_queue");
         fs::write(&blocked, "").unwrap();
