@@ -2,6 +2,8 @@
 
 pub mod lock;
 pub mod permission;
+#[allow(dead_code)] // Used by the bounded runner in Task 6.
+mod scan;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,10 @@ struct MineManifestEntry {
     content_hash: String,
     chunk_count: usize,
     updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mtime_ns: Option<u64>,
 }
 
 struct CandidateFile {
@@ -143,6 +149,8 @@ pub(crate) fn mine_directory_if(
                 MineManifestEntry {
                     content_hash: file.content_hash,
                     chunk_count: 0,
+                    size: None,
+                    mtime_ns: None,
                     updated_at: chrono::Utc::now().to_rfc3339(),
                 },
             );
@@ -195,6 +203,8 @@ pub(crate) fn mine_directory_if(
                 MineManifestEntry {
                     content_hash: file.content_hash,
                     chunk_count: chunks.len(),
+                    size: None,
+                    mtime_ns: None,
                     updated_at: chrono::Utc::now().to_rfc3339(),
                 },
             );
@@ -222,14 +232,7 @@ fn collect_candidate_files(
     root: &Path,
     include_hidden: bool,
 ) -> Result<Vec<CandidateFile>, MemoryError> {
-    let walker = WalkBuilder::new(root)
-        .standard_filters(!include_hidden)
-        .hidden(!include_hidden)
-        .git_ignore(true)
-        .git_exclude(true)
-        .filter_entry(|entry| !should_skip_entry(entry.path()))
-        .build();
-
+    let walker = candidate_walk(root, include_hidden);
     let mut files = Vec::new();
     for entry in walker {
         let entry = entry.map_err(|err| MemoryError::Io(std::io::Error::other(err.to_string())))?;
@@ -238,26 +241,37 @@ fn collect_candidate_files(
             continue;
         }
         let bytes = std::fs::read(path)?;
-        if bytes.contains(&0) {
-            continue;
+        if let Some(file) = candidate_from_bytes(path, bytes) {
+            files.push(file);
         }
-        let content = match String::from_utf8(bytes) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-        let trimmed = content.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(trimmed.as_bytes());
-        files.push(CandidateFile {
-            absolute_path: path.to_path_buf(),
-            content: trimmed.to_string(),
-            content_hash: format!("{:x}", hasher.finalize()),
-        });
     }
     Ok(files)
+}
+
+fn candidate_walk(root: &Path, include_hidden: bool) -> ignore::Walk {
+    WalkBuilder::new(root)
+        .standard_filters(!include_hidden)
+        .hidden(!include_hidden)
+        .git_ignore(true)
+        .git_exclude(true)
+        .filter_entry(|entry| !should_skip_entry(entry.path()))
+        .build()
+}
+
+fn candidate_from_bytes(path: &Path, bytes: Vec<u8>) -> Option<CandidateFile> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let content = String::from_utf8(bytes).ok()?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(CandidateFile {
+        absolute_path: path.to_path_buf(),
+        content: trimmed.to_string(),
+        content_hash: format!("{:x}", Sha256::digest(trimmed.as_bytes())),
+    })
 }
 
 fn should_skip_entry(path: &Path) -> bool {
@@ -291,6 +305,10 @@ fn is_candidate_file(path: &Path) -> bool {
         return false;
     }
 
+    has_candidate_name(path)
+}
+
+fn has_candidate_name(path: &Path) -> bool {
     let allowed = [
         "md", "txt", "rst", "py", "toml", "json", "yaml", "yml", "swift", "kt", "java", "js", "ts",
         "tsx", "jsx", "go", "rs", "sql", "html", "css", "sh",
