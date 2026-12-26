@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::error::MemoryError;
-use crate::ingest::status::store_dir;
+use crate::ingest::status::{store_dir, store_key};
 use crate::mcp::app::App;
 use crate::mcp::readiness::ReadinessGate;
 
@@ -21,6 +21,9 @@ pub struct GlobalBootstrapState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceBootstrapState {
+    /// Missing on records written before database-specific mining state.
+    #[serde(default)]
+    pub store_key: Option<String>,
     pub workspace_root: String,
     pub initial_mine_completed: bool,
     pub last_mined_at: Option<String>,
@@ -126,7 +129,10 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
             .unwrap_or_else(|_| workspace.clone());
         let needs_mine = |root: &Path| {
             let state = load_workspace_state(&workspace_state_path(&app.config, root), root)?;
-            Ok::<_, MemoryError>(!state.initial_mine_completed)
+            Ok::<_, MemoryError>(
+                !state.initial_mine_completed
+                    || state.store_key != Some(store_key(&app.config.db_path)),
+            )
         };
         // Already-initialized workspaces need not wait for an ongoing refresh.
         // A first-use caller must check again after acquiring the root lock.
@@ -385,6 +391,7 @@ pub(crate) fn mined_workspace_roots(state_dir: &Path, db_path: &Path) -> Vec<Pat
     let Ok(entries) = std::fs::read_dir(store_dir(state_dir, db_path, "workspaces")) else {
         return Vec::new();
     };
+    let key = store_key(db_path);
     let mut roots: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -392,7 +399,11 @@ pub(crate) fn mined_workspace_roots(state_dir: &Path, db_path: &Path) -> Vec<Pat
         .filter_map(|path| {
             let raw = std::fs::read_to_string(&path).ok()?;
             match serde_json::from_str::<WorkspaceBootstrapState>(&raw) {
-                Ok(state) if state.initial_mine_completed && !state.workspace_root.is_empty() => {
+                Ok(state)
+                    if state.initial_mine_completed
+                        && state.store_key.as_ref() == Some(&key)
+                        && !state.workspace_root.is_empty() =>
+                {
                     Path::new(&state.workspace_root).canonicalize().ok()
                 }
                 Ok(_) => None,
@@ -412,6 +423,7 @@ pub fn record_workspace_mine(config: &Config, workspace_root: &Path) -> Result<(
     let workspace_state_path = workspace_state_path(config, workspace_root);
     let mut workspace_state = load_workspace_state(&workspace_state_path, workspace_root)?;
     workspace_state.initial_mine_completed = true;
+    workspace_state.store_key = Some(store_key(&config.db_path));
     workspace_state.last_mined_at = Some(chrono::Utc::now().to_rfc3339());
     save_json(&workspace_state_path, &workspace_state)
 }

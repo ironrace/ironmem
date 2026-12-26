@@ -177,3 +177,46 @@ fn bootstrap_mines_each_store_with_shared_home_independently() {
         );
     }
 }
+
+#[test]
+fn legacy_bootstrap_verifies_rows_before_accepting_unscoped_completion() {
+    let _env = ENV_MUTEX.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let _home = EnvGuard::set("HOME", &root);
+    let _disable = EnvGuard::set("IRONMEM_DISABLE_MIGRATION", "1");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let note = workspace.join("note.md");
+    std::fs::write(&note, "present in custom store only").unwrap();
+    let config = test_config(&root);
+    let app = App::new(config.clone()).unwrap();
+    let state = workspace_state_path(&config.state_dir, &workspace);
+    let manifest = config
+        .state_dir
+        .join("mine_manifests")
+        .join(state.file_name().unwrap());
+    for (path, value) in [
+        (
+            &state,
+            serde_json::json!({"initial_mine_completed": true, "workspace_root": workspace, "last_mined_at": null}),
+        ),
+        (
+            &manifest,
+            serde_json::json!({"version": 1, "root": workspace, "files": {
+                (note.to_str().unwrap()): {"content_hash": format!("{:x}", Sha256::digest(std::fs::read(&note).unwrap())), "chunk_count": 1, "updated_at": ""}
+            }}),
+        ),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+    let report = ensure_bootstrapped(&app, Some(&workspace)).unwrap();
+    assert!(report.initial_mine_ran);
+    assert_eq!(app.db.count_drawers(None).unwrap(), 1);
+    assert!(
+        !ensure_bootstrapped(&app, Some(&workspace))
+            .unwrap()
+            .initial_mine_ran
+    );
+}

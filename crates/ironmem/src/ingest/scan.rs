@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use crate::db::schema::Database;
 use crate::ingest::{
     candidate_from_bytes, has_candidate_name, include_hidden_paths, permission::MiningRoot,
     should_skip_entry, CandidateFile, MineManifest, MAX_FILE_BYTES,
@@ -58,8 +59,13 @@ pub(super) struct Scan {
     pub refreshed: Vec<Change>,
 }
 
-pub(super) fn scan(root: &MiningRoot, manifest: &MineManifest, limits: &Limits) -> Scan {
-    scan_with_hidden(root, manifest, limits, limits.mine_hidden)
+pub(super) fn scan(
+    root: &MiningRoot,
+    manifest: &MineManifest,
+    limits: &Limits,
+    db: &Database,
+) -> Scan {
+    scan_with_hidden(root, manifest, limits, limits.mine_hidden, Some(db))
 }
 
 fn scan_with_hidden(
@@ -67,6 +73,7 @@ fn scan_with_hidden(
     manifest: &MineManifest,
     limits: &Limits,
     hidden: bool,
+    db: Option<&Database>,
 ) -> Scan {
     let start = Instant::now();
     let now = SystemTime::now();
@@ -154,7 +161,7 @@ fn scan_with_hidden(
                 }
                 Err(_) => clean = false,
             }
-        } else if result.inspect(root, &path, manifest, now).is_err() {
+        } else if result.inspect(root, &path, manifest, now, db).is_err() {
             clean = false;
         }
     }
@@ -338,6 +345,7 @@ impl Scan {
         path: &Path,
         manifest: &MineManifest,
         now: SystemTime,
+        db: Option<&Database>,
     ) -> io::Result<()> {
         if !has_candidate_name(path) {
             return Ok(());
@@ -371,7 +379,9 @@ impl Scan {
             .and_then(|time| u64::try_from(time.as_nanos()).ok());
         let prior = manifest.files.get(&key);
         if mtime_ns.is_some()
-            && prior.is_some_and(|entry| entry.size == Some(size) && entry.mtime_ns == mtime_ns)
+            && prior.is_some_and(|entry| {
+                entry.verified && entry.size == Some(size) && entry.mtime_ns == mtime_ns
+            })
         {
             self.listed.insert(key);
             return Ok(());
@@ -380,6 +390,17 @@ impl Scan {
             return Ok(());
         };
         self.listed.insert(key);
+        let matches = match prior {
+            Some(entry) if entry.verified => entry.content_hash == file.content_hash,
+            Some(entry) => entry
+                .matches(
+                    db.ok_or_else(|| io::Error::other("legacy entry needs its store"))?,
+                    root.as_path(),
+                    &file,
+                )
+                .map_err(io::Error::other)?,
+            None => false,
+        };
         let change = Change {
             path: file.absolute_path,
             content_hash: file.content_hash,
@@ -387,7 +408,7 @@ impl Scan {
             mtime_ns,
             modified,
         };
-        if prior.is_some_and(|entry| entry.content_hash == change.content_hash) {
+        if matches {
             self.refreshed.push(change);
         } else {
             self.changed.push(change);
@@ -442,6 +463,19 @@ mod tests {
         assert!(saved["files"]["old"].get("size").is_none());
     }
     use super::*;
+
+    fn scan(root: &MiningRoot, manifest: &MineManifest, limits: &Limits) -> Scan {
+        scan_with_hidden(root, manifest, limits, limits.mine_hidden)
+    }
+
+    fn scan_with_hidden(
+        root: &MiningRoot,
+        manifest: &MineManifest,
+        limits: &Limits,
+        hidden: bool,
+    ) -> Scan {
+        super::scan_with_hidden(root, manifest, limits, hidden, None)
+    }
     use crate::ingest::{collect_candidate_files, MineManifestEntry};
 
     fn fixture() -> (tempfile::TempDir, MiningRoot) {
@@ -738,6 +772,7 @@ mod tests {
         manifest.files.insert(
             key.clone(),
             MineManifestEntry {
+                verified: true,
                 content_hash: change.content_hash,
                 chunk_count: 1,
                 updated_at: String::new(),

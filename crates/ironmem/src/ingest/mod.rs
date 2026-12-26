@@ -35,6 +35,10 @@ struct MineManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MineManifestEntry {
+    /// Old manifests were shared by all stores. Trust each legacy fingerprint
+    /// only after confirming that its chunks exist in this database.
+    #[serde(default)]
+    verified: bool,
     content_hash: String,
     chunk_count: usize,
     updated_at: String,
@@ -42,6 +46,56 @@ struct MineManifestEntry {
     size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mtime_ns: Option<u64>,
+}
+
+impl MineManifestEntry {
+    fn matches(
+        &self,
+        db: &Database,
+        root: &Path,
+        file: &CandidateFile,
+    ) -> Result<bool, MemoryError> {
+        if self.content_hash != file.content_hash {
+            return Ok(false);
+        }
+        if self.verified {
+            return Ok(true);
+        }
+        // A different database can have the same chunk count but older text.
+        // Compare deterministic row IDs, including the empty set for secrets.
+        let prepared = PreparedFile::new(root, root.join(".git").exists(), file)?;
+        let expected = prepared
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                mined_drawer_id(
+                    chunk,
+                    &prepared.wing,
+                    &prepared.room,
+                    &prepared.source_file,
+                    index,
+                )
+            })
+            .collect::<HashSet<_>>();
+        db.with_connection(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM drawers WHERE source_file = ?1 AND added_by = ?2",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![
+                prepared.source_file,
+                crate::db::drawers::MINED_ADDED_BY
+            ])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if !expected.contains(&row.get::<_, String>(0)?) {
+                    return Ok(false);
+                }
+                count += 1;
+            }
+            Ok(count == expected.len() && count == self.chunk_count)
+        })
+    }
 }
 
 struct CandidateFile {
@@ -125,13 +179,13 @@ pub(crate) fn mine_directory_if(
     );
     for file in &current_files {
         let key = file.absolute_path.display().to_string();
-        if manifest
-            .files
-            .get(&key)
-            .is_none_or(|entry| entry.content_hash != file.content_hash)
-        {
-            pending.insert(key);
+        if let Some(entry) = manifest.files.get_mut(&key) {
+            if entry.matches(&app.db, &root, file)? {
+                entry.verified = true;
+                continue;
+            }
         }
+        pending.insert(key);
     }
     journal.save(&pending)?;
     for removed in pending
@@ -162,6 +216,7 @@ pub(crate) fn mine_directory_if(
         manifest.files.insert(
             source_file,
             MineManifestEntry {
+                verified: true,
                 content_hash: file.content_hash,
                 chunk_count: prepared.chunks.len(),
                 updated_at: chrono::Utc::now().to_rfc3339(),

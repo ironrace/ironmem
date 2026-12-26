@@ -97,7 +97,7 @@ fn mine(
         .iter()
         .filter_map(|key| manifest.files.remove_entry(key))
         .collect();
-    let mut scan = scan::scan(root, &manifest, limits);
+    let mut scan = scan::scan(root, &manifest, limits, db);
     manifest.files.extend(uncertain);
     result.walk_incomplete = !scan.complete;
     result.oversized_count = scan.oversized.count;
@@ -155,7 +155,10 @@ fn mine(
     let mut dirty = false;
     for change in scan.refreshed {
         if let Some(entry) = manifest.files.get_mut(&change.path.display().to_string()) {
-            dirty |= entry.size != Some(change.size) || entry.mtime_ns != change.mtime_ns;
+            dirty |= !entry.verified
+                || entry.size != Some(change.size)
+                || entry.mtime_ns != change.mtime_ns;
+            entry.verified = true;
             entry.size = Some(change.size);
             entry.mtime_ns = change.mtime_ns;
         }
@@ -235,6 +238,7 @@ fn mine(
         manifest.files.insert(
             prepared.source_file,
             MineManifestEntry {
+                verified: true,
                 content_hash: change.content_hash,
                 chunk_count: prepared.chunks.len(),
                 updated_at: chrono::Utc::now().to_rfc3339(),
@@ -1036,5 +1040,61 @@ mod tests {
             1
         );
         assert_eq!(app.db.count_drawers(None).unwrap(), 2);
+    }
+
+    #[test]
+    fn legacy_manifest_reuses_valid_rows_repairs_missing_and_tracks_removals() {
+        let (tmp, _other, root) = fixture();
+        let mut app = App::open_for_test_at_path_with_mode(
+            &tmp.path().join("memory.sqlite3"),
+            McpAccessMode::Trusted,
+        )
+        .unwrap();
+        fs::remove_dir(&app.config.state_dir).unwrap();
+        app.config.state_dir = tmp.path().join("hook_state");
+        let dir = root.as_path();
+        let note = dir.join("missing.md");
+        for name in ["valid.md", "gone.md", "missing.md", "stale.md"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        mine_directory(&app, dir.to_str().unwrap()).unwrap();
+        app.db
+            .delete_drawers_by_source_file(note.to_str().unwrap())
+            .unwrap();
+        fs::remove_file(dir.join("gone.md")).unwrap();
+        let path = manifest_path_for_root(&app.config, dir);
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stale = dir.join("stale.md");
+        fs::write(&stale, "replacement").unwrap();
+        raw["files"][stale.to_str().unwrap()]["content_hash"] = scan::read_candidate(&root, &stale)
+            .unwrap()
+            .unwrap()
+            .content_hash
+            .into();
+        for entry in raw["files"].as_object_mut().unwrap().values_mut() {
+            entry.as_object_mut().unwrap().remove("verified");
+        }
+        fs::write(&path, raw.to_string()).unwrap();
+        let result = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut |chunks| {
+                assert!(chunks == ["missing.md"] || chunks == ["replacement"]);
+                vectors(chunks)
+            },
+        )
+        .unwrap();
+        assert_eq!((result.files, result.removed), (2, 1));
+        let mut contents = app
+            .db
+            .get_drawers(None, None, 10)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.content)
+            .collect::<Vec<_>>();
+        contents.sort();
+        assert_eq!(contents, ["missing.md", "replacement", "valid.md"]);
     }
 }
