@@ -140,13 +140,14 @@ SKIP_BUILD=0
 SKIP_SKILLS=0
 SKIP_WIRING=0
 SKIP_HOOKS=0
+HOOK_MINING=0
 FORCE_SKILLS=0
 FORCE_WIRING=0
 
 usage() {
   cat <<'EOF'
 Usage: scripts/install-ironmem.sh [--skip-build] [--skip-skills] [--skip-wiring]
-                                  [--skip-hooks] [--force-skills] [--force-wiring]
+                                  [--skip-hooks | --hook-mining] [--force-skills] [--force-wiring]
 
 Options:
   --skip-build     Install the existing target/release/ironmem binary.
@@ -162,6 +163,9 @@ Options:
                    wired when the ironmem plugin is enabled in settings.json,
                    and without jq the entries are printed instead.
                    CLAUDE_SETTINGS_JSON overrides the settings path.
+  --hook-mining    Request background workspace mining from Claude Code Stop
+                   and PreCompact. Requires hook wiring. Explicit MCP modes
+                   take precedence.
   --force-skills   Compatibility flag. Bundled skill/agent/command/prompt
                    files update by default (three-way merged for Codex/Claude,
                    overwritten in the Muse managed store); use --skip-skills
@@ -189,6 +193,9 @@ for arg in "$@"; do
     --skip-wiring)
       SKIP_WIRING=1
       ;;
+    --hook-mining)
+      HOOK_MINING=1
+      ;;
     --skip-hooks)
       SKIP_HOOKS=1
       ;;
@@ -209,6 +216,11 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+if [[ "$HOOK_MINING" -eq 1 && ( "$SKIP_HOOKS" -eq 1 || "$SKIP_WIRING" -eq 1 ) ]]; then
+  echo "ERROR: --hook-mining requires hook wiring. Remove --skip-hooks and --skip-wiring." >&2
+  exit 2
+fi
 
 validate_packaged_skills() {
   local harness="$1"
@@ -844,14 +856,15 @@ register_json_mcpservers() {
 # running the installed binary directly. They carry no IRONMEM_MCP_MODE, so
 # unless settings.json's env sets one (or Claude Code inherits one) they run
 # read-only: SessionStart context and UserPromptSubmit recall work, and Stop
-# and PreCompact skip mining (a cheaper way to mine outside the plugin is
-# #418). `ironmem doctor` reports that on its hook_mining line. The line
+# and PreCompact skip mining unless opted in with --hook-mining.
+# `ironmem doctor` reports that on its hook_mining line. The line
 # printed after wiring reads the file's env.IRONMEM_MCP_MODE: trusted (trimmed,
 # any case, as McpAccessMode::parse reads it) mines, any other string does
 # not, and with none there it names the environment Claude Code is launched
 # with, which decides and which this script cannot see.
 #
-# The merge only appends. An event that already runs `ironmem hook <name>`
+# Except for --hook-mining upgrading exact installer commands, the merge
+# only appends. An event that already runs `ironmem hook <name>`
 # (from any path, or through the plugin's ironmem-hook.sh) is left alone, and
 # so is every other hook and key. A run whose program or script word uses
 # ${CLAUDE_PLUGIN_ROOT} does not count: Claude Code leaves that variable unset
@@ -1326,6 +1339,19 @@ _print_indented() {
   done
 }
 
+_claude_hook_command() {
+  if [[ "$HOOK_MINING" -eq 1 && ( "$1" == stop || "$1" == precompact ) ]]; then
+    printf 'IRONMEM_HOOK_MINING=1 '
+  fi
+  printf '%s hook %s --harness claude-code' "$HOOK_PROGRAM" "$1"
+}
+
+_print_hook_mining_help() {
+  echo "    With IRONMEM_MCP_MODE unset, opted-in hooks request background mining of changed workspace files."
+  echo "    It skips transcripts, ignored files, links outside the workspace and files over 512 KB."
+  echo "    To turn off this opt-in, delete IRONMEM_HOOK_MINING=1 from the Stop and PreCompact commands."
+}
+
 # Says whether the mining hooks just added ($3, e.g. "Stop PreCompact") mine.
 # The commands carry no mode. settings file $2 (work copy $1) is read first,
 # as doctor reads it: an env.IRONMEM_MCP_MODE that reads as trusted (trimmed,
@@ -1345,6 +1371,13 @@ _print_mining_line() {
           else "other" end' "$work" 2>"$err_file")"; then
     echo "    WARN: jq failed reading env.IRONMEM_MCP_MODE in $settings, so this script cannot say whether $mining mine$see." >&2
     echo "          jq said: $(_first_line "$err_file")" >&2
+    return 0
+  fi
+  if [[ "$HOOK_MINING" -eq 1 ]]; then
+    case "$mode" in
+      trusted) echo "    env.IRONMEM_MCP_MODE in $settings selects trusted mode. Hooks using that mode mine independently of this opt-in." ;;
+      other) echo "    Hooks using env.IRONMEM_MCP_MODE from $settings do not mine because the mode is not trusted." ;;
+    esac
     return 0
   fi
   case "$mode" in
@@ -1433,7 +1466,7 @@ wire_claude_hooks() {
 # fail, and on failure WARN and return 0.
 _wire_claude_hooks_into() {
   local settings="$1" work="$2" next="$3" err_file="${2%/*}/jq.err"
-  local dir real real_dir before now pair event name rc err shape
+  local dir real real_dir before now pair event name rc err shape cmd plain kinds
   local added="" kept="" mining="" wired_too="" root_copies="" disabled=0
 
   if [[ -L "$settings" && ! -e "$settings" ]]; then
@@ -1555,10 +1588,43 @@ _wire_claude_hooks_into() {
   for pair in "${CLAUDE_HOOK_EVENTS[@]}"; do
     event="${pair%%:*}"
     name="${pair#*:}"
+    cmd="$(_claude_hook_command "$name")"
     err="$(_claude_hook_is_wired "$work" "$event" "$name" 2>&1)" && rc=0 || rc=$?
     if [[ "$rc" -eq 0 ]]; then
-      kept+="$event "
       _warn_other_program "$work" "$settings" "$event" "$name"
+      plain="$HOOK_PROGRAM hook $name --harness claude-code"
+      if [[ "$cmd" != "$plain" ]]; then
+        # A group may contain both an installer command and a custom one.
+        # Classify each run without printing user commands or their environment.
+        if ! kinds="$(jq -r --arg ev "$event" --arg name "$name" --arg plain "$plain" --arg cmd "$cmd" \
+          "$_CLAUDE_HOOK_JQ_DEFS"'
+            entries($ev) | select(runs_hook($name))
+            | if .type == "command" and shell_form and .command == $plain then "upgrade"
+              elif .type == "command" and shell_form and .command == $cmd then "enabled"
+              else "custom" end' "$work" 2>"$err_file")"; then
+          _wire_claude_hooks_warn "jq failed checking $event for mining" "$settings" "$(_first_line "$err_file")"
+          return 0
+        fi
+        if [[ "$kinds" == *custom* ]]; then
+          echo "    WARN: $event in $settings has a custom ironmem hook. Left it unchanged. To opt in, add IRONMEM_HOOK_MINING=1 before the program in a shell command with IRONMEM_MCP_MODE unset." >&2
+        fi
+        if [[ "$kinds" == *upgrade* ]]; then
+          if ! err="$(jq --arg ev "$event" --arg plain "$plain" --arg cmd "$cmd" \
+            '(.hooks[$ev][] | objects | .hooks | arrays | .[] | objects
+              | select(.type == "command" and (has("args") | not) and .command == $plain)
+              | .command) = $cmd' "$work" 2>&1 > "$next")" || [[ ! -s "$next" ]]; then
+            _wire_claude_hooks_warn "jq failed updating the $event hook" "$settings" "$err"
+            return 0
+          fi
+          if ! mv -f "$next" "$work" 2>/dev/null; then
+            _wire_claude_hooks_warn "could not stage the $event hook for $settings" "$settings"
+            return 0
+          fi
+          added+="$event "
+          continue
+        fi
+      fi
+      kept+="$event "
       continue
     elif [[ "$rc" -ne 1 ]]; then
       _wire_claude_hooks_warn "jq failed reading the $event hooks in $settings" "$settings" "$err"
@@ -1571,7 +1637,7 @@ _wire_claude_hooks_into() {
       echo "    WARN: jq failed checking the $event hooks in $settings for a \${CLAUDE_PLUGIN_ROOT} command; adding the hook anyway." >&2
       echo "          jq said: ${err%%$'\n'*}" >&2
     fi
-    if ! err="$(jq --arg ev "$event" --arg cmd "$HOOK_PROGRAM hook $name --harness claude-code" \
+    if ! err="$(jq --arg ev "$event" --arg cmd "$cmd" \
       '.hooks = (.hooks // {}) | .hooks[$ev] = ((.hooks[$ev] // []) + [{hooks: [{type: "command", command: $cmd}]}])' \
       "$work" 2>&1 > "$next")" || [[ ! -s "$next" ]]; then
       _wire_claude_hooks_warn "jq failed adding the $event hook to $settings" "$settings" "$err"
@@ -1629,9 +1695,12 @@ _wire_claude_hooks_into() {
     for event in $root_copies; do
       echo "    WARN: $event in $settings already has an ironmem hook entry that uses \${CLAUDE_PLUGIN_ROOT}, a variable Claude Code sets only for plugin hooks, so that entry does not run outside the plugin. This install added its own $event hook beside it; you can delete the old entry." >&2
     done
-    if [[ -n "$mining" && "$disabled" -eq 0 ]]; then
-      _print_mining_line "$work" "$settings" "${mining% }"
-    fi
+  fi
+  if [[ "$HOOK_MINING" -eq 1 ]]; then
+    _print_hook_mining_help
+    _print_mining_line "$work" "$settings" "Stop and PreCompact"
+  elif [[ -n "$mining" && "$disabled" -eq 0 ]]; then
+    _print_mining_line "$work" "$settings" "${mining% }"
   fi
   if [[ -n "$kept" ]]; then
     echo "    Claude hooks already wired, left as they are: ${kept% }"
@@ -2011,7 +2080,15 @@ if [[ "$SKIP_WIRING" -eq 0 ]]; then
     if [[ "$SKIP_HOOKS" -eq 0 ]]; then
       echo "          Claude Code hooks were not wired either. Add these four to $CLAUDE_SETTINGS_JSON (skip this if the ironmem Claude Code plugin is enabled)" >&2
       echo "          under \"hooks\", one key each for SessionStart, UserPromptSubmit, Stop and PreCompact, shaped as" >&2
-      echo "          \"<Event>\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"$(_json_string_body "$HOOK_PROGRAM") hook <session-start|user-prompt-submit|stop|precompact> --harness claude-code\" } ] } ]" >&2
+      if [[ "$HOOK_MINING" -eq 1 ]]; then
+        for pair in "${CLAUDE_HOOK_EVENTS[@]}"; do
+          cmd="$(_claude_hook_command "${pair#*:}")"
+          echo "          \"${pair%%:*}\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"$(_json_string_body "$cmd")\" } ] } ]" >&2
+        done
+        _print_hook_mining_help >&2
+      else
+        echo "          \"<Event>\": [ { \"hooks\": [ { \"type\": \"command\", \"command\": \"$(_json_string_body "$HOOK_PROGRAM") hook <session-start|user-prompt-submit|stop|precompact> --harness claude-code\" } ] } ]" >&2
+      fi
     fi
   else
     register_json_mcpservers "Claude" "$CLAUDE_CONFIG_JSON" '{}' '{}'

@@ -88,6 +88,7 @@ class InstallIronmemSelfTest(unittest.TestCase):
         skip_skills: bool = True,
         skip_wiring: bool = False,
         skip_hooks: bool = False,
+        hook_mining: bool = False,
         force_wiring: bool = False,
         extra_env: dict[str, str] | None = None,
         expected_returncode: int = 0,
@@ -102,6 +103,8 @@ class InstallIronmemSelfTest(unittest.TestCase):
             command.append("--skip-wiring")
         if force_wiring:
             command.append("--force-wiring")
+        if hook_mining:
+            command.append("--hook-mining")
         if skip_hooks:
             command.append("--skip-hooks")
         env = {
@@ -1742,6 +1745,90 @@ class InstallIronmemSelfTest(unittest.TestCase):
             self.assertNotIn("IRONMEM_MCP_MODE", json.dumps(settings), "decided: hooks stay read-only")
             self.assertIn("Wired Claude hooks", result.stdout)
             self.assertIn("skip mining", result.stdout)
+
+    def test_hook_mining_fresh_upgrade_and_reruns(self) -> None:
+        for upgrade in (False, True):
+            with self.subTest(upgrade=upgrade), tempfile.TemporaryDirectory() as directory:
+                home = pathlib.Path(directory)
+                config = home / ".claude.json"
+                if upgrade:
+                    self.run_installer(home, config)
+                result = self.run_installer(home, config, hook_mining=True)
+                settings = self.claude_settings(home)
+                target = home / ".ironrace" / "bin" / "ironmem"
+                for event, name in self.plugin_hook_names().items():
+                    prefix = "IRONMEM_HOOK_MINING=1 " if event in ("Stop", "PreCompact") else ""
+                    self.assertEqual(
+                        self.ironmem_hook_commands(settings, event),
+                        [f"{prefix}{target} hook {name} --harness claude-code"],
+                    )
+                self.assertIn("changed workspace files", result.stdout)
+                self.assertIn("transcripts", result.stdout)
+                self.assertIn("delete IRONMEM_HOOK_MINING=1", result.stdout)
+                path = home / ".claude" / "settings.json"
+                before = path.stat().st_mtime_ns
+                for request in (True, False):
+                    again = self.run_installer(home, config, hook_mining=request)
+                    self.assertEqual(self.claude_settings(home), settings)
+                    self.assertEqual(path.stat().st_mtime_ns, before)
+                    self.assertNotIn("WARN: Stop", again.stderr)
+                    if not request:
+                        self.assertNotIn("IRONMEM_HOOK_MINING", again.stdout + again.stderr)
+
+    def test_hook_mining_preserves_custom_commands_and_diagnoses_modes(self) -> None:
+        for mode, message in (("restricted", "do not mine"), ("read-only", "do not mine"),
+                              (" Trusted ", "trusted mode")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                home = pathlib.Path(directory)
+                config = home / ".claude.json"
+                self.run_installer(home, config)
+                settings = self.claude_settings(home)
+                settings["env"] = {"IRONMEM_MCP_MODE": mode}
+                stop = settings["hooks"]["Stop"][0]["hooks"]
+                custom = {"type": "command", "command": "IRONMEM_MCP_MODE=restricted " + stop[0]["command"]}
+                stop.append(custom)
+                pre = {"type": "command", "command": "ironmem", "args": ["hook", "precompact"]}
+                settings["hooks"]["PreCompact"][0]["hooks"] = [pre]
+                path = home / ".claude" / "settings.json"
+                path.write_text(json.dumps(settings), encoding="utf-8")
+                result = self.run_installer(home, config, hook_mining=True)
+                stop[0]["command"] = "IRONMEM_HOOK_MINING=1 " + stop[0]["command"]
+                self.assertEqual(self.claude_settings(home), settings)
+                for event in ("Stop", "PreCompact"):
+                    self.assertRegex(result.stderr, f"{event}.*add IRONMEM_HOOK_MINING=1")
+                self.assertIn("IRONMEM_MCP_MODE", result.stdout)
+                self.assertIn(message, result.stdout)
+
+    def test_hook_mining_skips_enabled_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = pathlib.Path(directory)
+            path = home / ".claude" / "settings.json"
+            path.parent.mkdir()
+            original = json.dumps({"enabledPlugins": {"ironmem@ironrace": True}})
+            path.write_text(original, encoding="utf-8")
+            result = self.run_installer(home, home / ".claude.json", hook_mining=True)
+            self.assertIn("enabled ironmem plugin", result.stdout)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_hook_mining_without_jq_prints_exact_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = pathlib.Path(directory)
+            path = self.path_without_jq(home / "no-jq-bin")
+            result = self.run_installer(home, home / ".claude.json", hook_mining=True, extra_env={"PATH": path})
+            target = home / ".ironrace" / "bin" / "ironmem"
+            for event, name in self.plugin_hook_names().items():
+                prefix = "IRONMEM_HOOK_MINING=1 " if event in ("Stop", "PreCompact") else ""
+                self.assertIn(f'"command": "{prefix}{target} hook {name} --harness claude-code"', result.stderr)
+            self.assertFalse((home / ".claude" / "settings.json").exists())
+
+    def test_hook_mining_rejects_skipped_hooks_before_install(self) -> None:
+        for flag in ("skip_hooks", "skip_wiring"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                home = pathlib.Path(directory)
+                result = self.run_installer(home, home / ".claude.json", hook_mining=True,
+                                            expected_returncode=2, **{flag: True})
+                self.assertIn("--hook-mining requires", result.stderr)
+                self.assertFalse((home / ".ironrace").exists())
 
     def test_rerun_does_not_duplicate_hooks(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
