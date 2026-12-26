@@ -1961,6 +1961,13 @@ fn deep_key(repo: &str, issue: u64, pr: u64) -> String {
     format!("deep-hold:{repo}:{issue}:{pr}")
 }
 
+// These observations leave the existing Deep watch unchanged. They must
+// also be skipped when reconstructing its head from the audit history.
+fn preserves_deep_watch(outcome: &MergeOutcome, evidence: Option<&Report>) -> bool {
+    matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        || (outcome.hold() == Some(&MergeHold::MissingEvidence) && evidence.is_none())
+}
+
 fn watches_deep(record: &MergeRecord) -> bool {
     !record.dry_run
         && record.outcome.hold().is_some_and(|hold| {
@@ -2006,7 +2013,7 @@ pub(super) fn reconcile_deep(
     // --gate-green. Its AlreadyMerged record describes the label attempt,
     // not the head that was watched. Keep the original hold for retries.
     let Some(previous) = records_for_pr(db, request.issue, request.pr_number, false)?
-        .rfind(|record| !matches!(record.outcome, MergeOutcome::AlreadyMerged { .. }))
+        .rfind(|record| !preserves_deep_watch(&record.outcome, record.evidence.as_ref()))
     else {
         return Ok(None);
     };
@@ -2106,9 +2113,7 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
             let key = deep_key(&body.repo, body.issue_number, body.pr_number);
             // Keep the watch through pending label cleanup or an unreadable
             // assessment, which tells us nothing about a previous Deep tier.
-            let preserve = matches!(body.outcome, MergeOutcome::AlreadyMerged { .. })
-                || (body.outcome.hold() == Some(&MergeHold::MissingEvidence)
-                    && body.evidence.is_none());
+            let preserve = preserves_deep_watch(&body.outcome, body.evidence.as_ref());
             if watches_deep(record) {
                 watch_deep(tx, record)?;
             } else if !preserve && super::read_current(db, &key)?.is_some() {

@@ -978,6 +978,43 @@ fn enforce_deep_standalone_landing_retry_uses_watched_head() {
     let mut args = f.check().to_vec();
     args.push("--merge");
     assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    let retry = retry_standalone_landing(&f, &args);
+    let tree = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    assert!(!retry["cleanup"].is_null(), "{retry}");
+    assert!(!tree.exists());
+}
+
+#[test]
+fn enforce_deep_unreadable_assessment_cannot_move_a_watch_to_another_head() {
+    use ironmem::autopilot::merge::{record_merge, MergeHold, MergeOutcome, MergeRecord};
+
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    f.push("replacement.md", "main");
+    let issue = IssueRef::new(REPO, 17);
+    let tree = worktree::worktree_path(&f.trees, &issue);
+    record_merge(
+        &f.database(),
+        &MergeRecord {
+            issue,
+            pr_number: 42,
+            gate_green: true,
+            dry_run: false,
+            outcome: MergeOutcome::Held(MergeHold::MissingEvidence),
+            evidence: None,
+            base_branch: Some("main".into()),
+            head_sha: Some(worktree::resolve_commit(&tree, "HEAD").unwrap()),
+        },
+    )
+    .unwrap();
+    let retry = retry_standalone_landing(&f, &args);
+    assert!(retry["cleanup"].is_null(), "{retry}");
+    assert!(tree.is_dir());
+}
+
+fn retry_standalone_landing(f: &Fixture, args: &[&str]) -> Value {
     fs::write(f.bin.join("pr"), "[]").unwrap();
     let view = f.bin.join("view");
     fs::write(
@@ -1013,12 +1050,11 @@ fn enforce_deep_standalone_landing_retry_uses_watched_head() {
         .contains("label clear failed"));
     let tree = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
     assert!(tree.is_dir());
-    let retry = f.full(true, &args);
+    let retry = f.full(true, args);
     assert_eq!(retry["merge"]["outcome"], "already_merged");
     assert!(retry["merge"]["label_error"].is_null());
     assert!(!f.bin.join("blocked").exists());
-    assert!(!retry["cleanup"].is_null(), "{retry}");
-    assert!(!tree.exists());
+    retry
 }
 
 #[test]
