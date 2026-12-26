@@ -1,15 +1,13 @@
 //! Ingestion pipeline — mine files into memory with incremental updates.
 
-#[allow(dead_code)] // Called by the background worker once wired.
 pub(crate) mod bounded;
 pub mod lock;
 pub mod permission;
 #[allow(dead_code)] // Used by the worker and doctor.
 pub(crate) mod queue;
-#[allow(dead_code)] // The removal budget is consumed in Task 7.
 mod scan;
-#[allow(dead_code)] // Used by the worker and doctor.
 pub(crate) mod status;
+pub mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

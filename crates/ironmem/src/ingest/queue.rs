@@ -83,20 +83,42 @@ impl Queue {
     /// reading so cleanup cannot unlink a concurrent replacement. A crash
     /// during the read leaves a claim visible to the next worker.
     pub(crate) fn take_next(&self) -> Result<Option<PathBuf>, MemoryError> {
-        for path in self.requests()? {
-            let path = path?;
-            let claim = path.with_extension("claimed");
-            if path != claim {
-                fs::rename(&path, &claim)?;
-            }
-            let raw = fs::read(&claim)?;
-            fs::remove_file(&claim)?;
-            match serde_json::from_slice::<PathBuf>(&raw) {
-                Ok(root) if root.is_absolute() => return Ok(Some(root)),
-                _ => tracing::warn!(path = %path.display(), "Discarding malformed mining request"),
+        self.batch()?.next().transpose()
+    }
+
+    /// Snapshot names after the cooldown. Each claim remains on disk until
+    /// its turn, and arrivals for an already claimed root wait one interval.
+    pub(crate) fn batch(
+        &self,
+    ) -> Result<impl Iterator<Item = Result<PathBuf, MemoryError>>, MemoryError> {
+        // A crash can leave both an older claim and its replacement.
+        let mut names = self.requests()?.collect::<io::Result<Vec<_>>>()?;
+        names.sort_unstable_by_key(|path| path.extension().is_some_and(|ext| ext == "claimed"));
+        Ok(names
+            .into_iter()
+            .filter_map(|path| Self::claim(path).transpose()))
+    }
+
+    fn claim(path: PathBuf) -> Result<Option<PathBuf>, MemoryError> {
+        let claim = path.with_extension("claimed");
+        if path != claim {
+            fs::rename(&path, &claim)?;
+        }
+        // If both extensions existed on restart the new request supersedes
+        // the old one. Its claim may already have been consumed.
+        let raw = match fs::read(&claim) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        fs::remove_file(&claim)?;
+        match serde_json::from_slice::<PathBuf>(&raw) {
+            Ok(root) if root.is_absolute() => Ok(Some(root)),
+            _ => {
+                tracing::warn!(path = %path.display(), "Discarding malformed mining request");
+                Ok(None)
             }
         }
-        Ok(None)
     }
 
     pub(crate) fn worker_running(&self) -> Result<bool, MemoryError> {
@@ -199,6 +221,19 @@ mod tests {
         }
         assert_eq!(queue.take_next().unwrap().as_deref(), Some(root.as_path()));
         assert!(queue.take_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_claims_one_at_a_time_and_defers_new_arrivals() {
+        let (_tmp, queue, root) = fixture();
+        queue.request(&root).unwrap();
+        let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        let mut batch = queue.batch().unwrap();
+        assert!(queue.has_requests().unwrap());
+        assert_eq!(batch.next().unwrap().unwrap(), root.as_path());
+        queue.request(&root).unwrap();
+        assert!(batch.next().is_none());
+        assert!(queue.has_requests().unwrap());
     }
 
     #[test]

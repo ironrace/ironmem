@@ -1,0 +1,152 @@
+//! Dedicated process for opt-in hook mining. Never construct an App or index.
+use std::env;
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use ironrace_embed::Embedder;
+
+use crate::config::Config;
+use crate::db::schema::Database;
+use crate::error::MemoryError;
+use crate::ingest::bounded::{self, Limits};
+use crate::ingest::permission::{hook_mining_from_env, HookMining, MiningRoot};
+use crate::ingest::queue::{Queue, WorkerLock};
+use crate::ingest::status::{self, Outcome};
+use crate::mcp::app::load_embedder;
+
+const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
+const LIFETIME: Duration = Duration::from_secs(600);
+
+fn interval() -> Duration {
+    let Some(value) = env::var_os("IRONMEM_HOOK_MINING_INTERVAL_SECS") else {
+        return DEFAULT_INTERVAL;
+    };
+    match value.to_str().and_then(|v| v.trim().parse().ok()) {
+        Some(seconds) => Duration::from_secs(seconds),
+        None => {
+            tracing::warn!("Invalid IRONMEM_HOOK_MINING_INTERVAL_SECS, using 60 seconds");
+            DEFAULT_INTERVAL
+        }
+    }
+}
+
+/// Only call from the dedicated mine-worker command. Changes cwd and
+/// priority, and terminates the process even if SQLite or inference hangs.
+pub fn run() -> Result<(), MemoryError> {
+    if !matches!(hook_mining_from_env(), Ok(HookMining::Background)) {
+        return Ok(());
+    }
+    thread::Builder::new().spawn(|| {
+        thread::sleep(LIFETIME);
+        std::process::exit(1);
+    })?;
+    #[cfg(unix)]
+    // SAFETY: PRIO_PROCESS with id zero addresses this process; no pointers.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } != 0 {
+        tracing::warn!("Could not lower mining worker priority");
+    }
+
+    let mut config = Config::load(None)?;
+    config.db_path = std::path::absolute(&config.db_path)?;
+    config.model_dir = std::path::absolute(&config.model_dir)?;
+    config.state_dir = std::path::absolute(&config.state_dir)?;
+    let home = dirs::home_dir()
+        .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
+    let home = std::path::absolute(home)?;
+    let queue = Queue::for_store(&config.state_dir, &config.db_path);
+    let mut lock = match WorkerLock::try_acquire(&queue) {
+        Ok(lock) => lock,
+        Err(e) => {
+            for (path, _) in queue.pending()? {
+                record(
+                    &config,
+                    &path,
+                    Outcome::Failed,
+                    "could not lock mining queue",
+                );
+            }
+            return Err(e);
+        }
+    };
+    env::set_current_dir(&config.state_dir)?;
+    let interval = interval();
+    let stamp = queue.dir().join("last-write");
+    let mut embedder = None;
+    while let Some(owner) = lock {
+        while queue.has_requests()? {
+            match fs::metadata(&stamp) {
+                Ok(meta) => {
+                    let elapsed = meta.modified()?.elapsed().unwrap_or_default();
+                    thread::sleep(interval.saturating_sub(elapsed));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            for path in queue.batch()? {
+                let path = path?;
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    mine(&config, &home, &path, &mut embedder)
+                }));
+                match result {
+                    Ok(Ok(true)) => fs::write(&stamp, b"1")?,
+                    Ok(Ok(false)) => {}
+                    Ok(Err(_)) => record(
+                        &config,
+                        &path,
+                        Outcome::Failed,
+                        "could not open mining store",
+                    ),
+                    Err(_) => {
+                        embedder = None;
+                        record(&config, &path, Outcome::Failed, "workspace mining panicked");
+                        // The panic may have happened after a commit.
+                        fs::write(&stamp, b"1")?;
+                    }
+                }
+            }
+        }
+        lock = owner.release_and_recheck(&queue)?;
+    }
+    Ok(())
+}
+
+/// Return whether this workspace changed the store, even on a later manifest error.
+fn mine(
+    config: &Config,
+    home: &Path,
+    path: &Path,
+    embedder: &mut Option<Embedder>,
+) -> Result<bool, MemoryError> {
+    let Ok(root) = MiningRoot::check(path, home, &config.state_dir) else {
+        record(config, path, Outcome::Refused, "workspace refused");
+        return Ok(false);
+    };
+    let db = Database::open(&config.db_path)?;
+    db.migrate()?;
+    let before = db.with_connection(|conn| Ok(conn.total_changes()))?;
+    let run = bounded::run(&db, config, &root, &Limits::default(), &mut |chunks| {
+        if embedder.is_none() {
+            *embedder = Some(load_embedder(config)?);
+        }
+        embedder
+            .as_mut()
+            .expect("loaded above")
+            .embed_batch(chunks)
+            .map_err(MemoryError::Embed)
+    });
+    // bounded saves the detailed result under the root lock.
+    // Count commits even if saving the manifest then failed.
+    if run.is_err() {
+        tracing::warn!("Could not finish workspace mining");
+    }
+    db.with_connection(|conn| Ok(conn.total_changes() != before))
+}
+
+fn record(config: &Config, path: &Path, outcome: Outcome, message: &str) {
+    if status::record(config, path, outcome, message).is_err() {
+        tracing::warn!("Could not save workspace mining status");
+    }
+}
