@@ -61,6 +61,7 @@ pub(crate) fn run(
         }
     };
     let mut result = RunResult::start(config, dir)?;
+    let journal = crate::ingest::status::ManualJournal::open(config, dir, &mut result.unconfirmed)?;
     let run = mine(db, config, root, limits, embed, &mut result);
     if let Err(error) = &run {
         result.outcome = Outcome::Failed;
@@ -70,6 +71,8 @@ pub(crate) fn run(
         });
     }
     result.save(config)?;
+    // Unresolved manual intent is now durable in the worker snapshot.
+    journal.clear()?;
     run?;
     Ok(result)
 }
@@ -84,7 +87,7 @@ fn mine(
 ) -> Result<(), MemoryError> {
     let start = Instant::now();
     let dir = root.as_path();
-    let path = manifest_path_for_root(&config.state_dir, dir);
+    let path = manifest_path_for_root(config, dir);
     let mut manifest = load_manifest(&path, dir)?;
     // A previous run may have committed only a prefix. Force rehash and
     // replacement even if the file has reverted to its pre-run contents.
@@ -213,7 +216,14 @@ fn mine(
         // the cooldown. Publish a conservative timestamp before writing.
         Queue::for_store(&config.state_dir, &config.db_path).mark_write()?;
     }
+    // Staged work can outlive the deadline. Allow one transaction to
+    // guarantee progress, then defer untouched files without charging retries.
+    let mut attempted = false;
     for (prepared, embeddings, change) in pending {
+        if attempted && start.elapsed() >= limits.max_time {
+            break;
+        }
+        attempted = true;
         if prepared.write(db, &embeddings).is_err() {
             result.failed_file(change, "write");
             continue;
@@ -236,6 +246,10 @@ fn mine(
         dirty = true;
     }
     for key in missing {
+        if attempted && start.elapsed() >= limits.max_time {
+            break;
+        }
+        attempted = true;
         if db
             .with_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
             .is_err()
@@ -388,10 +402,10 @@ mod tests {
         let busy = run(&app.db, &app.config, &root, &limits, &mut |_| panic!()).unwrap();
         assert_eq!(busy.outcome, Outcome::Busy);
         assert!(!state.join("mine_status").exists());
-        assert!(!manifest_path_for_root(state, root.as_path()).exists());
+        assert!(!manifest_path_for_root(&app.config, root.as_path()).exists());
         drop(lock);
         for expected in [64, 64, 64, 8] {
-            assert!(mined_workspace_roots(state).is_empty());
+            assert!(mined_workspace_roots(state, &app.config.db_path).is_empty());
             let before = app.db.vector_generation().unwrap();
             let result = run(&app.db, &app.config, &root, &limits, &mut |chunks| {
                 assert_eq!(app.db.vector_generation().unwrap(), before);
@@ -408,7 +422,10 @@ mod tests {
                 }
             );
         }
-        assert_eq!(mined_workspace_roots(state), [root.as_path()]);
+        assert_eq!(
+            mined_workspace_roots(state, &app.config.db_path),
+            [root.as_path()]
+        );
         mine_directory(&manual, root.as_path().to_str().unwrap()).unwrap();
         let rows = |app: &App| {
             let mut rows: Vec<_> = app
@@ -485,7 +502,7 @@ mod tests {
         assert_eq!(unchanged.files, 0);
         assert_eq!(db.vector_generation().unwrap(), generation);
         let manifest = load_manifest(
-            &manifest_path_for_root(&app.config.state_dir, root.as_path()),
+            &manifest_path_for_root(&app.config, root.as_path()),
             root.as_path(),
         )
         .unwrap();
@@ -582,7 +599,7 @@ mod tests {
         once(&mut vectors);
         let old_hash = || {
             load_manifest(
-                &manifest_path_for_root(&app.config.state_dir, root.as_path()),
+                &manifest_path_for_root(&app.config, root.as_path()),
                 root.as_path(),
             )
             .unwrap()
@@ -718,7 +735,7 @@ mod tests {
         for committed in 0..=2 {
             let (_tmp, app, root) = fixture();
             let dir = root.as_path();
-            let path = manifest_path_for_root(&app.config.state_dir, dir);
+            let path = manifest_path_for_root(&app.config, dir);
             let limits = Limits {
                 max_files: 2,
                 ..Limits::default()
@@ -793,7 +810,7 @@ mod tests {
         fs::write(dir.join("new.txt"), "new").unwrap();
 
         // Block the final manifest rename after inventory, preserving the old snapshot.
-        let parent = manifest_path_for_root(&app.config.state_dir, dir)
+        let parent = manifest_path_for_root(&app.config, dir)
             .parent()
             .unwrap()
             .to_owned();
@@ -833,5 +850,191 @@ mod tests {
         assert_eq!(contents(), ["edit.txt", "remove.txt", "stable.txt"]);
         assert_eq!((recovered.files, recovered.removed), (2, 1));
         assert_eq!(once(Limits::default()).unwrap().files, 0);
+    }
+
+    #[test]
+    fn shared_state_separates_manual_and_worker_stores() {
+        let (_tmp, app, root) = fixture();
+        let (_other, mut second, _) = fixture();
+        second.config.state_dir = app.config.state_dir.clone();
+        fs::write(root.as_path().join("note.md"), "one").unwrap();
+        mine_directory(&app, root.as_path().to_str().unwrap()).unwrap();
+        assert!(mined_workspace_roots(&second.config.state_dir, &second.config.db_path).is_empty());
+        let result = run(
+            &second.db,
+            &second.config,
+            &root,
+            &Limits::default(),
+            &mut vectors,
+        )
+        .unwrap();
+        assert_eq!(result.files, 1);
+        assert_eq!(second.db.count_drawers(None).unwrap(), 1);
+        fs::write(root.as_path().join("note.md"), "two").unwrap();
+        run(
+            &second.db,
+            &second.config,
+            &root,
+            &Limits::default(),
+            &mut vectors,
+        )
+        .unwrap();
+        mine_directory(&app, root.as_path().to_str().unwrap()).unwrap();
+        assert_eq!(app.db.get_drawers(None, None, 1).unwrap()[0].content, "two");
+    }
+
+    #[test]
+    fn manual_recovers_worker_revert_and_vanished_first_insert() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let note = dir.join("note.md");
+        let added = dir.join("new.md");
+        fs::write(&note, "original").unwrap();
+        let once = || {
+            run(
+                &app.db,
+                &app.config,
+                &root,
+                &Limits::default(),
+                &mut vectors,
+            )
+            .unwrap()
+        };
+        let mut interrupted = once();
+        for name in [&note, &added] {
+            fs::write(name, "replacement").unwrap();
+            interrupted.unconfirmed.insert(name.display().to_string());
+            interrupted.save(&app.config).unwrap();
+            let file = scan::read_candidate(&root, name).unwrap().unwrap();
+            let prepared = PreparedFile::new(dir, false, &file).unwrap();
+            prepared
+                .write(&app.db, &prepared.embed(&mut vectors).unwrap())
+                .unwrap();
+        }
+        fs::write(&note, "original").unwrap();
+        fs::remove_file(added).unwrap();
+        mine_directory(&app, dir.to_str().unwrap()).unwrap();
+        let rows = app.db.get_drawers(None, None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "original");
+        assert_eq!(once().files, 0);
+    }
+
+    #[test]
+    fn deadline_after_first_embedding_defers_removals() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let removed = dir.join("old.md");
+        fs::write(&removed, "old").unwrap();
+        mine_directory(&app, dir.to_str().unwrap()).unwrap();
+        fs::remove_file(&removed).unwrap();
+        fs::write(dir.join("new.md"), "new").unwrap();
+        let limits = Limits {
+            max_time: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let result = run(&app.db, &app.config, &root, &limits, &mut |chunks| {
+            std::thread::sleep(limits.max_time);
+            vectors(chunks)
+        })
+        .unwrap();
+        assert_eq!(result.files, 1);
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.files_left, 1);
+        assert_eq!(result.outcome, Outcome::Partial);
+        assert!(result.failures.is_empty() && result.unconfirmed.is_empty());
+        assert_eq!(
+            run(
+                &app.db,
+                &app.config,
+                &root,
+                &Limits::default(),
+                &mut vectors
+            )
+            .unwrap()
+            .removed,
+            1
+        );
+    }
+
+    #[test]
+    fn worker_recovers_manual_removal_after_a_later_transaction_fails() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let path = dir.join("before.md");
+        fs::write(&path, "before").unwrap();
+        mine_directory(&app, dir.to_str().unwrap()).unwrap();
+        fs::remove_file(&path).unwrap();
+        let other = dir.join("other.md");
+        fs::write(&other, "other").unwrap();
+        app.db.with_connection(|conn| {
+            conn.execute_batch("CREATE TEMP TRIGGER block_write BEFORE INSERT ON drawers BEGIN SELECT RAISE(ABORT, 'test failure'); END;")?;
+            Ok(())
+        }).unwrap();
+        assert!(mine_directory(&app, dir.to_str().unwrap()).is_err());
+        assert_eq!(app.db.count_drawers(None).unwrap(), 0);
+        app.db
+            .with_connection(|conn| {
+                conn.execute_batch("DROP TRIGGER block_write")?;
+                Ok(())
+            })
+            .unwrap();
+        fs::remove_file(other).unwrap();
+        fs::write(path, "before").unwrap();
+        let once = || {
+            run(
+                &app.db,
+                &app.config,
+                &root,
+                &Limits::default(),
+                &mut vectors,
+            )
+            .unwrap()
+        };
+        assert_eq!(once().files, 1);
+        assert_eq!(
+            app.db.get_drawers(None, None, 1).unwrap()[0].content,
+            "before"
+        );
+        assert_eq!(once().files, 0);
+    }
+
+    #[test]
+    fn deadline_after_staging_defers_second_write_without_a_retry_charge() {
+        let (_tmp, app, root) = fixture();
+        for name in ["a.md", "b.md"] {
+            fs::write(root.as_path().join(name), name).unwrap();
+        }
+        let limits = Limits {
+            max_time: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let mut calls = 0;
+        let result = run(&app.db, &app.config, &root, &limits, &mut |chunks| {
+            calls += 1;
+            if calls == 2 {
+                std::thread::sleep(limits.max_time);
+            }
+            vectors(chunks)
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(result.files, 1);
+        assert_eq!(result.files_left, 1);
+        assert_eq!(result.outcome, Outcome::Partial);
+        assert!(result.failures.is_empty() && result.unconfirmed.is_empty());
+        assert_eq!(
+            run(
+                &app.db,
+                &app.config,
+                &root,
+                &Limits::default(),
+                &mut vectors
+            )
+            .unwrap()
+            .files,
+            1
+        );
+        assert_eq!(app.db.count_drawers(None).unwrap(), 2);
     }
 }

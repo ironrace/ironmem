@@ -152,3 +152,28 @@ fn malformed_workspace_state_is_ignored_and_recovery_remains_idempotent() {
         "recovering from malformed state must not duplicate indexed data"
     );
 }
+
+#[test]
+fn bootstrap_mines_each_store_with_shared_home_independently() {
+    let _env = ENV_MUTEX.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let _home = EnvGuard::set("HOME", root);
+    let _disable = EnvGuard::set("IRONMEM_DISABLE_MIGRATION", "1");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("note.md"), "content").unwrap();
+    let mut config = test_config(root);
+    for name in ["memory.sqlite3", "second.sqlite3"] {
+        config.db_path = root.join(name);
+        let app = App::new(config.clone()).unwrap();
+        let report = ensure_bootstrapped(&app, Some(&workspace)).unwrap();
+        assert!(report.initial_mine_ran);
+        assert_eq!(app.db.count_drawers(None).unwrap(), 1);
+        assert!(
+            !ensure_bootstrapped(&app, Some(&workspace))
+                .unwrap()
+                .initial_mine_ran
+        );
+    }
+}

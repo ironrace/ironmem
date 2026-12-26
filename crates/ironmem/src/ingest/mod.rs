@@ -105,7 +105,7 @@ pub(crate) fn mine_directory_if(
     if !should_mine(&root)? {
         return Ok(false);
     }
-    let manifest_path = manifest_path_for_root(&app.config.state_dir, &root);
+    let manifest_path = manifest_path_for_root(&app.config, &root);
     let mut manifest = load_manifest(&manifest_path, &root)?;
     let current_files = collect_candidate_files(&root, include_hidden_paths())?;
     let current_paths: HashSet<String> = current_files
@@ -113,27 +113,40 @@ pub(crate) fn mine_directory_if(
         .map(|file| file.absolute_path.display().to_string())
         .collect();
 
-    for removed in manifest
-        .files
-        .keys()
+    let mut pending = status::RunResult::start(&app.config, &root)?.unconfirmed;
+    let journal = status::ManualJournal::open(&app.config, &root, &mut pending)?;
+    // Include interrupted first inserts even if no manifest ever listed them.
+    pending.extend(
+        manifest
+            .files
+            .keys()
+            .filter(|path| !current_paths.contains(path.as_str()))
+            .cloned(),
+    );
+    for file in &current_files {
+        let key = file.absolute_path.display().to_string();
+        if manifest
+            .files
+            .get(&key)
+            .is_none_or(|entry| entry.content_hash != file.content_hash)
+        {
+            pending.insert(key);
+        }
+    }
+    journal.save(&pending)?;
+    for removed in pending
+        .iter()
         .filter(|path| !current_paths.contains(path.as_str()))
-        .cloned()
-        .collect::<Vec<_>>()
     {
-        app.db.delete_drawers_by_source_file(&removed)?;
-        manifest.files.remove(&removed);
+        app.db.delete_drawers_by_source_file(removed)?;
+        manifest.files.remove(removed);
     }
 
     let root_has_git = root.join(".git").exists();
 
     for file in current_files {
         let source_file = file.absolute_path.display().to_string();
-        let unchanged = manifest
-            .files
-            .get(&source_file)
-            .map(|entry| entry.content_hash == file.content_hash)
-            .unwrap_or(false);
-        if unchanged {
+        if !pending.contains(&source_file) {
             continue;
         }
 
@@ -160,6 +173,10 @@ pub(crate) fn mine_directory_if(
     }
 
     save_manifest(&manifest_path, &manifest)?;
+    if !pending.is_empty() {
+        status::clear_worker_intent(&app.config, &root)?;
+        journal.clear()?;
+    }
     record_workspace_mine(&app.config, &root)?;
     Ok(true)
 }
@@ -477,9 +494,8 @@ fn root_key(root: &Path) -> String {
     format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()))[..16].to_owned()
 }
 
-fn manifest_path_for_root(state_dir: &Path, root: &Path) -> PathBuf {
-    state_dir
-        .join("mine_manifests")
+fn manifest_path_for_root(config: &crate::config::Config, root: &Path) -> PathBuf {
+    status::store_dir(&config.state_dir, &config.db_path, "mine_manifests")
         .join(format!("{}.json", root_key(root)))
 }
 

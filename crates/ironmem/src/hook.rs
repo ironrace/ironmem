@@ -736,9 +736,13 @@ fn main_worktree_dir(
 /// handoffs and decisions rank with its files rather than behind them. A checkout
 /// nested in a scope's directory and mined on its own, as `state_dir` records, is left
 /// out of that scope: its files are its own memory.
-fn workspace_recall_scopes(workspace_root: &Path, state_dir: &Path) -> Option<Vec<RecallScope>> {
+fn workspace_recall_scopes(
+    workspace_root: &Path,
+    state_dir: &Path,
+    db_path: &Path,
+) -> Option<Vec<RecallScope>> {
     let ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES");
-    let mined_roots = crate::bootstrap::mined_workspace_roots(state_dir);
+    let mined_roots = crate::bootstrap::mined_workspace_roots(state_dir, db_path);
     workspace_recall_scopes_with(workspace_root, ceiling.as_deref(), &mined_roots)
 }
 
@@ -1589,7 +1593,7 @@ fn search_prompt_context(
         // Spawns git, so it runs here: the `recv_timeout` below bounds a slow one.
         let scopes = match workspace_root
             .as_deref()
-            .map(|root| workspace_recall_scopes(root, &state_dir))
+            .map(|root| workspace_recall_scopes(root, &state_dir, &db_path))
         {
             Some(Some(scopes)) => scopes,
             // Git failed inside a checkout: no recall rather than an unscoped one.
@@ -9234,7 +9238,11 @@ touch "$HOME/finished"
     fn workspace_that_cannot_be_resolved_skips_recall() {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(
-            workspace_recall_scopes(&temp.path().join("deleted"), temp.path()),
+            workspace_recall_scopes(
+                &temp.path().join("deleted"),
+                temp.path(),
+                &temp.path().join("db")
+            ),
             None
         );
     }

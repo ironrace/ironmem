@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::error::MemoryError;
+use crate::ingest::status::store_dir;
 use crate::mcp::app::App;
 use crate::mcp::readiness::ReadinessGate;
 
@@ -380,8 +381,8 @@ fn init_thread_body(config: Config, memory_ready: Arc<ReadinessGate>) {
 /// The canonical roots of every workspace whose mining has completed, as recorded in
 /// `state_dir`. A root that no longer resolves is gone, and left out, as is any entry
 /// that can't be read: recall uses these only to narrow a parent's scope.
-pub(crate) fn mined_workspace_roots(state_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(state_dir.join("workspaces")) else {
+pub(crate) fn mined_workspace_roots(state_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(store_dir(state_dir, db_path, "workspaces")) else {
         return Vec::new();
     };
     let mut roots: Vec<PathBuf> = entries
@@ -472,17 +473,14 @@ pub fn detect_mempalace_store() -> Option<PathBuf> {
 }
 
 fn global_state_path(config: &Config) -> PathBuf {
-    config.state_dir.join("bootstrap.json")
+    store_dir(&config.state_dir, &config.db_path, "").join("bootstrap.json")
 }
 
 fn workspace_state_path(config: &Config, workspace_root: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(workspace_root.to_string_lossy().as_bytes());
     let key = format!("{:x}", hasher.finalize());
-    config
-        .state_dir
-        .join("workspaces")
-        .join(format!("{}.json", &key[..16]))
+    store_dir(&config.state_dir, &config.db_path, "workspaces").join(format!("{}.json", &key[..16]))
 }
 
 fn load_global_state(path: &Path) -> Result<GlobalBootstrapState, MemoryError> {

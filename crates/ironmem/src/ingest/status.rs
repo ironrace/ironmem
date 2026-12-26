@@ -72,6 +72,21 @@ pub(crate) fn store_key(db_path: &Path) -> String {
     root_key(&path)
 }
 
+/// The original state paths belong to the default store. A custom database
+/// must never use those files as proof that its own rows were written.
+pub(crate) fn store_dir(state_dir: &Path, db_path: &Path, folder: &str) -> PathBuf {
+    let dir = state_dir.join(folder);
+    let key = store_key(db_path);
+    if state_dir
+        .parent()
+        .is_some_and(|base| store_key(&base.join("memory.sqlite3")) == key)
+    {
+        dir
+    } else {
+        dir.join(key)
+    }
+}
+
 pub(crate) fn dir(config: &Config) -> PathBuf {
     config
         .state_dir
@@ -122,28 +137,73 @@ impl RunResult {
 
     pub(super) fn save(&mut self, config: &Config) -> Result<(), MemoryError> {
         self.time = Utc::now();
-        let dest = path(config, &self.root);
-        fs::create_dir_all(dir(config))?;
-        let temp = dest.with_extension(format!(
-            "tmp-{}-{}",
-            std::process::id(),
-            self.time.timestamp_nanos_opt().unwrap_or_default()
-        ));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        write_private(&path(config, &self.root), self)
+    }
+}
+
+/// A manual run publishes intent separately so it never looks like a
+/// successful background run to doctor. Both miners reconcile both journals
+/// while holding the same root lock.
+pub(super) struct ManualJournal(PathBuf);
+
+impl ManualJournal {
+    pub(super) fn open(
+        config: &Config,
+        root: &Path,
+        pending: &mut BTreeSet<String>,
+    ) -> Result<Self, MemoryError> {
+        let file = path(config, root).with_extension("pending");
+        match fs::read(&file) {
+            Ok(raw) => pending.extend(serde_json::from_slice::<BTreeSet<String>>(&raw)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        let raw = serde_json::to_vec(self)?;
-        let mut file = options.open(&temp)?;
-        if let Err(e) = file.write_all(&raw).and_then(|_| fs::rename(&temp, dest)) {
-            let _ = fs::remove_file(&temp);
-            return Err(e.into());
+        Ok(Self(file))
+    }
+
+    pub(super) fn save(&self, pending: &BTreeSet<String>) -> Result<(), MemoryError> {
+        if !pending.is_empty() {
+            write_private(&self.0, pending)?;
         }
         Ok(())
     }
+
+    pub(super) fn clear(self) -> Result<(), MemoryError> {
+        match fs::remove_file(self.0) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
+    }
+}
+
+pub(super) fn clear_worker_intent(config: &Config, root: &Path) -> Result<(), MemoryError> {
+    if let Some(mut last) = load(config, root)? {
+        if !last.unconfirmed.is_empty() {
+            last.unconfirmed.clear();
+            // Preserve the worker's original timestamp and outcome.
+            write_private(&path(config, root), &last)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_private(dest: &Path, value: &impl Serialize) -> Result<(), MemoryError> {
+    fs::create_dir_all(dest.parent().expect("status file has a parent"))?;
+    let temp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let raw = serde_json::to_vec(value)?;
+    let mut file = options.open(&temp)?;
+    if let Err(e) = file.write_all(&raw).and_then(|_| fs::rename(&temp, dest)) {
+        let _ = fs::remove_file(&temp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// For worker failures and refusals before a scan. Pass only a safe diagnostic.

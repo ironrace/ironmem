@@ -333,6 +333,7 @@ mod locking {
         let manifest = cfg
             .state_dir
             .join("mine_manifests")
+            .join(key(&cfg.db_path))
             .join(format!("{}.json", key(&root)));
         let data: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
         assert_eq!(
