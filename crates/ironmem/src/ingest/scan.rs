@@ -399,11 +399,11 @@ impl Scan {
         }
         let key = path.display().to_string();
         let target = match path.canonicalize() {
-            // A dangling link says nothing about other files. Keep any rows
-            // it has, as for a link outside the workspace, and carry on.
+            // Keep the link listed, but missing target metadata makes the
+            // walk incomplete and prevents any removals this run.
             Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
                 self.listed.insert(key);
-                return Ok(());
+                return Err(e);
             }
             target => target?,
         };
@@ -885,7 +885,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn outside_and_dangling_links_preserve_only_their_own_rows() {
+    fn outside_link_is_listed_and_dangling_link_blocks_removals() {
         use std::os::unix::fs::symlink;
         let (tmp, root) = fixture();
         let outside = tmp.path().join("outside");
@@ -900,7 +900,7 @@ mod tests {
         assert!(read_candidate(&root, &link).is_err());
         fs::remove_file(outside).unwrap();
         let dangling = run();
-        assert!(dangling.complete);
+        assert!(!dangling.complete);
         assert!(dangling.changed.is_empty());
         assert!(dangling.listed.contains(&link.display().to_string()));
     }
