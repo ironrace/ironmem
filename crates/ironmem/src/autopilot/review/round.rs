@@ -80,6 +80,49 @@ fn run_in(
     path: &std::ffi::OsStr,
     today: impl Fn() -> String,
 ) -> Result<Outcome, MemoryError> {
+    execute(db, id, plan, requests, limits, (path, today, None), |_| {
+        Ok(())
+    })
+}
+
+// Persist each completed session before the next one can incur a charge.
+pub(crate) fn run_pending(
+    db: &Database,
+    batch: &crate::autopilot::assessment::ReviewBatch,
+    requests: &[Request<'_>],
+    limits: ReviewLimits,
+    save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
+) -> Result<Outcome, MemoryError> {
+    let plan = match requests {
+        [first, second] if first.slot == Slot::Opus => Plan::Initial(Tier::Deep, second.slot),
+        [single] if single.slot == Slot::Opus => Plan::Initial(Tier::Thorough, Slot::Claude),
+        [single] => Plan::Initial(Tier::Standard, single.slot),
+        _ => return Err(MemoryError::Validation("invalid pending slots".into())),
+    };
+    execute(
+        db,
+        &batch.id,
+        plan,
+        requests,
+        limits,
+        (
+            &std::env::var_os("PATH").unwrap_or_default(),
+            today_utc,
+            Some(batch.date.as_str()),
+        ),
+        save,
+    )
+}
+
+fn execute(
+    db: &Database,
+    id: &str,
+    plan: Plan<'_>,
+    requests: &[Request<'_>],
+    limits: ReviewLimits,
+    (path, today, reserved_date): (&std::ffi::OsStr, impl Fn() -> String, Option<&str>),
+    mut save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
+) -> Result<Outcome, MemoryError> {
     let mut out = Outcome::default();
     let invalid = || MemoryError::Validation("inconsistent review plan or evidence".into());
     let first = requests.first().ok_or_else(invalid)?;
@@ -117,7 +160,7 @@ fn run_in(
             }
         }
     }
-    let date = today();
+    let date = reserved_date.map(str::to_owned).unwrap_or_else(&today);
     if let ReviewAdmission::Deferred(reason) =
         budget::reserve_reviews(db, &date, id, &roles, limits)?
     {
@@ -154,7 +197,10 @@ fn run_in(
             };
             budget::settle_review(db, &date, id, index, ReviewCharge::Launched(attempt.cost))?;
             match attempt.result {
-                Ok(result) => out.evidence.push(result),
+                Ok(result) => {
+                    save(&result)?;
+                    out.evidence.push(result)
+                }
                 Err(error) => {
                     out.failure = Some(Failure::Launched(role, error));
                     break;

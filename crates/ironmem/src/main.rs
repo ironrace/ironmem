@@ -458,7 +458,7 @@ enum AutopilotCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Review an issue's open PR with a fresh-context Muse or Codex reviewer (rung 5)
+    /// Review an issue's open PR at the required depth (rung 5)
     Review {
         /// Path to the database
         #[arg(long)]
@@ -483,21 +483,18 @@ enum AutopilotCmd {
         /// Head branch the IC pushed. Defaults to this issue's autopilot branch.
         #[arg(long)]
         head: Option<String>,
-        /// Model for the reviewer; defaults to the harness's own configured model
+        /// Model for the selected reviewer (never overrides required Opus)
         #[arg(long)]
         model: Option<String>,
-        /// Which reviewer runs: muse (default), codex, or codex-github.
-        ///
-        /// The local harnesses differ in what they guarantee — Codex
-        /// forces the verdict's shape with `--output-schema` and reports
-        /// token usage; Muse does neither, and its read-only property is
-        /// enforced by comparing the checkout across the run.
+        /// Primary reviewer (muse, codex, claude, codex-github). Policy may require Opus.
         /// Hosted codex-github may post @codex review, reads the trusted bot review,
         /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
         /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
         reviewer: String,
+        #[command(flatten)]
+        settings: ironmem::autopilot::coordinator::Settings,
 
         /// Assert the repo's gate was green when the PR was opened.
         ///
@@ -931,18 +928,15 @@ enum AutopilotCmd {
         /// Model for the reviewer
         #[arg(long)]
         model: Option<String>,
-        /// Which reviewer runs: muse (default), codex, or codex-github.
-        ///
-        /// The local harnesses differ in what they guarantee — Codex
-        /// forces the verdict's shape with `--output-schema` and reports
-        /// token usage; Muse does neither, and its read-only property is
-        /// enforced by comparing the checkout across the run.
+        /// Primary reviewer (muse, codex, claude, codex-github). Policy may require Opus.
         /// Hosted codex-github may post @codex review, reads the trusted bot review,
         /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
         /// See `autopilot::review::ReviewerKind`.
         #[arg(long, default_value = "muse")]
         reviewer: String,
+        #[command(flatten)]
+        settings: ironmem::autopilot::coordinator::Settings,
 
         /// How many issues one pass may carry forward
         #[arg(long)]
@@ -1173,27 +1167,6 @@ fn unpriced_floor_note(unpriced_dispatches: u32) -> String {
         0 => String::new(),
         1 => " (floor; 1 unpriced dispatch)".to_string(),
         n => format!(" (floor; {n} unpriced dispatches)"),
-    }
-}
-
-/// The reviewer a dry run is handed.
-///
-/// Never called: `advance_pass` returns before reviewing when `dry_run` is
-/// set. It exists so the reviewer's binary is not required to *rehearse* a
-/// pass, and it fails loudly rather than silently returning a verdict, so a
-/// dry run that somehow reached a review would be visible instead of
-/// fabricating one.
-struct DryRunReviewer;
-
-impl ironmem::autopilot::review::ReviewRunner for DryRunReviewer {
-    fn review(
-        &mut self,
-        _repo_dir: &std::path::Path,
-        _prompt: &str,
-    ) -> Result<ironmem::autopilot::review::ReviewOutcome, MemoryError> {
-        Err(MemoryError::NotFound(
-            "a dry run does not review: this runner should never be called".into(),
-        ))
     }
 }
 
@@ -2484,6 +2457,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 head,
                 model,
                 reviewer,
+                mut settings,
                 gate_green,
                 daily_budget_usd,
                 max_unpriced_reviews_per_day,
@@ -2501,18 +2475,20 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 let gate_commands =
                     ironmem::autopilot::run::approved_gate_commands(&database, &issue_ref.repo)?;
 
-                let mut runner = parse_reviewer(&reviewer)?.resolve(model)?;
-                let review = ironmem::autopilot::review::review_pr(
+                settings.reviewer = parse_reviewer(&reviewer)?;
+                settings.model = model;
+                settings.validate()?;
+                let mut gh =
+                    ironmem::autopilot::gh::GhCli::resolve(std::path::PathBuf::from(&path))?;
+                let review = ironmem::autopilot::coordinator::standalone(
                     &database,
-                    &mut *runner,
+                    &mut gh,
+                    &settings,
                     &ironmem::autopilot::review::ReviewRequest {
                         issue: &issue_ref,
                         pr_number: pr,
                         base_branch: &base,
                         head_branch: &head_branch,
-                        // `review_pr` resolves this from `repo_dir` and
-                        // `head_branch`; the field is an override, and the
-                        // CLI has nothing to override it with.
                         head_sha: None,
                         dispatch_class: &dispatch_class,
                         gate_commands: &gate_commands,
@@ -3177,6 +3153,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 delete_branch,
                 model,
                 reviewer,
+                mut settings,
                 max_advances,
                 max_issues_per_repo,
                 daily_budget_usd,
@@ -3233,8 +3210,9 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 // should fail on the config, not on a missing `gh`.
                 config.validate()?;
 
-                let kind = parse_reviewer(&reviewer)?;
-                kind.validate_model(model.as_deref())?;
+                settings.reviewer = parse_reviewer(&reviewer)?;
+                settings.model = model;
+                settings.validate()?;
 
                 let database = open_migrated_db(db)?;
                 let mut gh_runner = ironmem::autopilot::gh::GhCli::resolve(
@@ -3244,28 +3222,10 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                         .map(|t| t.path.clone())
                         .unwrap_or_else(|| std::path::PathBuf::from(".")),
                 )?;
-                // `--reviewer` is *parsed* on every path, including the dry
-                // run: a rehearsal that accepted `--reviewer codx` and then
-                // failed on the real pass would hide the one mistake the
-                // rehearsal exists to surface. Only the *binary* is resolved
-                // conditionally — a dry run returns before reviewing
-                // anything, so requiring `muse` (or `codex`) on `PATH` would
-                // make the one flag whose whole promise is "read everything,
-                // change nothing" fail on a machine that has nothing to
-                // change.
-                let mut real: Box<dyn ironmem::autopilot::review::ReviewRunner>;
-                let mut refusing = DryRunReviewer;
-                let runner: &mut dyn ironmem::autopilot::review::ReviewRunner = if dry_run {
-                    &mut refusing
-                } else {
-                    real = kind.resolve(model)?;
-                    &mut *real
-                };
-
                 let report = ironmem::autopilot::advance::advance_pass(
                     &database,
                     &mut gh_runner,
-                    runner,
+                    &mut settings,
                     &config,
                 )?;
 

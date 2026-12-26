@@ -1,0 +1,945 @@
+#![cfg(unix)]
+
+mod autopilot_support;
+
+use std::fs;
+use std::path::PathBuf;
+
+use autopilot_support::*;
+use ironmem::autopilot::{
+    assessment,
+    lineage::{self, AttemptOutcome, IssueStatus},
+    review, worktree, IssueRef,
+};
+use ironmem::db::schema::Database;
+use serde_json::{json, Value};
+
+struct Fixture {
+    _root: tempfile::TempDir,
+    repo: PathBuf,
+    db: PathBuf,
+    bin: PathBuf,
+    trees: PathBuf,
+    base: String,
+}
+
+impl Fixture {
+    fn new(file: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let db = root.path().join("db");
+        let bin = root.path().join("bin");
+        let trees = root.path().join("trees");
+        make_repo(&repo);
+        approve(&db);
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&trees).unwrap();
+        let base = worktree::resolve_commit(&repo, "HEAD").unwrap();
+        worktree::ensure_worktree(&repo, &trees, &IssueRef::new(REPO, 17), "HEAD").unwrap();
+        let f = Self {
+            _root: root,
+            repo,
+            db,
+            bin,
+            trees,
+            base,
+        };
+        executable(
+            &f.bin.join("gh"),
+            r#"#!/bin/sh
+case "$1 $2" in
+  "api graphql") cat "$FIX/snapshot";;
+  "issue list") echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
+  "pr list") cat "$FIX/pr";;
+  "pr view") cat "$FIX/view";;
+  "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
+  "issue view") echo '{"labels":[{"name":"agent:ready"}]}';;
+  *) echo '[[]]';;
+esac
+"#,
+        );
+        for name in ["muse", "codex", "claude"] {
+            f.reviewer(name, "documentation", "pass");
+        }
+        f.push(file, "main");
+        f
+    }
+
+    fn push(&self, file: &str, base: &str) {
+        let issue = IssueRef::new(REPO, 17);
+        let path = worktree::worktree_path(&self.trees, &issue);
+        fs::write(path.join(file), "updated text\n").unwrap();
+        git(&path, &["add", file]);
+        git(&path, &["commit", "-qm", "update"]);
+        self.publish(base);
+    }
+
+    fn publish(&self, base: &str) {
+        let issue = IssueRef::new(REPO, 17);
+        let path = worktree::worktree_path(&self.trees, &issue);
+        let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+        let pr = json!({"number":42,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","baseRefName":base,"headRefName":worktree::branch_name(&issue),"headRefOid":head,"reviewDecision":"APPROVED","url":"u","baseRef":{"target":{"oid":self.base}}});
+        fs::write(self.bin.join("snapshot"), json!({"data":{"repository":{"pullRequest":pr,"issue":{"title":"edit","body":"text"}}}}).to_string()).unwrap();
+        fs::write(self.bin.join("pr"), json!([pr]).to_string()).unwrap();
+        fs::write(self.bin.join("view"), pr.to_string()).unwrap();
+        lineage::upsert_issue_status(
+            &self.database(),
+            &IssueStatus {
+                issue,
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some(head),
+                cumulative_attempt_n: 1,
+            },
+        )
+        .unwrap();
+    }
+
+    fn database(&self) -> Database {
+        Database::open(&self.db).unwrap()
+    }
+
+    fn reviewer(&self, name: &str, risk: &str, verdict: &str) {
+        let reply = json!({"verdict":verdict,"risk_class":risk,"reason":format!("{name} independent"),"findings":[]}).to_string();
+        let body = match name {
+           "claude" => format!("cat > \"$dir/claude.prompt\"\necho '{}'\nprintf '%s\\n' '{}'",json!({"type":"assistant","message":{"model":"claude-opus-5"}}),json!({"type":"result","subtype":"success","is_error":false,"result":reply,"total_cost_usd":0.05})),
+           "muse" => format!("printf '%s\\n' '{}'",json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply}})),
+           _=>format!("while [ $# -gt 0 ] && [ \"$1\" != --output-last-message ]; do shift; done\nprintf '%s' '{reply}' > \"$2\"\necho '{{\"type\":\"turn.completed\"}}'")
+        };
+        executable(
+            &self.bin.join(name),
+            &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho {name} >> \"$dir/log\"\n{body}\n"),
+        );
+    }
+
+    fn command(&self, advance: bool, args: &[&str]) -> std::process::Command {
+        let mut cmd = ironmem();
+        cmd.arg("autopilot");
+        if advance {
+            cmd.args([
+                "advance",
+                "--repo",
+                &format!("{REPO}={}", self.repo.display()),
+                "--worktree-root",
+            ])
+            .arg(&self.trees);
+        } else {
+            cmd.args([
+                "review",
+                REPO,
+                "17",
+                "--pr",
+                "42",
+                "--class",
+                "documentation",
+                "--path",
+            ])
+            .arg(&self.repo);
+        }
+        cmd.arg("--db")
+            .arg(&self.db)
+            .args(args)
+            .env("PATH", isolated_path(&self.bin))
+            .env("FIX", &self.bin)
+            .env("ANTHROPIC_API_KEY", "dummy")
+            .env("MUSE_API_KEY", "dummy")
+            .env("CODEX_API_KEY", "dummy");
+        cmd
+    }
+
+    fn run(&self, advance: bool, args: &[&str]) -> Value {
+        let o = self.command(advance, args).arg("--json").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        if advance {
+            assert_eq!(v["problems"], json!([]), "{v}");
+            v["advanced"][0]["review"].clone()
+        } else {
+            v
+        }
+    }
+
+    fn latest(&self) -> assessment::Assessment {
+        assessment::latest(&self.database(), REPO, 17, 42)
+            .unwrap()
+            .expect("coordinator must persist the assessment")
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.bin.join("log")).unwrap_or_default()
+    }
+}
+
+#[test]
+fn both_paths_select_full_diff_and_recover_without_rebilling() {
+    for advance in [false, true] {
+        let f = Fixture::new("README.md");
+        let r = f.run(advance, &[]);
+        assert_eq!(f.latest().state, assessment::State::Complete);
+        assert_eq!(r["outcome"]["verdict"], "pass");
+        assert_eq!(f.log(), "muse\n");
+        f.run(!advance, &[]);
+        assert_eq!(f.log(), "muse\n");
+        assert_eq!(
+            review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+                .unwrap()
+                .len(),
+            1
+        );
+        f.push("billing.rs", "main");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().state, assessment::State::Held);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\n");
+        f.run(!advance, &[]);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\n");
+        f.push("more.md", "main");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().round, 3);
+        f.publish("release");
+        f.run(advance, &[]);
+        assert_eq!(f.latest().round, 4);
+        assert_eq!(f.log(), "muse\nclaude\nmuse\nclaude\nmuse\nclaude\nmuse\n");
+    }
+}
+
+#[test]
+fn escalation_retries_only_missing_opus_and_preserves_codex() {
+    let f = Fixture::new("README.md");
+    f.reviewer("codex", "logic", "pass");
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    f.run(false, &["--reviewer", "codex"]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Incomplete);
+    assert!(a.missing_or_skipped.join(" ").contains("Opus"));
+    assert_eq!(a.reviews.len(), 1);
+    f.reviewer("claude", "logic", "pass");
+    f.run(true, &["--reviewer", "codex"]);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "codex\nclaude\n");
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("+updated text") && !prompt.contains("codex independent"));
+    assert!(
+        prompt.contains("must not change the verdict")
+            && prompt.contains("other sites")
+            && prompt.contains("unless it remains unresolved")
+    );
+}
+
+#[test]
+fn budget_dry_run_and_missing_opus_never_fall_back() {
+    let f = Fixture::new("billing.rs");
+    f.run(true, &["--dry-run"]);
+    assert!(assessment::latest(&f.database(), REPO, 17, 42)
+        .unwrap()
+        .is_none());
+    f.run(
+        false,
+        &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+    );
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    for _ in 0..4 {
+        f.run(false, &[]);
+    }
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert!(f.latest().missing_or_skipped.join(" ").contains("Opus"));
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn deep_disagreement_holds_and_claude_gets_two_sessions() {
+    let f = Fixture::new("billing.rs");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.run(true, &[]);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "claude\nmuse\n");
+    let f = Fixture::new("README.md");
+    f.run(
+        false,
+        &["--reviewer", "claude", "--sensitive-path", "README.md"],
+    );
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.log(), "claude\nclaude\n");
+}
+
+#[test]
+fn reviewer_timeout_is_not_a_pass() {
+    let f = Fixture::new("README.md");
+    executable(&f.bin.join("claude"), "#!/bin/sh\nsleep 5\n");
+    let v = f.run(
+        false,
+        &["--reviewer", "claude", "--review-timeout-secs", "1"],
+    );
+    assert_eq!(v["outcome"]["timed_out"], true);
+    for _ in 1..3 {
+        assert_eq!(f.latest().state, assessment::State::Incomplete);
+        let retry = f.run(
+            false,
+            &["--reviewer", "claude", "--review-timeout-secs", "1"],
+        );
+        assert_eq!(retry["outcome"]["timed_out"], true);
+    }
+    let cached = f.run(
+        false,
+        &["--reviewer", "claude", "--review-timeout-secs", "1"],
+    );
+    assert_eq!(cached["outcome"]["timed_out"], true);
+    assert_eq!(cached["dispatched"], false);
+    assert_eq!(v["dispatched"], true);
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    assert_eq!(stored["failures"][0]["launched"], true);
+    assert_eq!(stored["failures"][0]["timed_out"], true);
+    assert_eq!(f.latest().state, assessment::State::Held);
+}
+
+#[test]
+fn thorough_verification_uses_operator_toolchain_and_timeout() {
+    use ironmem::autopilot::gate_config;
+    for timed_out in [false, true] {
+        let f = Fixture::new("runtime.rs");
+        gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+            .unwrap();
+        gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+        executable(
+            &f.bin.join("cargo"),
+            if timed_out {
+                "#!/bin/sh\nsleep 5\n"
+            } else {
+                r#"#!/bin/sh
+[ "$*" = "test --no-fail-fast checks::smoke -- --exact" ] || exit 3
+echo 'test checks::smoke ... ok'
+echo 'test result: ok. 1 passed; 0 failed;'
+"#
+            },
+        );
+        let r = f.run(
+            false,
+            &[
+                "--focused-check",
+                "checks::smoke",
+                "--toolchain-bin",
+                f.bin.to_str().unwrap(),
+                "--verification-timeout-secs",
+                "1",
+            ],
+        );
+        assert_eq!(f.log(), "claude\n");
+        assert_eq!(f.latest().checks.len(), 1);
+        assert_eq!(
+            f.latest().state,
+            if timed_out {
+                assessment::State::Held
+            } else {
+                assessment::State::Complete
+            },
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn passing_finding_requires_exact_generated_test_replay_before_clearance() {
+    use ironmem::autopilot::gate_config;
+    let f = Fixture::new("README.md");
+    gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+        .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"check discrepancy","findings":[{"location":"README.md","category":"correctness","expected":"one","observed":"zero","reproduction_steps":["run regression"],"proposed_checks":["regression"]}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    let check = json!({"name":"regression","file":{"path":"tests/repro.rs","source":"#[test] fn regression() {}"}});
+    executable(
+        &f.bin.join("cargo"),
+        r#"#!/bin/sh
+[ "$*" = "test --test repro --message-format=json --no-fail-fast regression -- --exact" ] || exit 4
+[ "$(cat tests/repro.rs)" = '#[test] fn regression() {}' ] || exit 7
+printf '{"reason":"compiler-artifact","profile":{"test":true},"executable":"runner","target":{"src_path":"%s/tests/repro.rs"}}\n' "$(pwd -P)"
+echo '{"reason":"build-finished","success":true}'
+if [ -e fixed.md ]; then
+ echo 'test regression ... ok'
+ echo 'test result: ok. 1 passed; 0 failed;'
+else
+ echo 'test regression ... FAILED'
+ echo 'test result: FAILED. 0 passed; 1 failed;'
+ echo 'error: test failed, to rerun pass --test repro' >&2
+ echo 'error: 1 target failed:' >&2
+ exit 101
+fi
+"#,
+    );
+    let toolchain = f.bin.to_str().unwrap();
+    let r = f.run(
+        false,
+        &[
+            "--focused-check",
+            &check.to_string(),
+            "--toolchain-bin",
+            toolchain,
+            "--gate-green",
+        ],
+    );
+    assert_eq!(r["outcome"]["verdict"], "needs_changes", "{r:?}");
+    let prior = f.latest();
+    let before = assessment::check_results(&f.database(), &prior.key, prior.round).unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(before[0].verification.artifact.is_some());
+    f.push("fixed.md", "main");
+    f.reviewer("muse", "documentation", "pass");
+    // A changed approved gate cannot substitute a different argv on replay.
+    gate_config::propose_gate_config(
+        &f.database(),
+        REPO,
+        vec!["cargo test --workspace".into()],
+        vec![],
+    )
+    .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    f.run(true, &["--toolchain-bin", toolchain]);
+    let held = f.latest();
+    let skipped = assessment::check_results(&f.database(), &held.key, held.round).unwrap();
+    assert_eq!(held.state, assessment::State::Held);
+    assert_eq!(
+        skipped[0].verification.outcome,
+        ironmem::autopilot::focused::Outcome::Skipped
+    );
+    assert_eq!(skipped[0].verification.reason, "replay command changed");
+    gate_config::propose_gate_config(&f.database(), REPO, vec!["cargo test".into()], vec![])
+        .unwrap();
+    gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    f.push("recheck.md", "main");
+    let fixed = f.run(true, &["--toolchain-bin", toolchain]);
+    assert_eq!(fixed["outcome"]["verdict"], "pass", "{fixed:?}");
+    assert_eq!(fixed["round"]["kind"], "later");
+    let a = f.latest();
+    let after = assessment::check_results(&f.database(), &a.key, a.round).unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!(
+        before[0].verification.artifact,
+        after[0].verification.artifact
+    );
+    assert!(!worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17))
+        .join("tests/repro.rs")
+        .exists());
+}
+
+#[test]
+fn thorough_review_sees_unchanged_callers_and_tests_from_the_reviewed_head() {
+    let f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    fs::write(
+        path.join("lib.rs"),
+        "pub fn calculate_total() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("caller.rs"),
+        "pub fn display() -> u32 { calculate_total() }\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("tests.rs"),
+        "#[test] fn check_sum(){ assert_eq!(calculate_total(), 1); }\n",
+    )
+    .unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "seed callers"]);
+    let mut f = f;
+    f.base = worktree::resolve_commit(&path, "HEAD").unwrap();
+    fs::write(
+        path.join("lib.rs"),
+        "pub fn calculate_total() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    git(&path, &["commit", "-qam", "change"]);
+    f.publish("main");
+    fs::write(path.join("caller.rs"), "dirty worktree content").unwrap();
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(
+        prompt.contains("fn display()") && prompt.contains("fn check_sum()"),
+        "missing caller or test"
+    );
+    assert!(!prompt.contains("dirty worktree content"));
+}
+
+#[test]
+fn gate_is_opt_in_and_a_raised_floor_invalidates_same_head() {
+    let f = Fixture::new("README.md");
+    let r = f.run(false, &[]);
+    assert_eq!(r["decision"]["reason"], "gate_not_green");
+    let r = f.run(false, &["--gate-green"]);
+    assert_eq!(r["decision"]["decision"], "eligible_for_merge");
+    assert_eq!(f.log(), "muse\n");
+    let r = f.run(true, &["--minimum-tier", "thorough"]);
+    assert!(r["outcome"]["verdict"].is_null());
+    assert_eq!(f.latest().tier, ironmem::autopilot::tier::Tier::Thorough);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.log(), "muse\nclaude\n");
+}
+
+#[test]
+fn policy_rejects_unverified_opus_and_zero_timeouts_even_during_dry_run() {
+    for pair in [
+        ["--opus-model", "sonnet"],
+        ["--verification-timeout-secs", "0"],
+        ["--review-timeout-secs", "0"],
+        ["--max-review-budget-usd", "NaN"],
+    ] {
+        let o = ironmem()
+            .args([
+                "autopilot",
+                "advance",
+                "--repo",
+                "owner/repo=.",
+                "--dry-run",
+            ])
+            .args(pair)
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            stderr.contains("unverified Opus") || stderr.contains("finite and positive"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn preflight_failure_names_opus_without_claiming_billed_work() {
+    let f = Fixture::new("billing.rs");
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    let o = f.command(true, &[]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success()
+            && stdout.contains("Opus unavailable")
+            && stdout.contains("not launched"),
+        "{stdout}"
+    );
+    let r = f.run(false, &[]);
+    assert_eq!(r["dispatched"], false);
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    assert_eq!(stored["failures"][0]["launched"], false);
+    assert_eq!(stored["failures"][0]["timed_out"], false);
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn interrupted_deep_recovery_releases_only_the_unused_slot() {
+    use ironmem::autopilot::budget;
+    use std::time::{Duration, Instant};
+    let f = Fixture::new("billing.rs");
+    executable(
+        &f.bin.join("claude"),
+        r#"#!/bin/sh
+echo claude >> "$(dirname "$0")/log"
+exec sleep 4
+"#,
+    );
+    let mut controller = f.command(false, &[]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while f.log().is_empty() {
+        assert!(Instant::now() < deadline && controller.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    controller.kill().unwrap();
+    controller.wait().unwrap();
+    let stored = serde_json::to_value(f.latest()).unwrap();
+    let date = stored["active_batch"]["date"]
+        .as_str()
+        .expect("interrupted review must retain the original UTC date");
+    assert!(stored["active_batch"]["id"].is_string());
+    let ledger = || {
+        budget::get_daily_spend(&f.database(), date)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(ledger().unpriced_review_count, 1);
+    assert_eq!(ledger().total_cost_usd, 2.0);
+    let recovered = f.run(true, &[]);
+    assert_eq!(recovered["dispatched"], false);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(ledger().unpriced_review_count, 0);
+    assert_eq!(ledger().total_cost_usd, 2.0);
+    assert_eq!(f.log(), "claude\n");
+}
+
+#[test]
+fn later_round_quotes_the_five_newest_reasons_and_followups_per_kind() {
+    use ironmem::autopilot::remediate::MAX_FINDINGS_CHARS;
+    let f = Fixture::new("README.md");
+    for i in 0..6 {
+        let outcome = review::ReviewOutcome {
+            process_success: true,
+            verdict: Some(review::ReviewVerdict::NeedsChanges),
+            risk_class: Some(review::RiskClass::Documentation),
+            reason: Some(format!(
+                "finding-{i} {}",
+                "x".repeat(MAX_FINDINGS_CHARS + 20)
+            )),
+            follow_up: Some(format!(
+                "follow-{i} {}",
+                "y".repeat(MAX_FINDINGS_CHARS + 20)
+            )),
+            ..review::ReviewOutcome::did_not_run()
+        };
+        review::record_review(
+            &f.database(),
+            &review::ReviewRecord {
+                issue: IssueRef::new(REPO, 17),
+                pr_number: 42,
+                dispatch_class: "documentation".into(),
+                head_sha: Some(f.base.clone()),
+                base_branch: Some("main".into()),
+                decision: review::decide_merge(false, "documentation", outcome.judgment()),
+                outcome,
+                round: None,
+            },
+        )
+        .unwrap();
+    }
+    let r = f.run(false, &["--reviewer", "claude"]);
+    assert_eq!(r["round"]["kind"], "later");
+    let p = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(!p.contains("finding-0") && !p.contains("follow-0"));
+    for i in 1..6 {
+        assert!(p.contains(&format!("finding-{i}")) && p.contains(&format!("follow-{i}")));
+    }
+    assert!(
+        !p.contains(&"x".repeat(MAX_FINDINGS_CHARS))
+            && !p.contains(&"y".repeat(MAX_FINDINGS_CHARS))
+    );
+    assert_eq!(p.matches("[cut at 1200 characters").count(), 10);
+}
+
+#[test]
+fn a_missing_selected_reviewer_recovers_without_rerunning_opus() {
+    let f = Fixture::new("billing.rs");
+    executable(&f.bin.join("muse"), "#!/bin/sh\nexit 1\n");
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Incomplete);
+    assert_eq!(f.latest().reviews.len(), 1);
+    f.reviewer("muse", "documentation", "pass");
+    f.run(true, &[]);
+    assert_eq!(f.latest().reviews.len(), 2);
+    assert_eq!(f.log(), "claude\nmuse\n");
+}
+
+#[test]
+fn dot_relative_sensitive_paths_still_escalate() {
+    let f = Fixture::new("README.md");
+    f.run(false, &["--sensitive-path", "./README.md"]);
+    assert_eq!(f.latest().tier, ironmem::autopilot::tier::Tier::Deep);
+}
+
+#[test]
+fn too_many_proposed_checks_stop_before_any_test_runs() {
+    let f = Fixture::new("README.md");
+    let names = (0..20).map(|i| format!("test_{i}")).collect::<Vec<_>>();
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"test","findings":[{"location":"x","category":"correctness","expected":"one","observed":"zero","reproduction_steps":["run regression"],"proposed_checks":names}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    f.run(false, &[]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Held);
+    assert!(a.checks.is_empty() && a.missing_or_skipped.join(" ").contains("check limit"));
+}
+
+#[test]
+fn missing_objects_explain_how_to_fetch_exact_shas_without_dispatch() {
+    let f = Fixture::new("README.md");
+    let file = f.bin.join("snapshot");
+    let mut pr: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let pr_meta = &mut pr["data"]["repository"]["pullRequest"];
+    let head = pr_meta["headRefOid"].as_str().unwrap().to_owned();
+    let missing = "a".repeat(40);
+    pr_meta["baseRef"]["target"]["oid"] = json!(missing);
+    fs::write(file, pr.to_string()).unwrap();
+    let out = f.command(false, &[]).output().unwrap();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && message.contains("git fetch --no-tags REMOTE")
+            && message.contains(&missing)
+            && message.contains(&head),
+        "{message}"
+    );
+    assert!(f.log().is_empty());
+}
+
+#[test]
+fn prose_does_not_select_unrelated_private_source_excerpts() {
+    let mut f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    fs::write(path.join("unrelated.txt"), "that IS_UNRELATED_TO_CHANGE").unwrap();
+    git(&path, &["add", "."]);
+    git(&path, &["commit", "-qm", "seed"]);
+    f.base = worktree::resolve_commit(&path, "HEAD").unwrap();
+    fs::write(path.join("README.md"), "A function that computes a total.").unwrap();
+    git(&path, &["commit", "-qam", "update"]);
+    f.publish("main");
+    f.run(false, &["--reviewer", "claude"]);
+    let p = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(!p.contains("IS_UNRELATED_TO_CHANGE"));
+}
+
+#[test]
+fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
+    let f = Fixture::new("README.md");
+    let head = worktree::resolve_commit(
+        &worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)),
+        "HEAD",
+    )
+    .unwrap();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let receipt = json!({"code_review":{"commit_sha":head,"status":"completed","has_any_findings":true,"has_unresolved_findings":true},"security_review":{}});
+    let user = json!({"login":"chatgpt-codex-connector[bot]","type":"Bot"});
+    let summary =
+        json!([[{"user":user,"body":format!("<!-- codex-review-state:v1 {receipt} -->")}]]);
+    let inline = json!([[{"user":user,"commit_id":head,"path":"README.md","line":2,"body":"Incorrect count"}]]);
+    let stub = format!(
+        r#"case "$*" in
+    "api repos/owner/repo/pulls/42") echo gh >> "$FIX/log"; echo '{{"head":{{"sha":"{head}"}}}}'; exit 0;;
+    *issues*comments*) printf '%s\n' '{summary}'; exit 0;;
+    *pulls*comments*) printf '%s\n' '{inline}'; exit 0;;
+esac
+"#
+    );
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace("case \"$1 $2\"", &format!("{stub}case \"$1 $2\"")),
+    );
+    for _ in 0..2 {
+        let r = f.run(false, &["--reviewer", "codex-github", "--gate-green"]);
+        assert_eq!(r["outcome"]["verdict"], "needs_changes", "{r}");
+        assert_eq!(r["decision"]["decision"], "hold_for_human");
+        assert!(
+            r["outcome"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("README.md:2: Incorrect count"),
+            "{r}"
+        );
+    }
+    let records = review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].verdict,
+        Some(review::ReviewVerdict::NeedsChanges)
+    );
+    assert!(records[0]
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("README.md:2: Incorrect count"));
+    assert_eq!(f.log(), "gh\ngh\n");
+}
+
+#[test]
+fn canonical_assessment_uses_gate_approved_for_original_repo_spelling() {
+    use ironmem::autopilot::gate_config;
+    let f = Fixture::new("README.md");
+    let db_path = f.bin.join("mixed.sqlite");
+    let db = Database::open(&db_path).unwrap();
+    db.migrate().unwrap();
+    gate_config::propose_gate_config(&db, "Owner/Repo", vec!["true".into()], vec![]).unwrap();
+    gate_config::approve_gate_config(&db, "Owner/Repo").unwrap();
+    let o = ironmem()
+        .args([
+            "autopilot",
+            "review",
+            "Owner/Repo",
+            "17",
+            "--pr",
+            "42",
+            "--class",
+            "documentation",
+            "--path",
+        ])
+        .arg(&f.repo)
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--json")
+        .env("PATH", isolated_path(&f.bin))
+        .env("FIX", &f.bin)
+        .env("MUSE_API_KEY", "dummy")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let a = assessment::latest(&db, "owner/repo", 17, 42)
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.state, assessment::State::Complete);
+}
+
+#[test]
+fn opus_escalation_to_deep_excludes_hosted_codex_before_billing() {
+    use ironmem::autopilot::{budget, tier::Tier};
+
+    let f = Fixture::new("README.md");
+    f.reviewer("claude", "security", "pass");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\"",
+            r#"case "$*" in
+  "api repos/owner/repo/pulls/42") echo hosted >> "$FIX/log"; exit 1;;
+esac
+case "$1 $2""#,
+        ),
+    );
+    let today = || chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let start = today();
+    f.run(
+        false,
+        &["--minimum-tier", "thorough", "--reviewer", "codex-github"],
+    );
+    let a = f.latest();
+    assert_eq!(a.tier, Tier::Deep);
+    assert_eq!(f.log(), "claude\n");
+    assert_eq!(a.state, assessment::State::Held);
+    assert!(a.missing_or_skipped.join(" ").contains("Deep requires"));
+    assert_eq!(a.reviews.len(), 1);
+    for date in [start, today()] {
+        if let Some(entry) = budget::get_daily_spend(&f.database(), &date).unwrap() {
+            assert_eq!(entry.unpriced_review_count, 0);
+        }
+    }
+}
+
+#[test]
+fn held_votes_carry_prior_context_and_retry_follow_ups_without_a_verdict() {
+    let f = Fixture::new("billing.rs");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\" in",
+            r#"case "$1 $2" in
+  "pr comment") case "$*" in
+    *spelling*) echo posted >> "$FIX/comments"; test -f "$FIX/retry"; exit $?;;
+    *) exit 0;;
+  esac;;"#,
+        ),
+    );
+    let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":"incorrect count","findings":[{"location":"billing.rs","category":"other","expected":"typo fixed","observed":"spelling suggestion","reproduction_steps":["read line 1"],"proposed_checks":[]}]});
+    executable(
+        &f.bin.join("muse"),
+        &format!(
+            "#!/bin/sh\necho '{}'\n",
+            json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}})
+        ),
+    );
+    f.run(true, &[]);
+    let a = f.latest();
+    assert_eq!(a.state, assessment::State::Held);
+    assert_eq!(a.reviews.len(), 2);
+    assert_eq!(
+        fs::read_to_string(f.bin.join("comments")).unwrap(),
+        "posted\n"
+    );
+    fs::write(f.bin.join("retry"), "").unwrap();
+    f.run(true, &[]);
+    f.run(true, &[]);
+    assert_eq!(
+        fs::read_to_string(f.bin.join("comments")).unwrap(),
+        "posted\nposted\n"
+    );
+    let records = review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].judged());
+    assert!(records[0].verdict.is_none());
+    f.push("fix.md", "main");
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    for text in ["Fix diff", "incorrect count", "spelling suggestion"] {
+        assert!(prompt.contains(text), "missing {text}");
+    }
+}
+
+#[test]
+fn restart_after_final_opus_failure_settles_without_a_fourth_launch() {
+    let f = Fixture::new("README.md");
+    executable(
+        &f.bin.join("claude"),
+        "#!/bin/sh\necho claude >> \"$(dirname \"$0\")/log\"\nexit 1\n",
+    );
+    let args = ["--minimum-tier", "thorough"];
+    for _ in 0..2 {
+        f.run(false, &args);
+    }
+    // Interrupt only the settlement transaction, leaving failed_review committed.
+    let sql = |statement| {
+        f.database()
+            .with_connection(|conn| {
+                conn.execute_batch(statement)?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    sql(
+        "CREATE TRIGGER interrupt_settlement BEFORE INSERT ON drawers
+        WHEN NEW.source_file LIKE 'logical:assessment:v1:round:%'
+          AND json_extract(NEW.content, '$.state') = 'held'
+        BEGIN SELECT RAISE(ABORT, 'interrupted settlement'); END;",
+    );
+    let interrupted = f.command(false, &args).output().unwrap();
+    assert!(!interrupted.status.success());
+    assert!(String::from_utf8_lossy(&interrupted.stderr).contains("interrupted settlement"));
+    sql("DROP TRIGGER interrupt_settlement");
+    let pending = f.latest();
+    assert_eq!(pending.state, assessment::State::Incomplete);
+    assert_eq!(pending.failures.len(), 3);
+    assert!(pending.failures.iter().all(|failure| failure.launched));
+    let result = f.run(false, &args);
+    assert_eq!(f.log(), "claude\nclaude\nclaude\n");
+    assert_eq!(result["dispatched"], false);
+    let settled = f.latest();
+    assert_eq!(settled.state, assessment::State::Held);
+    assert_eq!(settled.failures, pending.failures);
+    assert!(settled.missing_or_skipped.join(" ").contains("attempt 3/3"));
+}
+
+#[test]
+fn hosted_timeout_honors_one_second_review_limit_and_persists_failure() {
+    let f = Fixture::new("README.md");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    executable(
+        &f.bin.join("gh"),
+        &gh.replace(
+            "case \"$1 $2\" in",
+            r#"case "$*" in
+  "api repos/owner/repo/pulls/42") echo hosted >> "$FIX/log"; exec sleep 4;;
+esac
+case "$1 $2" in"#,
+        ),
+    );
+    let args = ["--reviewer", "codex-github", "--review-timeout-secs", "1"];
+    for attempt in 1..=3 {
+        let result = f.run(false, &args);
+        assert_eq!(result["outcome"]["timed_out"], true, "{result}");
+        assert_eq!(result["dispatched"], true);
+        let a = f.latest();
+        assert_eq!(a.failures.len(), attempt);
+        assert!(a
+            .failures
+            .iter()
+            .all(|failure| failure.launched && failure.timed_out));
+    }
+    assert_eq!(f.latest().state, assessment::State::Held);
+    let cached = f.run(false, &args);
+    assert_eq!(cached["outcome"]["timed_out"], true);
+    assert_eq!(cached["dispatched"], false);
+    assert_eq!(f.log(), "hosted\nhosted\nhosted\n");
+}

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 
 use super::review::RiskClass;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "snake_case")]
 /// Minimum review depth, ordered from least to most demanding.
 pub enum Tier {
@@ -45,7 +47,7 @@ impl Selection {
         &self.triggers
     }
 
-    fn record(&mut self, tier: Tier, rule: &str, paths: &[String]) {
+    pub(super) fn record(&mut self, tier: Tier, rule: &str, paths: &[String]) {
         self.tier = self.tier.max(tier);
         self.triggers.push(Trigger {
             tier,

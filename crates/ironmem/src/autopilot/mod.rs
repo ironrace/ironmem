@@ -217,6 +217,7 @@ pub mod budget;
 pub mod ci_evidence;
 pub mod clear;
 pub mod codex_dispatch;
+pub mod coordinator;
 pub mod dispatch;
 pub mod dispatch_state;
 pub mod evidence;

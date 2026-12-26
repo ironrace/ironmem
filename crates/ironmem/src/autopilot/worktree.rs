@@ -745,6 +745,7 @@ pub(super) fn snapshot_git(
         .map_err(MemoryError::from)?;
     match out.code {
         Some(0) => Ok(out.stdout),
+        Some(1) if args[0] == "grep" => Ok(String::new()),
         Some(1) if args[0] == "merge-base" => {
             Err(MemoryError::Validation("no common ancestor".into()))
         }

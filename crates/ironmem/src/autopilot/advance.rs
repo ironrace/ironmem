@@ -667,6 +667,17 @@ pub fn next_step(
     worktree_root: &Path,
     attempt_cap: u32,
 ) -> Result<AdvanceStep, MemoryError> {
+    next_step_for_snapshot(db, candidate, lookup, worktree_root, attempt_cap, None)
+}
+
+fn next_step_for_snapshot(
+    db: &Database,
+    candidate: &Candidate,
+    lookup: &PrLookup,
+    worktree_root: &Path,
+    attempt_cap: u32,
+    key: Option<&super::snapshot::SnapshotKey>,
+) -> Result<AdvanceStep, MemoryError> {
     let pr = match lookup {
         PrLookup::None => {
             return Ok(AdvanceStep::NeedsPr {
@@ -696,6 +707,35 @@ pub fn next_step(
         .green_commit_sha
         .as_deref()
         .is_some_and(|sha| !sha.is_empty() && sha.eq_ignore_ascii_case(&pr.head_sha));
+
+    // A structured assessment supersedes the legacy drawer, including
+    // holds with no projected verdict and budget deferrals. Live callers
+    // always supply the full identity, even before the first assessment.
+    let assessment =
+        super::assessment::latest(db, &candidate.issue.repo, candidate.issue.number, pr.number)?;
+    if key.is_some() || assessment.is_some() {
+        if assessment.is_some_and(|a| {
+            a.key.head.eq_ignore_ascii_case(&pr.head_sha)
+                && a.key.base_branch == pr.base_branch
+                && key.is_none_or(|k| *k == a.key)
+                && matches!(
+                    a.state,
+                    super::assessment::State::Complete | super::assessment::State::Held
+                )
+        }) {
+            return Ok(AdvanceStep::Merge {
+                pr_number: pr.number,
+                head_sha: pr.head_sha.clone(),
+                gate_green,
+            });
+        }
+        return Ok(AdvanceStep::Review {
+            pr_number: pr.number,
+            head_sha: pr.head_sha.clone(),
+            base_branch: pr.base_branch.clone(),
+            gate_green,
+        });
+    }
 
     // The base is compared as well as the head, for the reason rung 6
     // compares both before merging: a PR retargeted after its review was
@@ -976,12 +1016,33 @@ fn advance_issue(
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
-    let mut step = next_step(
+    let snapshot = match (reviewer.settings(), &lookup) {
+        (Some(settings), PrLookup::Found(pr)) => {
+            let snapshot = super::coordinator::resolve(
+                gh_runner,
+                &candidate.repo_path,
+                &candidate.issue,
+                pr.number,
+                settings,
+            )?;
+            if !snapshot.key().head.eq_ignore_ascii_case(&pr.head_sha)
+                || snapshot.key().base_branch != pr.base_branch
+            {
+                return Err(MemoryError::Validation(
+                    "PR changed while resolving review snapshot".into(),
+                ));
+            }
+            Some(snapshot)
+        }
+        _ => None,
+    };
+    let mut step = next_step_for_snapshot(
         db,
         candidate,
         &lookup,
         &config.worktree_root,
         config.attempt_cap,
+        snapshot.as_ref().map(|s| s.key()),
     )?;
     let class = dispatch_class(candidate.risk_label.as_deref());
 
@@ -1057,6 +1118,16 @@ fn advance_issue(
         }
     };
 
+    if let Some(snapshot) = &snapshot {
+        step = next_step_for_snapshot(
+            db,
+            candidate,
+            &lookup,
+            &config.worktree_root,
+            config.attempt_cap,
+            Some(snapshot.key()),
+        )?;
+    }
     // Re-read under the lock: a prior Claude dispatch may have released its
     // controller lock while a tool still holds the checkout/output pipe.
     if dispatch_state::get_dispatch_state(db, &candidate.issue)?.is_some_and(|state| {
@@ -1100,28 +1171,30 @@ fn advance_issue(
         }
         let gate_commands = super::run::approved_gate_commands(db, &candidate.issue.repo)?;
         let repo_dir = worktree::worktree_path(&config.worktree_root, &candidate.issue);
-        let mut done = review::review_pr(
-            db,
-            reviewer,
-            &ReviewRequest {
-                issue: &candidate.issue,
-                pr_number,
-                base_branch,
-                head_branch: &branch,
-                // Pinned to the SHA the listing reported rather than
-                // re-resolved from the checkout. The checkout can be behind
-                // the remote, and a review recorded against a stale SHA is
-                // one rung 6 will refuse to merge — silently, and while
-                // looking healthy.
-                head_sha: Some(head_sha.clone()),
-                dispatch_class: &class,
-                gate_commands: &gate_commands,
-                gate_green,
-                repo_dir: &repo_dir,
-                daily_budget_usd: config.daily_budget_usd,
-                max_unpriced_reviews_per_day: config.max_unpriced_reviews_per_day,
-            },
-        )?;
+        let request = ReviewRequest {
+            issue: &candidate.issue,
+            pr_number,
+            base_branch,
+            head_branch: &branch,
+            // Pinned to the SHA the listing reported rather than
+            // re-resolved from the checkout. The checkout can be behind
+            // the remote, and a review recorded against a stale SHA is
+            // one rung 6 will refuse to merge — silently, and while
+            // looking healthy.
+            head_sha: Some(head_sha.clone()),
+            dispatch_class: &class,
+            gate_commands: &gate_commands,
+            gate_green,
+            repo_dir: &repo_dir,
+            daily_budget_usd: config.daily_budget_usd,
+            max_unpriced_reviews_per_day: config.max_unpriced_reviews_per_day,
+        };
+        let mut done = match (reviewer.settings(), &snapshot) {
+            (Some(settings), Some(snapshot)) => {
+                super::coordinator::run(db, snapshot, settings, &request)?
+            }
+            _ => review::review_pr(db, reviewer, &request)?,
+        };
         // `review_pr` returns the reason and the follow-up scrubbed and
         // bounded, so what reaches stdout, the log and the PR from here is
         // never the reviewer's raw text.
@@ -1134,7 +1207,12 @@ fn advance_issue(
         // finds the PR at this head. It is not one per head: `next_step`
         // reviews the same head again when the PR is retargeted to another
         // base, and that review posts its own.
-        if done.dispatched() && done.outcome.judged() {
+        let projected_votes = done.record_drawer_id.is_some()
+            && done
+                .assessment
+                .as_ref()
+                .is_some_and(|a| !a.reviews.is_empty());
+        if (done.dispatched() && done.outcome.judged()) || projected_votes {
             done.follow_up_comment = post_follow_up(
                 db,
                 gh_runner,
@@ -1149,6 +1227,35 @@ fn advance_issue(
         review = Some(done);
     }
 
+    // A context-only drawer on a held assessment carries no verdict.
+    // Never fall through to an older verdict, even after a retarget back.
+    if let Some(snapshot) = &snapshot {
+        let current = super::assessment::latest(
+            db,
+            &candidate.issue.repo,
+            candidate.issue.number,
+            pr_number,
+        )?;
+        if current.is_none_or(|a| {
+            a.key != *snapshot.key()
+                || (a.state != super::assessment::State::Complete
+                    && !(a.state == super::assessment::State::Held
+                        && a.hosted.as_ref().is_some_and(|h| {
+                            h.head == a.key.head && h.verdict == ReviewVerdict::NeedsChanges
+                        })))
+        }) {
+            return Ok(Advanced {
+                issue: candidate.issue.clone(),
+                dispatch_class: class,
+                step,
+                review,
+                follow_up_retries,
+                remediation: None,
+                merge: None,
+                cleanup: None,
+            });
+        }
+    }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
     // refuses, so `execute_merge` would find no review at this head, hold

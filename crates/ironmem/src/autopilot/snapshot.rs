@@ -24,6 +24,8 @@ pub struct SnapshotKey {
     pub merge_base: String,
     pub requirements_sha256: String,
     pub policy_version: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub policy_sha256: String,
     pub minimum: Tier,
 }
 
@@ -138,6 +140,18 @@ impl Snapshot {
         pr: u64,
         minimum: Tier,
     ) -> Result<Self, Incomplete> {
+        Self::resolve_with_policy(gh, source, issue, pr, minimum, &[], String::new())
+    }
+
+    pub(super) fn resolve_with_policy(
+        gh: &mut dyn GhRunner,
+        source: &Path,
+        issue: &IssueRef,
+        pr: u64,
+        minimum: Tier,
+        sensitive_paths: &[String],
+        policy_sha256: String,
+    ) -> Result<Self, Incomplete> {
         let Repository {
             pr: meta,
             issue: req,
@@ -158,7 +172,13 @@ impl Snapshot {
         let head = meta.head_ref_oid;
         // Inspect an empty index and working tree, so neither stale local
         // attributes nor PR-controlled diff drivers can hide changed lines.
-        let source = Checkout::copy_objects(&source.canonicalize()?, &head, &base)?;
+        let source = Checkout::copy_objects(&source.canonicalize()?, &head, &base)
+            .map_err(|error| match error {
+                Incomplete::Git(_) => Incomplete::Git(format!(
+                    "Cannot copy the exact PR commits. In the approved checkout run `git fetch --no-tags REMOTE {base} {head}` with REMOTE set to the trusted repository remote, then retry."
+                )),
+                other => other,
+            })?;
         let merge_base = git(source.path(), &["merge-base", "--all", &base, &head])?
             .trim()
             .to_owned();
@@ -200,7 +220,19 @@ impl Snapshot {
                 }
             }
         }
-        let selection = tier::select(&changes, &requirements, minimum);
+        let mut selection = tier::select(&changes, &requirements, minimum);
+        for path in changes.iter().flat_map(|c| &c.paths) {
+            if sensitive_paths
+                .iter()
+                .any(|p| Path::new(path).starts_with(p.trim_start_matches("./")))
+            {
+                selection.record(
+                    Tier::Deep,
+                    "configured sensitive path",
+                    std::slice::from_ref(path),
+                );
+            }
+        }
         let key = SnapshotKey {
             repo: issue.repo.to_ascii_lowercase(),
             issue: issue.number,
@@ -211,6 +243,7 @@ impl Snapshot {
             merge_base,
             requirements_sha256: format!("{:x}", Sha256::digest(requirements.as_bytes())),
             policy_version: tier::POLICY_VERSION,
+            policy_sha256,
             minimum,
         };
         Ok(Self {
@@ -219,6 +252,81 @@ impl Snapshot {
             requirements,
             selection,
         })
+    }
+
+    /// Use the same private refs and diff restrictions as tier selection.
+    pub(super) fn patch(&self, from: &str) -> Result<String, Incomplete> {
+        git(
+            self.objects.path(),
+            &[
+                "diff",
+                "-U20",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=none",
+                "--submodule=short",
+                from,
+                &self.key.head,
+                "--",
+            ],
+        )
+    }
+
+    /// The reviewer cannot open the checkout. Supplement the complete patch
+    /// with bounded reference excerpts for symbols visible in its hunks.
+    /// Search committed blobs only, using fixed strings and no textconv.
+    pub(super) fn references(&self, patch: &str) -> Result<String, Incomplete> {
+        let declaration = regex::Regex::new(r"^\s*(?:(?:pub(?:\(crate\))?|export|public|private|static|async|unsafe|const|open|internal|final)\s+)*(?:fn|func|def|function|fun|struct|enum|class|trait|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,99})\s*[({:<\[=]")
+            .expect("static declaration pattern");
+        let mut names = std::collections::BTreeSet::new();
+        for line in patch
+            .lines()
+            .filter_map(|line| line.strip_prefix(['+', '-', ' ']))
+        {
+            for capture in declaration.captures_iter(line) {
+                if matches!(
+                    &capture[1],
+                    "new" | "run" | "main" | "get" | "set" | "default" | "from" | "test"
+                ) {
+                    continue;
+                }
+                names.insert(capture[1].to_owned());
+                if names.len() == 32 {
+                    break;
+                }
+            }
+            if names.len() == 32 {
+                break;
+            }
+        }
+        if names.is_empty() {
+            return Ok(String::new());
+        }
+        let mut args = vec![
+            "grep",
+            "-I",
+            "--no-color",
+            "--no-textconv",
+            "-F",
+            "-w",
+            "-n",
+            "-C",
+            "3",
+        ];
+        for name in &names {
+            args.extend(["-e", name.as_str()]);
+        }
+        args.extend([self.key.head.as_str(), "--"]);
+        // Optional context is bounded independently. The complete PR patch
+        // above still fails closed on overflow or any Git failure.
+        let mut excerpt = git(self.objects.path(), &args)
+            .unwrap_or_else(|_| "[reference excerpts unavailable or truncated]".into());
+        if excerpt.len() > 128 * 1024 {
+            excerpt.truncate(excerpt.floor_char_boundary(128 * 1024));
+            excerpt.push_str("\n[reference excerpts truncated]");
+        }
+        Ok(excerpt)
     }
 
     /// A new object store and refs per invocation. No linked worktree, shared

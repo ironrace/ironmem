@@ -626,6 +626,16 @@ pub(super) fn settle_review(
     finish_reviews(db, date, id, Some((index, charge)))
 }
 
+/// No started debit means an interruption preceded the first launch.
+pub(super) fn batch_started(db: &Database, date: &str, id: &str) -> Result<bool, MemoryError> {
+    Ok(get_daily_spend(db, date)?.is_some_and(|entry| {
+        entry
+            .review_debits
+            .iter()
+            .any(|d| d.batch == id && d.state != DebitState::Held)
+    }))
+}
+
 /// Safe after a controller crash. In-flight or abandoned launches retain
 /// their full debit. Released slots can no longer be launched.
 pub fn release_unused_reviews(db: &Database, date: &str, id: &str) -> Result<(), MemoryError> {
