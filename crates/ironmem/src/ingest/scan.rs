@@ -164,19 +164,23 @@ impl Rules {
     fn load(root: &MiningRoot, dir: &Path, hidden: bool, clean: &mut bool) -> Self {
         let git = dir.join(".git");
         let repo = git.exists() || dir.join(".jj").exists();
-        let outside = |path: &Path| path.starts_with(root.as_path()) && !root.contains_target(path);
-        let blocked_git = git.is_symlink() && outside(&git);
-        if blocked_git {
-            *clean = false;
-        }
+        let exclude_path = if git.is_file() {
+            let path = worktree_exclude(root, &git);
+            if path.is_none() {
+                *clean = false;
+            }
+            path
+        } else {
+            Some(git.join("info/exclude"))
+        };
         let mut load = |path: PathBuf| {
-            if (path.is_symlink() || path.is_file()) && outside(&path) {
+            if !path.is_file() && !path.is_symlink() {
+                return Gitignore::empty();
+            }
+            let Some(path) = rule_file(root, &path) else {
                 *clean = false;
                 return Gitignore::empty();
-            }
-            if !path.is_file() {
-                return Gitignore::empty();
-            }
+            };
             let mut builder = GitignoreBuilder::new(dir);
             if builder.add(path).is_some() {
                 *clean = false;
@@ -191,15 +195,7 @@ impl Rules {
         } else {
             load(dir.join(".ignore"))
         };
-        let exclude = if blocked_git {
-            Gitignore::empty()
-        } else if git.is_file() {
-            worktree_exclude(&git)
-                .map(&mut load)
-                .unwrap_or_else(Gitignore::empty)
-        } else {
-            load(git.join("info/exclude"))
-        };
+        let exclude = exclude_path.map(&mut load).unwrap_or_else(Gitignore::empty);
         Self {
             repo,
             ignore,
@@ -209,19 +205,49 @@ impl Rules {
     }
 }
 
-// Linked worktrees keep info/exclude under the common Git directory.
-fn worktree_exclude(git: &Path) -> Option<PathBuf> {
-    fn line(path: &Path) -> Option<String> {
+// Permit normal ancestor and Git metadata files, but never a redirected
+// external target, including through an intermediate directory symlink.
+fn rule_file(root: &MiningRoot, path: &Path) -> Option<PathBuf> {
+    let target = path.canonicalize().ok()?;
+    if !target.is_file()
+        || (!target.starts_with(root.as_path())
+            && (path.starts_with(root.as_path()) || target != path))
+    {
+        return None;
+    }
+    Some(target)
+}
+
+// A linked worktree's .git text alone cannot authorize an arbitrary path.
+// Require the conventional layout, a reciprocal gitdir pointer and a
+// commondir pointing at the same repository before using info/exclude.
+fn worktree_exclude(root: &MiningRoot, git: &Path) -> Option<PathBuf> {
+    let line = |path: &Path| -> Option<String> {
         let mut text = String::new();
-        File::open(path)
+        File::open(rule_file(root, path)?)
             .ok()?
             .take(8192)
             .read_to_string(&mut text)
             .ok()?;
         Some(text.lines().next()?.to_owned())
-    }
+    };
     let git_dir = git.parent()?.join(line(git)?.strip_prefix("gitdir: ")?);
-    let common = git_dir.join(line(&git_dir.join("commondir"))?);
+    let worktrees = git_dir.parent()?;
+    let common = worktrees.parent()?;
+    if !worktrees.ends_with("worktrees")
+        || !common.ends_with(".git")
+        || git_dir.canonicalize().ok()? != git_dir
+    {
+        return None;
+    }
+    let backlink = line(&git_dir.join("gitdir"))?;
+    if git_dir.join(backlink).canonicalize().ok()? != git {
+        return None;
+    }
+    let pointer = line(&git_dir.join("commondir"))?;
+    if pointer != "../.." && Path::new(&pointer) != common {
+        return None;
+    }
     Some(common.join("info/exclude"))
 }
 
@@ -434,6 +460,48 @@ mod tests {
         let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
         assert_eq!(result.changed.len(), 1);
         assert!(!result.complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_worktree_requires_real_git_metadata_and_no_external_redirects() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = fixture();
+        let dir = root.as_path();
+        let common = tmp.path().canonicalize().unwrap().join("main/.git");
+        let link = common.join("worktrees/ws");
+        fs::create_dir_all(&link).unwrap();
+        fs::create_dir_all(common.join("info")).unwrap();
+        let git = dir.join(".git");
+        let commondir = link.join("commondir");
+        let exclude = common.join("info/exclude");
+        fs::write(&git, format!("gitdir: {}\n", link.display())).unwrap();
+        fs::write(link.join("gitdir"), format!("{}\n", git.display())).unwrap();
+        fs::write(&commondir, "../..\n").unwrap();
+        fs::write(&exclude, "*.rs\n").unwrap();
+        fs::write(dir.join("lib.rs"), "source").unwrap();
+        let run = || scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        let valid = run();
+        assert!(valid.complete);
+        assert!(valid.listed.is_empty());
+        let blocked = || {
+            let result = run();
+            assert!(!result.complete);
+            assert_eq!(result.changed.len(), 1);
+        };
+        for path in [&commondir, &exclude] {
+            let redirected = tmp.path().join("outside");
+            fs::rename(path, &redirected).unwrap();
+            symlink(&redirected, path).unwrap();
+            blocked();
+            fs::remove_file(path).unwrap();
+            fs::rename(&redirected, path).unwrap();
+        }
+        fs::write(link.join("gitdir"), "/other\n").unwrap();
+        blocked();
+        fs::write(&git, format!("gitdir: {}\n", tmp.path().display())).unwrap();
+        fs::write(tmp.path().join("commondir"), common.display().to_string()).unwrap();
+        blocked();
     }
 
     #[test]
