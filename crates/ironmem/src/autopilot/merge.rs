@@ -510,10 +510,10 @@ pub struct MergeExecution {
     /// caller that did not ask for merges reads this, not its own flag, to
     /// tell a real write from a rehearsal (#404).
     pub rehearsed: bool,
-    /// The drawer id of the merge record describing this attempt — the one
-    /// just appended, or the identical existing one when
-    /// `record_appended` is false. Always present: a storage failure is an
-    /// `Err` rather than a missing id.
+    /// The drawer id of the new or reused audit record. Repeated observations
+    /// of a landed commit retain the evidence recovered during cleanup, even
+    /// when the current caller supplies no gate assertion. A storage failure
+    /// returns `Err` before this report is built.
     pub record_drawer_id: String,
 }
 
