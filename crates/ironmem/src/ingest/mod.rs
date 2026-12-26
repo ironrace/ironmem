@@ -1,5 +1,7 @@
 //! Ingestion pipeline — mine files into memory with incremental updates.
 
+pub mod permission;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
