@@ -994,6 +994,14 @@ fn enforce_deep_standalone_landing_retry_uses_watched_head() {
         retry["merge"]["evidence"],
         serde_json::to_value(&saved.evidence).unwrap()
     );
+    // Re-observing the same landing after the watch retired adds no information.
+    for again in [standalone_landing(&f), f.merge(&[])] {
+        assert_eq!(again["outcome"], "already_merged");
+        assert_eq!(again["commented"], false);
+        assert_eq!(again["record_appended"], false);
+        assert_eq!(again["record_drawer_id"], saved.drawer_id);
+        assert_eq!(again["evidence"], retry["merge"]["evidence"]);
+    }
     assert!(!tree.exists());
 }
 
@@ -1027,15 +1035,7 @@ fn enforce_deep_unreadable_assessment_cannot_move_a_watch_to_another_head() {
     assert!(tree.is_dir());
 }
 
-fn retry_standalone_landing(f: &Fixture, args: &[&str]) -> Value {
-    fs::write(f.bin.join("pr"), "[]").unwrap();
-    let view = f.bin.join("view");
-    fs::write(
-        &view,
-        fs::read_to_string(&view).unwrap().replace("OPEN", "MERGED"),
-    )
-    .unwrap();
-    fs::write(f.bin.join("fail-clear"), "").unwrap();
+fn standalone_landing(f: &Fixture) -> Value {
     // The standalone caller has no --gate-green assertion.
     let output = ironmem()
         .args([
@@ -1055,7 +1055,19 @@ fn retry_standalone_landing(f: &Fixture, args: &[&str]) -> Value {
         .env("FIX", &f.bin)
         .output()
         .unwrap();
-    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn retry_standalone_landing(f: &Fixture, args: &[&str]) -> Value {
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let view = f.bin.join("view");
+    fs::write(
+        &view,
+        fs::read_to_string(&view).unwrap().replace("OPEN", "MERGED"),
+    )
+    .unwrap();
+    fs::write(f.bin.join("fail-clear"), "").unwrap();
+    let first = standalone_landing(f);
     assert_eq!(first["outcome"], "already_merged");
     assert!(first["label_error"]
         .as_str()

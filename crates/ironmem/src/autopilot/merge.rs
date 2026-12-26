@@ -1113,21 +1113,32 @@ fn finish(
         base_branch: snapshot.as_ref().map(|s| s.base_ref_name.clone()),
         head_sha: snapshot.as_ref().map(|s| s.head_ref_oid.clone()),
     };
-    // A Deep landing needs only one comment. A changed gate assertion
-    // or recovered evidence still requires a new audit record.
+    // A landing needs one comment per SHA, even after the watch retires.
+    // A retry can recover a gate or evidence, but a later observation
+    // without that information cannot invalidate what we already verified.
     let deep_marker = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
     let pending_landing = !request.dry_run
         && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
         && super::read_current(db, &deep_marker)?.is_some();
-    let retry_labels = pending_landing && previous.as_ref().is_some_and(|p| p.outcome == outcome);
-    let repeat = previous.filter(|p| p.says_the_same_as(&record));
+    let same_landing = !request.dry_run
+        && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        && previous.as_ref().is_some_and(|p| p.outcome == outcome);
+    let repeat = previous.filter(|p| {
+        if same_landing {
+            let recovered = pending_landing
+                && ((record.evidence.is_some() && record.evidence != p.evidence)
+                    || (record.gate_green && !p.gate_green && p.evidence.is_none()));
+            return !recovered;
+        }
+        p.says_the_same_as(&record)
+    });
     // An identical hold after a *new* review is not a repeat (Greptile P1
     // on #371): the review is a new fact the last hold predates, and
     // deduping here would freeze the recorded hold that bounds the
     // failed-review streak, so a re-queued issue went straight back to
     // the hold without a fresh review ever being counted.
     let repeat = match repeat {
-        previous if retry_labels => previous,
+        previous if same_landing => previous,
         Some(previous) => {
             // "Newer" by write order, not `recorded_at`: a review written
             // after the hold under a clock stepped back would otherwise
@@ -1199,7 +1210,7 @@ fn finish(
             // same rule as the `Merged` arm.
             (label_plan, label_error) =
                 split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
-            if !retry_labels && repeat.is_none() {
+            if !same_landing && repeat.is_none() {
                 gh::comment_on_issue(
                     gh_runner,
                     request.issue,
@@ -1355,6 +1366,7 @@ fn finish(
         }
     }
 
+    let evidence = repeat.as_ref().map_or(evidence, |p| p.evidence.clone());
     Ok(MergeExecution {
         evidence,
         issue: request.issue.clone(),
