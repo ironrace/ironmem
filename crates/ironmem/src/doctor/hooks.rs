@@ -1235,6 +1235,8 @@ enum NoMineCause {
     NoProgram(&'static str),
     /// The mode is built by the shell, so doctor can't judge it.
     Dynamic,
+    /// A shell expression determines background permission with no mode set.
+    DynamicMining,
     /// A plugin hook whose wrapper default is overridden by settings.json
     /// `env` or the shell.
     PluginOverride,
@@ -1285,6 +1287,7 @@ impl NoMineCause {
             Self::Invalid => INVALID_MODE_HINT.to_owned(),
             Self::NoProgram(hint) => (*hint).to_owned(),
             Self::Dynamic => DYNAMIC_MODE_HINT.to_owned(),
+            Self::DynamicMining => "set IRONMEM_HOOK_MINING to a literal 1 or 0 in the hook command so doctor can check it".to_owned(),
             Self::PluginOverride => PLUGIN_OVERRIDE_HINT.to_owned(),
             Self::Inline(raw) => {
                 let sets = if events.len() == 1 {
@@ -1397,6 +1400,10 @@ fn mining_check(
             && candidates
                 .iter()
                 .any(|r| r.mining == Some(HookMining::Background));
+        let dynamic_mining = !plugin
+            && candidates
+                .iter()
+                .any(|r| r.mode.is_ok() && r.mining.is_none());
         let run = best_result(candidates);
         if worker && !can_mine(&run) {
             background.push(event);
@@ -1421,6 +1428,11 @@ fn mining_check(
                 } else {
                     format!("{event}: {} ({label}) -> mined{hedge}", mode.as_str())
                 }
+            }
+            Ok(_) if dynamic_mining => {
+                unknown.push(event);
+                add_cause(&mut causes, NoMineCause::DynamicMining, event);
+                format!("{event}: IRONMEM_HOOK_MINING cannot be determined statically")
             }
             Ok(mode) => {
                 not_mined.push(event);
@@ -3264,6 +3276,25 @@ mod tests {
         doc["env"] = serde_json::json!({});
         let c = mining_of(&doc.to_string(), Some("read-only"));
         assert_eq!(c.status, CheckStatus::Ok, "{}", c.summary);
+    }
+
+    #[test]
+    fn dynamic_mining_permission_is_unknown_even_beside_a_bare_run() {
+        let dynamic = "IRONMEM_HOOK_MINING=$M ironmem hook stop";
+        for command in [dynamic.to_owned(), format!("ironmem hook stop; {dynamic}")] {
+            let settings = settings_with(&[("Stop", &command)]);
+            let line = mining_of(&settings, None);
+            assert_eq!(line.status, CheckStatus::Warn);
+            assert!(
+                line.summary.contains("Stop may not be mined"),
+                "{}",
+                line.summary
+            );
+            assert!(line.summary.contains("IRONMEM_HOOK_MINING"));
+            assert!(line.hint.unwrap().contains("IRONMEM_HOOK_MINING"));
+            let explicit = mining_of(&settings, Some("restricted"));
+            assert!(explicit.summary.contains("no wired hook mines"));
+        }
     }
 
     #[test]

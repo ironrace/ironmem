@@ -102,8 +102,8 @@ fn inspect(cfg: &Config, label: &str) -> Result<Check, MemoryError> {
             fixes.push("check the worker log, correct the failure and retry the hook");
         }
         if run.walk_incomplete {
-            notes.push(format!("{folder}: reached the walk limit"));
-            fixes.push("ignore generated files or use a smaller workspace");
+            notes.push(format!("{folder}: scan incomplete (possible walk limit, unreadable folders or invalid ignore rules)"));
+            fixes.push("check permissions and ignore rules, or scan a smaller workspace");
         }
         if !run.given_up.is_empty() {
             notes.push(format!(

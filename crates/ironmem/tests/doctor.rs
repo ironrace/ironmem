@@ -680,6 +680,10 @@ fn background_mining_reports_store_results_and_stalled_requests() {
             text.contains("workspace") && text.contains(reason),
             "{warning}"
         );
+        if field == "walk_incomplete" {
+            assert!(text.contains("unreadable"), "{warning}");
+            assert!(!text.contains("reached the walk limit"), "{warning}");
+        }
         assert!(warning["hint"].is_string());
     }
     run["outcome"] = serde_json::json!("complete");
