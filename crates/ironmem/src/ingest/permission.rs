@@ -83,6 +83,7 @@ fn blocked_system_path(path: &Path) -> bool {
     super::BLOCKED_SYSTEM_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
+        || path == Path::new("/private")
         || path.starts_with("/private/etc")
         || (path.starts_with("/private/var") && !path.starts_with("/private/var/folders"))
 }
@@ -160,6 +161,8 @@ mod tests {
             assert!(blocked_system_path(Path::new(prefix)));
             assert!(blocked_system_path(&Path::new(prefix).join("subdir")));
         }
+        assert!(blocked_system_path(Path::new("/private")));
+        assert!(!blocked_system_path(Path::new("/private/tmp/work")));
         assert!(blocked_system_path(Path::new("/private/var/folders-other")));
         assert!(!blocked_system_path(Path::new(
             "/private/var/folders/xy/tmp"
