@@ -51,7 +51,18 @@ pub(super) struct Failure {
 }
 
 pub(crate) fn store_key(db_path: &Path) -> String {
-    root_key(db_path)
+    // A hook can enqueue before SQLite creates the database. Resolve the
+    // parent then so the worker keeps the same key after creating the file.
+    let absolute = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_owned());
+    if let Ok(path) = absolute.canonicalize() {
+        return root_key(&path);
+    }
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+        if let Ok(dir) = parent.canonicalize() {
+            return root_key(&dir.join(name));
+        }
+    }
+    root_key(&absolute)
 }
 
 pub(crate) fn dir(config: &Config) -> PathBuf {
@@ -121,4 +132,60 @@ pub(crate) fn record(
     result.outcome = outcome;
     result.error = Some(error.to_owned());
     result.save(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::ingest::queue::{Queue, WorkerLock};
+
+    #[test]
+    fn relative_store_is_scoped_to_working_directory() {
+        // Run in child processes to avoid changing cwd under parallel tests.
+        const CHILD: &str = "IRONMEM_TEST_STORE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let cwd = std::env::current_dir().unwrap();
+            let key = store_key(Path::new("memory.db"));
+            assert_eq!(key, root_key(&cwd.join("memory.db")));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["first", "second"] {
+            let cwd = tmp.path().join(name);
+            fs::create_dir(&cwd).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(cwd)
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "ingest::status::tests::relative_store_is_scoped_to_working_directory",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_share_worker_before_and_after_store_creation() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("memory.db");
+        let alias = tmp.path().join("alias");
+        symlink(tmp.path(), &alias).unwrap();
+        let queue = Queue::for_store(tmp.path(), &db);
+        let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        assert!(Queue::for_store(tmp.path(), &alias.join("memory.db"))
+            .worker_running()
+            .unwrap());
+        fs::write(&db, []).unwrap();
+        let link = tmp.path().join("link.db");
+        symlink(&db, &link).unwrap();
+        assert!(Queue::for_store(tmp.path(), &link)
+            .worker_running()
+            .unwrap());
+    }
 }
