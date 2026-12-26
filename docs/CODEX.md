@@ -457,12 +457,38 @@ The database is kept up to date automatically through hooks:
 
 | Hook | What happens |
 |------|-------------|
-| `session-start` | Bootstrap if first run; initial mine if workspace not yet indexed. On the Claude Code harness, also emits a compact memory-status block via `hookSpecificOutput.additionalContext` (drawer/wing/room counts, active collab session + phase, last-diary pointer, `MEMORY_PROTOCOL`, and a line telling the model to say "ironmem tools failed to load" when no ironmem tools reached it); Codex receives no such output (silent degrade) |
+| `session-start` | Bootstrap if first run. Trusted hooks mine an unindexed workspace. On the Claude Code harness, also emits a compact memory-status block via `hookSpecificOutput.additionalContext` (drawer/wing/room counts, active collab session + phase, last-diary pointer, `MEMORY_PROTOCOL`, and a line telling the model to say "ironmem tools failed to load" when no ironmem tools reached it); Codex receives no such output (silent degrade) |
 | `user-prompt-submit` | Claude Code only — bounded local BM25/KG/diary recall with optional ready-daemon hybrid vector recall and context injection (see below). Codex registers no UserPromptSubmit hook |
 | `stop` | Persist measured transcript token rows and occupancy samples under `IRONMEM_METRICS`; persist session summary to diary and re-mine changed files when writes are allowed. Claude Code only: after a commit, push or PR, or 5+ file edits since the last ironmem save, block the stop once and ask for a handoff drawer (`IRONMEM_HANDOFF_NUDGE=0` disables) |
 | `precompact` | Persist measured transcript token rows and occupancy samples under `IRONMEM_METRICS`; snapshot pending session context and re-mine changed files when writes are allowed |
 
-Without write access (`IRONMEM_MCP_MODE` unset or `read-only`), `session-start`, `stop` and `precompact` never mine — not even the `IRONMEM_WORKSPACE_ROOT` fallback — and open the database only: the embedder and vector index are never loaded, unless the store is empty, where bootstrap may migrate a legacy store. The plugin launchers default hooks to `trusted`, so plugin hooks still load them to mine.
+### Optional background mining
+
+On Unix, run `scripts/install-ironmem.sh --hook-mining` for a non-plugin
+Claude Code install. It adds or upgrades standard Stop and PreCompact
+commands. For custom commands, prefix the program with
+`IRONMEM_HOOK_MINING=1` (`true` and `yes` also work). Remove the prefix
+and any inherited opt-in to turn it off. Leave `IRONMEM_MCP_MODE` unset.
+Explicit `read-only` and `restricted` disable mining, while `trusted`
+keeps synchronous mining. This opt-in grants no other hook writes.
+
+The plugin defaults to `trusted`. On populated stores the background route
+leaves model and index loading out of the hook. Empty stores may still need
+bootstrap. The worker mines changed UTF-8 code, docs and configuration under
+the hook's `cwd`. It skips ignored, binary, empty and oversized (>512 KiB)
+files, hidden paths by default, common build and dependency directories
+and links outside the workspace. It rejects home, its ancestors, protected
+system folders and ironmem's data directory. Each hook waits up to 250 ms
+to request work. One worker per store exits when idle or after 10 minutes,
+with a default 60-second pause after writes. Each folder gets 50,000 walk
+entries, a budget of 64 files, 128 chunks or 20 seconds (the first file can
+finish), and up to 256 removals on complete, nonempty scans.
+
+Later hooks continue partial runs. Check `ironmem doctor` for the last
+successful run and remaining files under `hook_mining`, and the newest
+mined row under `mined_rows`. Follow the indicated worker log on failures.
+Use `ironmem mine <dir>` to seed a large tree or catch edits that kept the
+same size and modification time.
 
 ### UserPromptSubmit recall (Claude Code only)
 
@@ -600,7 +626,12 @@ invalid/non-positive values use the default. `IRONMEM_METRICS` is the separate
 metrics-write kill switch: unset/on by default, and `0`, `false`, `no`, or `off`
 disable metric writes.
 
-Incremental re-mining uses a SHA-256 manifest so only files whose content changed are re-embedded. Repeat hook runs on unchanged workspaces are fast.
+Incremental mining uses a SHA-256 manifest to reuse unchanged embeddings.
+Trusted Stop still took a median 10.69 seconds on 2,000 unchanged files
+with 40,000 seeded rows in the [baseline](BENCHMARKS.md#stop-and-precompact-latency-before-deferred-mining-418).
+Background mining lets the hook return before rows arrive. The next
+unfiltered search after writes can still wait for an index rebuild
+([measurements](BENCHMARKS.md#background-mining-cost)).
 
 SQLite WAL mode allows both harnesses to access the store concurrently without locking conflicts.
 

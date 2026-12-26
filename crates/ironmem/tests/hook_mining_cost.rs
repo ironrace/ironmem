@@ -100,6 +100,12 @@ impl Fixture {
             .env("IRONMEM_MCP_MODE", mode)
             .env("IRONMEM_EMBED_MODE", embed)
             .env("IRONMEM_METRICS", "0");
+        if mode == "background" {
+            command
+                .env_remove("IRONMEM_MCP_MODE")
+                .env("IRONMEM_HOOK_MINING", "1")
+                .env("IRONMEM_HOOK_MINING_INTERVAL_SECS", "0");
+        }
         command
     }
 
@@ -375,7 +381,7 @@ mod stages {
         count
     }
 
-    fn measure_daemon(f: &Fixture, model: &Path, n: usize) {
+    fn warm_daemon(f: &Fixture, model: &Path) -> (KillOnDrop, impl Fn() -> bool) {
         let socket = f.root.join("daemon.sock");
         let mut daemon = KillOnDrop(
             f.command("trusted", "real", model)
@@ -387,9 +393,10 @@ mod stages {
                 .spawn()
                 .unwrap(),
         );
-        let search = || {
+        let query_socket = socket.clone();
+        let search = move || {
             let response = request(
-                &socket,
+                &query_socket,
                 "tools/call",
                 json!({"name":"search","arguments":{"query":"Benchmark context","limit":5}}),
             );
@@ -410,6 +417,12 @@ mod stages {
             assert!(start.elapsed().as_secs() < 120 && daemon.0.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(100));
         }
+        (daemon, search)
+    }
+
+    fn measure_daemon(f: &Fixture, model: &Path, n: usize) {
+        let (_daemon, search) = warm_daemon(f, model);
+        let socket = f.root.join("daemon.sock");
         let ping = || {
             let (reply, ms) = timed(|| fresh_client(f, model, &socket));
             assert!(reply["result"]["protocolVersion"].is_string(), "{reply}");
@@ -437,7 +450,7 @@ mod stages {
             .unwrap();
             assert!(db.vector_generation().unwrap() > generation);
             std::thread::scope(|scope| {
-                let rebuilding = scope.spawn(|| timed(search));
+                let rebuilding = scope.spawn(|| timed(&search));
                 std::thread::sleep(Duration::from_millis(100));
                 assert!(!rebuilding.is_finished(), "search ended before probe");
                 busy.push(ping());
@@ -454,6 +467,166 @@ mod stages {
             ("next", next),
         ] {
             report(&format!("{} files daemon {name}", f.files), times);
+        }
+    }
+
+    fn worker_paths(f: &Fixture) -> (PathBuf, PathBuf) {
+        let key =
+            |path: &Path| format!("{:x}", Sha256::digest(path.to_str().unwrap()))[..16].to_owned();
+        let state = f.root.join("home/.ironrace-memory/hook_state");
+        let store = key(&f.db);
+        (
+            state.join("mine_queue").join(&store).join("worker.lock"),
+            state
+                .join("mine_status")
+                .join(store)
+                .join(format!("{}.json", key(&f.workspace))),
+        )
+    }
+
+    fn wait_for_worker(f: &Fixture) -> Value {
+        let (lock, snapshot) = worker_paths(f);
+        let start = Instant::now();
+        loop {
+            if let Ok(bytes) = fs::read(&snapshot) {
+                let result: Value = serde_json::from_slice(&bytes).unwrap();
+                if result.get("unconfirmed").is_none()
+                    && fs::File::open(&lock).is_ok_and(|l| l.try_lock_shared().is_ok())
+                {
+                    assert!(
+                        matches!(result["outcome"].as_str(), Some("partial" | "complete")),
+                        "{result}"
+                    );
+                    return result;
+                }
+            }
+            assert!(start.elapsed().as_secs() < 120, "worker timeout");
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn benchmark_background_runs_real_worker() {
+        let f = Fixture::new(5, 1);
+        f.run("stop", "background", "noop", &f.root);
+        let start = Instant::now();
+        assert_eq!(wait_for_worker(&f)["files"], 5);
+        assert!(start.elapsed().as_secs() < 10);
+        f.verify(Some(0));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn worker_usage(f: &Fixture, model: &Path, changed: bool) {
+        // Let Stop publish a request, but reserve the worker process for time(1).
+        let (lock, snapshot) = worker_paths(f);
+        let owner = fs::File::open(lock).unwrap();
+        owner.lock().unwrap();
+        if changed {
+            f.write_notes(5, 100);
+        }
+        fs::remove_file(snapshot).unwrap();
+        f.run("stop", "background", "real", model);
+        drop(owner);
+        let worker = f.command("background", "real", model);
+        let out = Command::new("/usr/bin/time")
+            .env_clear()
+            .envs(
+                worker
+                    .get_envs()
+                    .filter_map(|(k, v)| v.map(|value| (k, value))),
+            )
+            .current_dir(&f.workspace)
+            .args(["-l"])
+            .arg(worker.get_program())
+            .arg("mine-worker")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stats = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stats.contains(" real ") && stats.contains("maximum resident set size"),
+            "{stats}"
+        );
+        for line in stats
+            .lines()
+            .filter(|l| l.contains(" real ") || l.contains("maximum resident set size"))
+        {
+            eprintln!("{} changed={changed} {line}", f.files);
+        }
+        assert_eq!(wait_for_worker(f)["files"], if changed { 5 } else { 0 });
+        f.verify(Some(if changed { 100 } else { 0 }));
+    }
+
+    #[test]
+    #[ignore = "release benchmark, see docs/BENCHMARKS.md"]
+    fn background_cost() {
+        let model = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(".ironrace/models/bge-base-en-v1.5");
+        if !embed_modes(&model).contains(&"real") {
+            return;
+        }
+        for (files, rows) in [(100, 1000), (2000, 40000)] {
+            let f = Fixture::new(files, rows);
+            let (_, snapshot) = worker_paths(&f);
+            let start = Instant::now();
+            let mut remaining = files;
+            while remaining > 0 {
+                let ms = f.run("stop", "background", "real", &model);
+                let result = wait_for_worker(&f);
+                let count = result["files"].as_u64().unwrap() as usize;
+                assert!((1..=64).contains(&count));
+                if remaining == files {
+                    eprintln!(
+                        "{files} first stop={ms:.2} first {count} rows by {:.2} ms",
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                }
+                remaining -= count;
+                assert_eq!(result["files_left"], remaining);
+                if remaining > 0 {
+                    fs::remove_file(&snapshot).unwrap();
+                }
+            }
+            f.verify(Some(0));
+            let (_daemon, search) = warm_daemon(&f, &model);
+            for changed in [false, true] {
+                let mut control = vec![];
+                let mut hooks = vec![];
+                let mut ready = vec![];
+                let mut searches = vec![];
+                for i in 1..=20 {
+                    let rev = if changed { 100 + i } else { 0 };
+                    if changed {
+                        f.write_notes(5, rev);
+                    }
+                    control.push(f.run("stop", "read-only", "real", &model));
+                    fs::remove_file(&snapshot).unwrap();
+                    let start = Instant::now();
+                    hooks.push(f.run("stop", "background", "real", &model));
+                    let result = wait_for_worker(&f);
+                    ready.push(start.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(result["files"], if changed { 5 } else { 0 });
+                    if files == 100 || i <= 5 {
+                        searches.push(timed(|| assert!(search())).1);
+                    }
+                    f.verify(Some(rev));
+                }
+                for (name, times) in [
+                    ("control", control),
+                    ("hook", hooks),
+                    ("ready", ready),
+                    ("search", searches),
+                ] {
+                    report(&format!("{files} changed={changed} {name}"), times);
+                }
+                #[cfg(target_os = "macos")]
+                worker_usage(&f, &model, changed);
+            }
+            fs::remove_file(snapshot).unwrap();
+            let ro = f.run("precompact", "read-only", "real", &model);
+            let bg = f.run("precompact", "background", "real", &model);
+            assert_eq!(wait_for_worker(&f)["files"], 0);
+            eprintln!("{files} precompact control={ro:.2} background={bg:.2} ms");
         }
     }
 

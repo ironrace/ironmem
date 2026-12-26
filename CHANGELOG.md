@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Optional background mining for non-plugin Claude Code hooks (#418).**
+  On Unix run `scripts/install-ironmem.sh --hook-mining` with
+  `IRONMEM_MCP_MODE` unset. Remove `IRONMEM_HOOK_MINING=1` from Stop and
+  PreCompact and unset any inherited opt-in to disable it. Explicit modes
+  take precedence. The worker mines changed source, docs and configuration
+  under `cwd`, skipping ignored, binary, external and over-512-KiB files,
+  and hidden paths by default. Hooks wait up to 250 ms to queue work.
+  One worker per store runs up to 10 minutes with a default 60-second
+  interval after writes. Each folder gets 50,000 entries, 64 files,
+  128 chunks or 20 seconds of mining (the first file can finish), and up
+  to 256 removals per run. Check `ironmem doctor` for `hook_mining` results
+  and `mined_rows` age. See the [guide](README.md#background-workspace-mining).
+
 ## [0.8.0] - 2026-12-21
 
 Autopilot can now report project status, use hosted Codex reviews and

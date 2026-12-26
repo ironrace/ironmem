@@ -363,3 +363,74 @@ startup and teardown, manifest bookkeeping and previously mined vectors
 on repeat runs. At 40k, rebuilding HNSW alone takes 9.43 seconds even
 when no file has changed. The release stage command passed one test in
 182.40 seconds, with three filtered out.
+
+## Background mining cost
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost background_cost -- --ignored --nocapture --test-threads=1
+```
+
+Measured 2026-12-26 on the same Apple M5, 32 GiB, macOS 27.2.1,
+rustc 1.97.1 and installed BGE model as the [baseline](#stop-and-precompact-latency-before-deferred-mining-418).
+The release binary was built from `23950dfd` with the new harness. Each
+fixture has its own temporary home, workspace, store and socket. The hook
+receives no transcript. Real background Stops populate each workspace
+in batches before the repeated measurements. The benchmark alone sets
+`IRONMEM_HOOK_MINING_INTERVAL_SECS=0` to measure work without the default
+60-second cooldown. In normal use that wait can delay rows, even if the
+hook has already returned.
+
+**Stop wall time in milliseconds.** For each of 20 repetitions the
+read-only control runs first on the same fixture. Added time is background
+p95 minus control p95. Negative values can reflect ordering and noise.
+The trusted medians come from the earlier baseline.
+
+| Files / seed rows | Edits | Trusted median | Read-only p95 | Background median / p95 / max | Added p95 |
+|---|---|---:|---:|---:|---:|
+| 100 / 1k | None | 1605.95 | 11.98 | 10.47 / 11.28 / 11.29 | −0.70 |
+| 100 / 1k | Five | 1609.01 | 15.16 | 10.86 / 11.98 / 12.10 | −3.18 |
+| 2000 / 40k | None | 10692.83 | 14.40 | 11.27 / 12.17 / 13.79 | −2.23 |
+| 2000 / 40k | Five | 11266.03 | 19.15 | 11.26 / 14.31 / 15.57 | −4.84 |
+
+All four added p95 values fit the 60 ms budget. On unchanged files,
+PreCompact took 10.38 versus 11.13 ms at 100 files and 11.06 versus
+12.05 ms at 2,000 files (background versus read-only, one sample each).
+
+**Worker completion and search wall time in milliseconds.** Completion
+runs from the start of the background Stop through a final status snapshot
+and worker lock release, polled every 3 ms. This gives an upper bound for
+arrival of all five changes. The harness checks mined row counts and five
+contents after each trial. Search is the next unfiltered query to a warm
+daemon on that store. Cells show median / p95 / max for 20 runs, except
+the 40k searches, which show median / max for the first five trials.
+
+| Files / seed rows | Edits | Completion | Search |
+|---|---|---:|---:|
+| 100 / 1k | None | 19.50 / 20.39 / 20.42 | 7.20 / 11.29 / 12.29 |
+| 100 / 1k | Five | 1009.87 / 1115.55 / 1293.73 | 644.82 / 708.15 / 774.64 |
+| 2000 / 40k | None | 38.14 / 39.28 / 45.46 | 56.06 / 68.71 |
+| 2000 / 40k | Five | 1184.16 / 1312.26 / 1662.88 | 16129.63 / 17205.18 |
+
+The slowest first search after changes at 40k exceeded the 250 ms threshold
+for dropping the cooldown. Keep the 60-second default. A warm daemon still
+rebuilds its index after writes.
+
+**Worker resources on macOS.** For one additional sample per case, the
+harness holds the worker lock while Stop queues the request, releases it,
+then launches the same `mine-worker` under `/usr/bin/time -l`. Times are
+CPU seconds. The zero readings were below the tool's display resolution.
+RSS is the maximum resident set in bytes. These samples exclude the daemon
+and hook.
+
+| Files / seed rows | Edits | User | System | Peak RSS |
+|---|---|---:|---:|---:|
+| 100 / 1k | None | 0.00 | 0.00 | 14,286,848 |
+| 100 / 1k | Five | 0.91 | 0.11 | 1,080,164,352 |
+| 2000 / 40k | None | 0.00 | 0.01 | 16,433,152 |
+| 2000 / 40k | Five | 1.05 | 0.21 | 1,081,114,624 |
+
+The first background Stop took 648.90 ms for 100 files and 46.76 ms
+for 2,000 files. The first 64 rows were confirmed by 10,812.97 ms and
+4,381.05 ms respectively (one sample each). The 648.90 ms wall time exceeds
+250 ms. That timeout covers only the request inside the hook, so these
+measurements cannot isolate the cause of the outlier.
