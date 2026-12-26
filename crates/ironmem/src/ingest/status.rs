@@ -51,18 +51,25 @@ pub(super) struct Failure {
 }
 
 pub(crate) fn store_key(db_path: &Path) -> String {
-    // A hook can enqueue before SQLite creates the database. Resolve the
-    // parent then so the worker keeps the same key after creating the file.
-    let absolute = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_owned());
-    if let Ok(path) = absolute.canonicalize() {
+    if let Ok(path) = db_path.canonicalize() {
         return root_key(&path);
     }
-    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) {
+    // SQLite may create a missing target through a chain of symlinks.
+    // Resolve relative links from their parent and bound cycles.
+    let mut path = std::path::absolute(db_path).unwrap_or_else(|_| db_path.to_owned());
+    for _ in 0..40 {
+        let Ok(target) = path.read_link() else {
+            break;
+        };
+        path.pop();
+        path.push(target);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         if let Ok(dir) = parent.canonicalize() {
             return root_key(&dir.join(name));
         }
     }
-    root_key(&absolute)
+    root_key(&path)
 }
 
 pub(crate) fn dir(config: &Config) -> PathBuf {
@@ -185,6 +192,26 @@ mod tests {
         let link = tmp.path().join("link.db");
         symlink(&db, &link).unwrap();
         assert!(Queue::for_store(tmp.path(), &link)
+            .worker_running()
+            .unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_database_link_keeps_worker_when_target_is_created() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("link.db");
+        let alias = tmp.path().join("alias.db");
+        let db = tmp.path().join("memory.db");
+        symlink("memory.db", &link).unwrap();
+        symlink(&link, &alias).unwrap();
+        let queue = Queue::for_store(tmp.path(), &alias);
+        let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        assert!(Queue::for_store(tmp.path(), &db).worker_running().unwrap());
+        fs::write(&db, []).unwrap();
+        assert!(Queue::for_store(tmp.path(), &alias)
             .worker_running()
             .unwrap());
     }
