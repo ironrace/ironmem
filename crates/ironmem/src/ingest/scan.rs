@@ -52,8 +52,40 @@ pub(crate) struct Oversized {
     pub samples: Vec<(String, u64)>,
 }
 
+/// Entries seen but deliberately omitted from the list of mineable files.
+#[derive(Default)]
+pub(super) struct Exclusions {
+    ignored: HashSet<PathBuf>,
+    ineligible: HashSet<PathBuf>,
+}
+
+impl Exclusions {
+    pub fn can_remove(&self, root: &MiningRoot, path: &Path) -> bool {
+        // A checkout can replace a file while we embed. A metadata error
+        // does not prove absence, and a reappearing file needs another run.
+        match path.symlink_metadata() {
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+            Ok(_) if path.ancestors().any(|p| self.ignored.contains(p)) => return true,
+            Ok(_) if !self.ineligible.contains(path) => return false,
+            Ok(_) => {}
+        }
+        // Recheck only this candidate. An empty, binary or oversized file
+        // may have become mineable again since the walk.
+        if !root.contains_target(path) {
+            return false;
+        }
+        let Ok(metadata) = path.metadata() else {
+            return false;
+        };
+        !metadata.is_file()
+            || metadata.len() > MAX_FILE_BYTES
+            || matches!(read_candidate(root, path), Ok(None))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Scan {
+    pub exclusions: Exclusions,
     pub changed: Vec<Change>,
     pub listed: HashSet<String>,
     pub complete: bool,
@@ -154,9 +186,13 @@ fn scan_with_hidden(
         };
         let path = entry.path();
         if should_skip_entry(&path) || ignored(&rules, &global, &path, kind.is_dir(), hidden) {
+            result.exclusions.ignored.insert(path);
             continue;
         }
         if kind.is_dir() {
+            if has_candidate_name(&path) {
+                result.exclusions.ineligible.insert(path.clone());
+            }
             let Some(layer) = Rules::load(root, &path, hidden) else {
                 clean = false;
                 continue;
@@ -414,9 +450,11 @@ impl Scan {
         let metadata = target.metadata()?;
         let size = metadata.len();
         if !metadata.is_file() || size == 0 {
+            self.exclusions.ineligible.insert(path.to_owned());
             return Ok(());
         }
         if size > MAX_FILE_BYTES {
+            self.exclusions.ineligible.insert(path.to_owned());
             self.oversized.count += 1;
             if self.oversized.samples.len() < 5 {
                 self.oversized.samples.push((key, size));
@@ -442,6 +480,7 @@ impl Scan {
             return Ok(());
         }
         let Some(file) = read_candidate(root, path)? else {
+            self.exclusions.ineligible.insert(path.to_owned());
             return Ok(());
         };
         self.listed.insert(key);

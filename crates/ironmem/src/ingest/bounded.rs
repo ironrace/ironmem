@@ -280,25 +280,13 @@ fn mine(
         result.files_left -= 1;
         dirty = true;
     }
-    // Embedding takes seconds, and a checkout or an editor replaces files by
-    // removing them first. A source on disk again is either newly ignored or
-    // was only briefly absent: scan once more to tell them apart. Files kept
-    // here stay in files_left, so a later run settles them.
-    if !store_failed && missing.iter().any(|key| Path::new(key).exists()) {
-        let again = scan::scan(
-            root,
-            &manifest,
-            &Limits {
-                max_time: limits.max_time.saturating_sub(start.elapsed()),
-                ..*limits
-            },
-            db,
-        );
-        missing.retain(|key| again.complete && !again.listed.contains(key));
-    }
     for key in missing {
         if store_failed || (attempted && start.elapsed() >= limits.max_time) {
             break;
+        }
+        // Keep deferred paths in files_left without walking the tree again.
+        if !scan.exclusions.can_remove(root, Path::new(&key)) {
+            continue;
         }
         attempted = true;
         if db
@@ -1258,6 +1246,65 @@ mod tests {
         fs::write(dir.join(".gitignore"), [0xff]).unwrap();
         assert_eq!(once(&app, &root).outcome, Outcome::Failed);
         assert_eq!(contents(&app), ["a", "b"]);
+    }
+
+    #[test]
+    fn removals_use_one_walk_even_when_the_tree_grows_during_embedding() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir(dir.join(".git")).unwrap();
+        fs::create_dir(dir.join("generated")).unwrap();
+        for name in ["generated/note.md", "binary.md", "gone.md", "restored.md"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        assert_eq!(once(&app, &root).files, 4);
+        fs::write(dir.join(".gitignore"), "generated/\n").unwrap();
+        fs::write(dir.join("binary.md"), [0]).unwrap();
+        fs::write(dir.join("restored.md"), "").unwrap();
+        fs::remove_file(dir.join("gone.md")).unwrap();
+        fs::write(dir.join("new.md"), "new").unwrap();
+        // Root plus six entries fits once. A second walk after the edit would
+        // exceed the entry budget and incorrectly defer every removal.
+        let limits = Limits {
+            max_entries: 8,
+            ..Limits::default()
+        };
+        let result = run(&app.db, &app.config, &root, &limits, &mut |chunks| {
+            fs::write(dir.join("restored.md"), "restored.md").unwrap();
+            for i in 0..8 {
+                fs::write(dir.join(format!("{i}.bin")), "").unwrap();
+            }
+            vectors(chunks)
+        })
+        .unwrap();
+        assert_eq!((result.removed, result.files_left), (3, 1));
+        assert_eq!(contents(&app), ["new", "restored.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_error_at_removal_keeps_rows() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("note.md"), "old").unwrap();
+        assert_eq!(once(&app, &root).files, 1);
+        fs::remove_dir_all(&sub).unwrap();
+        fs::write(dir.join("new.md"), "new").unwrap();
+        let result = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut |chunks| {
+                std::os::unix::fs::symlink(&sub, &sub).unwrap();
+                vectors(chunks)
+            },
+        )
+        .unwrap();
+        assert_eq!((result.removed, result.files_left), (0, 1));
+        assert_eq!(contents(&app), ["new", "old"]);
     }
 
     #[test]
