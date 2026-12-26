@@ -1113,14 +1113,14 @@ fn finish(
         base_branch: snapshot.as_ref().map(|s| s.base_ref_name.clone()),
         head_sha: snapshot.as_ref().map(|s| s.head_ref_oid.clone()),
     };
-    // A confirmed Deep landing awaiting label cleanup is the same landing
-    // even when a prior standalone call used a different gate assertion.
+    // A Deep landing needs only one comment. A changed gate assertion
+    // or recovered evidence still requires a new audit record.
     let deep_marker = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
     let pending_landing = !request.dry_run
         && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
         && super::read_current(db, &deep_marker)?.is_some();
     let retry_labels = pending_landing && previous.as_ref().is_some_and(|p| p.outcome == outcome);
-    let repeat = previous.filter(|p| retry_labels || p.says_the_same_as(&record));
+    let repeat = previous.filter(|p| p.says_the_same_as(&record));
     // An identical hold after a *new* review is not a repeat (Greptile P1
     // on #371): the review is a new fact the last hold predates, and
     // deduping here would freeze the recorded hold that bounds the
@@ -1199,7 +1199,7 @@ fn finish(
             // same rule as the `Merged` arm.
             (label_plan, label_error) =
                 split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
-            if repeat.is_none() {
+            if !retry_labels && repeat.is_none() {
                 gh::comment_on_issue(
                     gh_runner,
                     request.issue,

@@ -981,6 +981,19 @@ fn enforce_deep_standalone_landing_retry_uses_watched_head() {
     let retry = retry_standalone_landing(&f, &args);
     let tree = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
     assert!(!retry["cleanup"].is_null(), "{retry}");
+    assert_eq!(retry["merge"]["commented"], false);
+    assert_eq!(retry["merge"]["record_appended"], true);
+    let records =
+        ironmem::autopilot::merge::merges_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap();
+    let saved = records.last().unwrap();
+    assert_eq!(retry["merge"]["record_drawer_id"], saved.drawer_id);
+    assert!(saved.gate_green);
+    assert!(saved.evidence.is_some());
+    assert_eq!(
+        retry["merge"]["evidence"],
+        serde_json::to_value(&saved.evidence).unwrap()
+    );
     assert!(!tree.exists());
 }
 
