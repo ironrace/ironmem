@@ -13,6 +13,9 @@ use crate::ingest::{
     should_skip_entry, CandidateFile, MineManifest, MAX_FILE_BYTES,
 };
 
+/// Rule files come from the workspace, so bound what one can make us compile.
+const MAX_RULE_BYTES: u64 = 1024 * 1024;
+
 pub(crate) struct Limits {
     pub mine_hidden: bool,
     pub max_entries: usize,
@@ -98,6 +101,9 @@ fn scan_with_hidden(
     let mut clean = true;
     let mut rules = Vec::new();
     if !hidden {
+        // Git rules above the nearest repository can never match. Do not let
+        // an unrelated file such as ~/.gitignore decide whether we can scan.
+        let repo = root.as_path().ancestors().find(|dir| is_repo(dir));
         for parent in root
             .as_path()
             .ancestors()
@@ -109,7 +115,8 @@ fn scan_with_hidden(
             if start.elapsed() >= limits.max_time {
                 return result;
             }
-            let Some(layer) = Rules::load(root, parent, hidden) else {
+            let git = repo.is_some_and(|repo| parent.starts_with(repo));
+            let Some(layer) = Rules::load_ancestor(root, parent, git) else {
                 return result;
             };
             rules.push(layer);
@@ -193,6 +200,9 @@ fn load_rules(dir: &Path, path: PathBuf, root: Option<&MiningRoot>) -> Option<Gi
         None if path.is_file() => path,
         None => return None,
     };
+    if source.metadata().ok()?.len() > MAX_RULE_BYTES {
+        return None;
+    }
     let mut builder = GitignoreBuilder::new(dir);
     if builder.add(source).is_some() {
         return None;
@@ -209,10 +219,54 @@ struct Rules {
     exclude: Gitignore,
 }
 
+fn is_repo(dir: &Path) -> bool {
+    [".git", ".jj"].iter().any(|name| {
+        !matches!(dir.join(name).symlink_metadata(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 impl Rules {
+    // Directories above the workspace are not part of the project being
+    // scanned. Follow a linked ignore file there (dotfile managers create
+    // them), as the manual walker does. `git` is false above the repository.
+    fn load_ancestor(root: &MiningRoot, dir: &Path, git: bool) -> Option<Self> {
+        let (repo, exclude) = if git {
+            Self::repository(root, dir)?
+        } else {
+            (false, Gitignore::empty())
+        };
+        Some(Self {
+            repo,
+            ignore: load_rules(dir, dir.join(".ignore"), None)?,
+            git: if git {
+                load_rules(dir, dir.join(".gitignore"), None)?
+            } else {
+                Gitignore::empty()
+            },
+            exclude,
+        })
+    }
+
     // A missing optional file means no rules. If a rule source exists but
     // cannot be trusted or parsed, no descendant is safe to select.
     fn load(root: &MiningRoot, dir: &Path, hidden: bool) -> Option<Self> {
+        let (repo, exclude) = Self::repository(root, dir)?;
+        let load = |name: &str| load_rules(dir, dir.join(name), Some(root));
+        Some(Self {
+            repo,
+            ignore: if hidden {
+                Gitignore::empty()
+            } else {
+                load(".ignore")?
+            },
+            git: load(".gitignore")?,
+            exclude,
+        })
+    }
+
+    /// Whether `dir` is a repository, and the rules in its info/exclude.
+    fn repository(root: &MiningRoot, dir: &Path) -> Option<(bool, Gitignore)> {
         let git = dir.join(".git");
         let git_present = match git.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
@@ -225,27 +279,16 @@ impl Rules {
         } else if git.metadata().ok()?.is_file() {
             match git_layout(root, &git)? {
                 GitLayout::Worktree(exclude) => Some(exclude),
-                GitLayout::Submodule => None,
+                GitLayout::Standalone => None,
             }
         } else {
             Some(git.join("info/exclude"))
         };
-        let load = |path| load_rules(dir, path, Some(root));
-        let ignore = if hidden {
-            Gitignore::empty()
-        } else {
-            load(dir.join(".ignore"))?
-        };
         let exclude = match exclude_path {
-            Some(path) => load(path)?,
+            Some(path) => load_rules(dir, path, Some(root))?,
             None => Gitignore::empty(),
         };
-        Some(Self {
-            repo,
-            ignore,
-            git: load(dir.join(".gitignore"))?,
-            exclude,
-        })
+        Some((repo, exclude))
     }
 }
 
@@ -264,12 +307,14 @@ fn rule_file(root: &MiningRoot, path: &Path) -> Option<PathBuf> {
 
 enum GitLayout {
     Worktree(PathBuf),
-    Submodule,
+    /// A Git directory of its own: a submodule or a separate Git directory.
+    Standalone,
 }
 
 // A linked worktree's .git text alone cannot authorize an arbitrary path.
-// Require the conventional layout, a reciprocal gitdir pointer and a
-// commondir pointing at the same repository before using info/exclude.
+// Require a reciprocal gitdir pointer and a commondir naming the repository
+// that holds this worktree before using info/exclude. Compare resolved paths:
+// Git also writes relative pointers, and a bare repository can have any name.
 fn git_layout(root: &MiningRoot, git: &Path) -> Option<GitLayout> {
     let line = |path: &Path| -> Option<String> {
         let mut text = String::new();
@@ -280,32 +325,34 @@ fn git_layout(root: &MiningRoot, git: &Path) -> Option<GitLayout> {
             .ok()?;
         Some(text.lines().next()?.to_owned())
     };
-    let git_dir = git.parent()?.join(line(git)?.strip_prefix("gitdir: ")?);
-    // A normal submodule has its own Git directory without a shared
-    // commondir. Like the manual walker, do not load a linked exclude.
-    let resolved = git_dir.canonicalize().ok()?;
-    if resolved
-        .ancestors()
-        .skip(1)
-        .any(|parent| parent.ends_with(".git/modules"))
-        && resolved
-            .join("commondir")
-            .symlink_metadata()
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    let git_dir = git
+        .parent()?
+        .join(line(git)?.strip_prefix("gitdir: ")?)
+        .canonicalize()
+        .ok()?;
+    if !git_dir.is_dir() {
+        return None;
+    }
+    // Without a shared commondir this is no linked worktree. Like the manual
+    // walker, do not load a linked exclude.
+    if git_dir
+        .join("commondir")
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     {
-        return Some(GitLayout::Submodule);
+        return Some(GitLayout::Standalone);
     }
     let worktrees = git_dir.parent()?;
     let common = worktrees.parent()?;
-    if !worktrees.ends_with("worktrees") || !common.ends_with(".git") || resolved != git_dir {
-        return None;
-    }
-    let backlink = line(&git_dir.join("gitdir"))?;
-    if git_dir.join(backlink).canonicalize().ok()? != git {
-        return None;
-    }
-    let pointer = line(&git_dir.join("commondir"))?;
-    if pointer != "../.." && Path::new(&pointer) != common {
+    let points_to = |name: &str, expected: &Path| {
+        line(&git_dir.join(name))
+            .and_then(|pointer| git_dir.join(pointer).canonicalize().ok())
+            .is_some_and(|target| target == expected)
+    };
+    if !worktrees.ends_with("worktrees")
+        || !points_to("gitdir", git)
+        || !points_to("commondir", common)
+    {
         return None;
     }
     Some(GitLayout::Worktree(common.join("info/exclude")))
@@ -351,7 +398,15 @@ impl Scan {
             return Ok(());
         }
         let key = path.display().to_string();
-        let target = path.canonicalize()?;
+        let target = match path.canonicalize() {
+            // A dangling link says nothing about other files. Keep any rows
+            // it has, as for a link outside the workspace, and carry on.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_symlink() => {
+                self.listed.insert(key);
+                return Ok(());
+            }
+            target => target?,
+        };
         if !target.starts_with(root.as_path()) {
             self.listed.insert(key);
             return Ok(());
@@ -663,6 +718,89 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_ancestor_git_rules_and_linked_ignore_files_do_not_block_a_scan() {
+        use std::os::unix::fs::symlink;
+        let (tmp, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir(dir.join(".git")).unwrap();
+        fs::write(dir.join("keep.md"), "keep").unwrap();
+        fs::write(dir.join("skip.md"), "skip").unwrap();
+        // Applies above the workspace, so the link is followed.
+        let rules = tmp.path().join("dotfiles-ignore");
+        fs::write(&rules, "skip.md\n").unwrap();
+        symlink(rules, tmp.path().join(".ignore")).unwrap();
+        // Above this repository, so not even an unreadable file matters.
+        fs::write(tmp.path().join(".gitignore"), [0xff]).unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert!(result.complete);
+        let keep = dir.join("keep.md").display().to_string();
+        assert_eq!(result.listed, HashSet::from([keep]));
+    }
+
+    #[test]
+    fn oversized_ignore_file_is_not_compiled() {
+        let (_tmp, root) = fixture();
+        let rules = fs::File::create(root.as_path().join(".ignore")).unwrap();
+        rules.set_len(MAX_RULE_BYTES + 1).unwrap();
+        fs::write(root.as_path().join("note.md"), "note").unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert!(!result.complete);
+        assert!(result.listed.is_empty());
+    }
+
+    #[test]
+    fn relative_bare_and_submodule_git_layouts_can_be_scanned() {
+        let (tmp, root) = fixture();
+        let dir = root.as_path();
+        let bare = tmp.path().canonicalize().unwrap().join("proj.git");
+        let link = bare.join("worktrees/ws");
+        // The linked worktree also holds the Git directory of a submodule.
+        fs::create_dir_all(link.join("modules/child")).unwrap();
+        fs::create_dir(bare.join("info")).unwrap();
+        fs::write(bare.join("info/exclude"), "*.rs\n").unwrap();
+        fs::write(link.join("gitdir"), "../../../ws/.git\n").unwrap();
+        fs::write(link.join("commondir"), "../..\n").unwrap();
+        fs::write(dir.join(".git"), "gitdir: ../proj.git/worktrees/ws\n").unwrap();
+        fs::write(dir.join("lib.rs"), "excluded").unwrap();
+        fs::write(dir.join("note.md"), "note").unwrap();
+        let child = dir.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(
+            child.join(".git"),
+            "gitdir: ../../proj.git/worktrees/ws/modules/child\n",
+        )
+        .unwrap();
+        fs::write(child.join("lib.rs"), "source").unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert!(result.complete);
+        let expected = [dir.join("note.md"), child.join("lib.rs")];
+        assert_eq!(
+            result.listed,
+            HashSet::from(expected.map(|path| path.display().to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_folder_makes_the_scan_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = fixture();
+        let sub = root.as_path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("b.md"), "b").unwrap();
+        fs::write(root.as_path().join("a.md"), "a").unwrap();
+        let chmod = |mode| fs::set_permissions(&sub, fs::Permissions::from_mode(mode)).unwrap();
+        // Searchable but not listable, so only read_dir fails.
+        chmod(0o300);
+        let bypassed = sub.read_dir().is_ok(); // root ignores permissions
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        chmod(0o700);
+        assert_eq!(result.complete, bypassed);
+        assert_eq!(result.listed.len(), if bypassed { 2 } else { 1 });
+    }
+
     #[test]
     fn nested_ignore_rules_match_manual_walk() {
         let (tmp, root) = fixture();
@@ -747,7 +885,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn outside_link_preserves_rows_and_broken_link_blocks_deletion() {
+    fn outside_and_dangling_links_preserve_only_their_own_rows() {
         use std::os::unix::fs::symlink;
         let (tmp, root) = fixture();
         let outside = tmp.path().join("outside");
@@ -761,7 +899,10 @@ mod tests {
         assert!(result.listed.contains(&link.display().to_string()));
         assert!(read_candidate(&root, &link).is_err());
         fs::remove_file(outside).unwrap();
-        assert!(!run().complete);
+        let dangling = run();
+        assert!(dangling.complete);
+        assert!(dangling.changed.is_empty());
+        assert!(dangling.listed.contains(&link.display().to_string()));
     }
 
     #[test]

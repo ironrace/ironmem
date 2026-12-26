@@ -1,4 +1,5 @@
 //! Stage embeddings outside SQLite, then replace one source per transaction.
+use std::path::Path;
 use std::time::Instant;
 
 use crate::bootstrap::record_workspace_mine;
@@ -11,8 +12,7 @@ use crate::ingest::queue::Queue;
 use crate::ingest::scan;
 pub(crate) use crate::ingest::scan::Limits;
 use crate::ingest::{
-    load_manifest, manifest_path_for_root, save_manifest, EmbedBatch, MineManifestEntry,
-    PreparedFile,
+    load_store_manifest, save_manifest, EmbedBatch, MineManifestEntry, PreparedFile,
 };
 
 use crate::ingest::status::Failure;
@@ -61,7 +61,9 @@ pub(crate) fn run(
         }
     };
     let mut result = RunResult::start(config, dir)?;
-    let journal = crate::ingest::status::ManualJournal::open(config, dir, &mut result.unconfirmed)?;
+    let (journal, lost) =
+        crate::ingest::status::ManualJournal::open(config, dir, &mut result.unconfirmed)?;
+    result.intent_lost |= lost;
     let run = mine(db, config, root, limits, embed, &mut result);
     if let Err(error) = &run {
         result.outcome = Outcome::Failed;
@@ -87,8 +89,12 @@ fn mine(
 ) -> Result<(), MemoryError> {
     let start = Instant::now();
     let dir = root.as_path();
-    let path = manifest_path_for_root(config, dir);
-    let mut manifest = load_manifest(&path, dir)?;
+    let (path, mut manifest) = load_store_manifest(config, dir)?;
+    if result.intent_lost {
+        manifest.distrust();
+        save_manifest(&path, &manifest)?;
+        result.intent_lost = false;
+    }
     // A previous run may have committed only a prefix. Force rehash and
     // replacement even if the file has reverted to its pre-run contents.
     // Keep the original entries intact if this attempt also fails.
@@ -107,6 +113,9 @@ fn mine(
         && (!manifest.files.is_empty() || !result.unconfirmed.is_empty());
     if empty && scan.complete {
         result.error = Some("workspace unexpectedly empty".into());
+    } else if !scan.complete && scan.listed.is_empty() && result.oversized_count == 0 {
+        // Partial would read as progress.
+        result.error = Some("could not scan workspace".into());
     }
     let mut missing: Vec<_> = manifest
         .files
@@ -183,7 +192,10 @@ fn mine(
         if file.content_hash != change.content_hash {
             continue;
         }
-        let prepared = PreparedFile::new(dir, root_has_git, &file)?;
+        let Ok(prepared) = PreparedFile::new(dir, root_has_git, &file) else {
+            result.failed_file(change, "prepare");
+            continue;
+        };
         if attempt > 0 && chunks + prepared.chunks.len() > limits.max_chunks {
             break;
         }
@@ -214,7 +226,14 @@ fn mine(
             .unconfirmed
             .extend(pending.iter().map(|(file, _, _)| file.source_file.clone()));
         result.unconfirmed.extend(missing.iter().cloned());
-        result.save(config)?;
+        // Doctor reads this snapshot if the run is still going or was killed.
+        let error = result.error.clone();
+        result
+            .error
+            .get_or_insert_with(|| "run has not finished or was interrupted".into());
+        let saved = result.save(config);
+        result.error = error;
+        saved?;
         // A kill after a commit can prevent the worker from refreshing
         // the cooldown. Publish a conservative timestamp before writing.
         Queue::for_store(&config.state_dir, &config.db_path).mark_write()?;
@@ -222,14 +241,26 @@ fn mine(
     // Staged work can outlive the deadline. Allow one transaction to
     // guarantee progress, then defer untouched files without charging retries.
     let mut attempted = false;
+    let mut store_failed = false;
     for (prepared, embeddings, change) in pending {
         if attempted && start.elapsed() >= limits.max_time {
             break;
         }
         attempted = true;
-        if prepared.write(db, &embeddings).is_err() {
-            result.failed_file(change, "write");
-            continue;
+        match prepared.write(db, &embeddings) {
+            Ok(()) => {}
+            // A locked, full or read-only store says nothing about this
+            // file. Do not spend its retries, or those of the files after it.
+            Err(error) if store_fault(&error) => {
+                tracing::warn!(%error, "Mining store is unavailable");
+                store_failed = true;
+                result.error = Some("mining store is unavailable".into());
+                break;
+            }
+            Err(_) => {
+                result.failed_file(change, "write");
+                continue;
+            }
         }
         unresolved.remove(&prepared.source_file);
         result.failures.remove(&prepared.source_file);
@@ -249,13 +280,29 @@ fn mine(
         result.files_left -= 1;
         dirty = true;
     }
+    // Embedding takes seconds, and a checkout or an editor replaces files by
+    // removing them first. A source on disk again is either newly ignored or
+    // was only briefly absent: scan once more to tell them apart. Files kept
+    // here stay in files_left, so a later run settles them.
+    if !store_failed && missing.iter().any(|key| Path::new(key).exists()) {
+        let again = scan::scan(
+            root,
+            &manifest,
+            &Limits {
+                max_time: limits.max_time.saturating_sub(start.elapsed()),
+                ..*limits
+            },
+            db,
+        );
+        missing.retain(|key| again.complete && !again.listed.contains(key));
+    }
     for key in missing {
-        if attempted && start.elapsed() >= limits.max_time {
+        if store_failed || (attempted && start.elapsed() >= limits.max_time) {
             break;
         }
         attempted = true;
         if db
-            .with_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
+            .with_immediate_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
             .is_err()
         {
             result
@@ -290,12 +337,31 @@ fn mine(
     Ok(())
 }
 
+fn store_fault(error: &MemoryError) -> bool {
+    use rusqlite::ErrorCode::*;
+    matches!(error, MemoryError::Db(error) if matches!(
+        error.sqlite_error_code(),
+        Some(
+            DatabaseBusy
+                | DatabaseLocked
+                | DiskFull
+                | ReadOnly
+                | SystemIoFailure
+                | CannotOpen
+                | DatabaseCorrupt
+                | NotADatabase
+                | OutOfMemory
+                | PermissionDenied
+        )
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bootstrap::mined_workspace_roots;
     use crate::config::McpAccessMode;
-    use crate::ingest::mine_directory;
+    use crate::ingest::{load_manifest, manifest_path_for_root, mine_directory, root_key};
     use crate::mcp::app::App;
     use std::fs;
     use std::time::{Duration, SystemTime};
@@ -1040,6 +1106,222 @@ mod tests {
             1
         );
         assert_eq!(app.db.count_drawers(None).unwrap(), 2);
+    }
+
+    fn once(app: &App, root: &MiningRoot) -> RunResult {
+        run(&app.db, &app.config, root, &Limits::default(), &mut vectors).unwrap()
+    }
+
+    fn contents(app: &App) -> Vec<String> {
+        let rows = app.db.get_drawers(None, None, 50).unwrap();
+        let mut contents: Vec<_> = rows.into_iter().map(|row| row.content).collect();
+        contents.sort();
+        contents
+    }
+
+    /// Old versions kept one manifest per root at this path for all stores.
+    #[test]
+    fn upgraded_stores_start_from_the_shared_manifest() {
+        for (db, manual) in [
+            ("memory.sqlite3", false),
+            ("custom.db", false),
+            ("custom.db", true),
+        ] {
+            let (tmp, _other, root) = fixture();
+            let mut app =
+                App::open_for_test_at_path_with_mode(&tmp.path().join(db), McpAccessMode::Trusted)
+                    .unwrap();
+            app.config.state_dir = tmp.path().join("state");
+            let dir = root.as_path();
+            for name in ["gone.md", "kept.md"] {
+                fs::write(dir.join(name), name).unwrap();
+            }
+            assert_eq!(once(&app, &root).files, 2);
+            let current = manifest_path_for_root(&app.config, dir);
+            let mut raw: serde_json::Value =
+                serde_json::from_slice(&fs::read(&current).unwrap()).unwrap();
+            for entry in raw["files"].as_object_mut().unwrap().values_mut() {
+                entry.as_object_mut().unwrap().remove("verified");
+            }
+            fs::remove_file(&current).unwrap();
+            let shared = tmp
+                .path()
+                .join("state/mine_manifests")
+                .join(format!("{}.json", root_key(dir)));
+            fs::write(shared, raw.to_string()).unwrap();
+            fs::remove_file(dir.join("gone.md")).unwrap();
+            let generation = app.db.vector_generation().unwrap();
+            if manual {
+                mine_directory(&app, dir.to_str().unwrap()).unwrap();
+            } else {
+                let result = once(&app, &root);
+                assert_eq!((result.files, result.removed), (0, 1));
+                assert_eq!(result.outcome, Outcome::Complete);
+            }
+            assert_eq!(contents(&app), ["kept.md"], "{db}");
+            assert_ne!(app.db.vector_generation().unwrap(), generation);
+            assert!(current.is_file());
+        }
+    }
+
+    #[test]
+    fn malformed_journals_are_set_aside_and_rows_are_rechecked() {
+        for manual in [false, true] {
+            for extension in ["pending", "json"] {
+                let (_tmp, app, root) = fixture();
+                let dir = root.as_path();
+                let note = dir.join("note.md");
+                fs::write(&note, "original").unwrap();
+                fs::File::open(&note)
+                    .unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(60))
+                    .unwrap();
+                once(&app, &root);
+                // An interrupted run committed other text, and lost its journal.
+                let mut file = scan::read_candidate(&root, &note).unwrap().unwrap();
+                file.content = "interrupted".into();
+                let prepared = PreparedFile::new(dir, false, &file).unwrap();
+                prepared
+                    .write(&app.db, &prepared.embed(&mut vectors).unwrap())
+                    .unwrap();
+                let journal = crate::ingest::status::dir(&app.config)
+                    .join(format!("{}.{extension}", root_key(dir)));
+                fs::write(&journal, b"").unwrap();
+                if manual {
+                    mine_directory(&app, dir.to_str().unwrap()).unwrap();
+                } else {
+                    // A broken worker snapshot fails one run, then recovers.
+                    let first = run(
+                        &app.db,
+                        &app.config,
+                        &root,
+                        &Limits::default(),
+                        &mut vectors,
+                    );
+                    assert_eq!(first.is_err(), extension == "json");
+                    if first.is_err() {
+                        assert_eq!(once(&app, &root).files, 1);
+                    }
+                }
+                assert_eq!(contents(&app), ["original"], "{manual} {extension}");
+                assert_eq!(once(&app, &root).files, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_locked_store_spends_no_retries_and_a_brief_writer_is_waited_for() {
+        let (tmp, app, root) = fixture();
+        for name in ["a.md", "b.md"] {
+            fs::write(root.as_path().join(name), name).unwrap();
+        }
+        let other = rusqlite::Connection::open(tmp.path().join("test.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let result = once(&app, &root);
+        writer.join().unwrap();
+        assert_eq!((result.files, result.outcome), (2, Outcome::Complete));
+
+        fs::write(root.as_path().join("a.md"), "edited").unwrap();
+        app.db
+            .with_connection(|conn| Ok(conn.execute_batch("PRAGMA query_only=ON")?))
+            .unwrap();
+        let blocked = once(&app, &root);
+        assert_eq!(blocked.outcome, Outcome::Failed);
+        assert_eq!(blocked.files_left, 1);
+        assert!(blocked.failures.is_empty() && blocked.given_up.is_empty());
+        app.db
+            .with_connection(|conn| Ok(conn.execute_batch("PRAGMA query_only=OFF")?))
+            .unwrap();
+        assert_eq!(once(&app, &root).outcome, Outcome::Complete);
+        assert_eq!(contents(&app), ["b.md", "edited"]);
+    }
+
+    #[test]
+    fn partial_walk_which_lists_files_removes_nothing() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(dir.join("a.md"), "a").unwrap();
+        fs::write(sub.join("b.md"), "b").unwrap();
+        assert_eq!(once(&app, &root).outcome, Outcome::Complete);
+        fs::write(sub.join(".gitignore"), [0xff]).unwrap();
+        let result = once(&app, &root);
+        assert_eq!((result.removed, result.outcome), (0, Outcome::Partial));
+        assert!(result.walk_incomplete);
+        assert_eq!(contents(&app), ["a", "b"]);
+        // Nothing listed at all is a failure, not partial progress.
+        fs::write(dir.join(".gitignore"), [0xff]).unwrap();
+        assert_eq!(once(&app, &root).outcome, Outcome::Failed);
+        assert_eq!(contents(&app), ["a", "b"]);
+    }
+
+    #[test]
+    fn file_replaced_during_the_run_keeps_its_rows_but_an_ignored_one_does_not() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir(dir.join(".git")).unwrap();
+        let replaced = dir.join("replaced.md");
+        for name in ["replaced.md", "ignored.md"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        once(&app, &root);
+        fs::remove_file(&replaced).unwrap();
+        fs::write(dir.join(".gitignore"), "ignored.md\n").unwrap();
+        fs::write(dir.join("new.md"), "new").unwrap();
+        let result = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut |chunks| {
+                fs::write(&replaced, "replaced.md").unwrap();
+                vectors(chunks)
+            },
+        )
+        .unwrap();
+        assert_eq!((result.removed, result.files_left), (1, 1));
+        assert_eq!(result.outcome, Outcome::Partial);
+        assert_eq!(contents(&app), ["new", "replaced.md"]);
+        assert_eq!(once(&app, &root).outcome, Outcome::Complete);
+    }
+
+    #[test]
+    fn folder_with_a_one_letter_name_does_not_stop_the_workspace() {
+        let (_tmp, app, root) = fixture();
+        for name in ["a", "src"] {
+            fs::create_dir(root.as_path().join(name)).unwrap();
+            fs::write(root.as_path().join(name).join("note.md"), name).unwrap();
+        }
+        let result = once(&app, &root);
+        assert_eq!((result.files, result.outcome), (2, Outcome::Complete));
+        assert_eq!(contents(&app), ["a", "src"]);
+    }
+
+    #[test]
+    fn failed_removal_keeps_its_rows_and_is_retried() {
+        let (_tmp, app, root) = fixture();
+        let gone = root.as_path().join("gone.md");
+        fs::write(&gone, "gone").unwrap();
+        fs::write(root.as_path().join("kept.md"), "kept").unwrap();
+        once(&app, &root);
+        fs::remove_file(gone).unwrap();
+        let sql = |sql: &str| {
+            app.db
+                .with_connection(|conn| Ok(conn.execute_batch(sql)?))
+                .unwrap()
+        };
+        sql("CREATE TEMP TRIGGER block BEFORE DELETE ON drawers BEGIN SELECT RAISE(ABORT, 'test'); END;");
+        let result = once(&app, &root);
+        assert_eq!((result.removed, result.outcome), (0, Outcome::Failed));
+        assert_eq!(contents(&app), ["gone", "kept"]);
+        sql("DROP TRIGGER block");
+        assert_eq!(once(&app, &root).removed, 1);
+        assert_eq!(contents(&app), ["kept"]);
     }
 
     #[test]

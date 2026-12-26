@@ -477,14 +477,17 @@ leaves model and index loading out of the hook. Empty stores may still
 need bootstrap. The worker mines changed UTF-8 code, docs and
 configuration under the hook's `cwd`. It skips ignored, binary, empty and
 oversized (>512 KiB) files, hidden paths by default, common build and
-dependency directories and links outside the workspace. It rejects home,
-its ancestors, protected system folders and ironmem's data directory. If
-the worker cannot read an ignore file, it skips the affected directory and
-its contents and reports an incomplete scan.
+dependency directories and links outside the workspace. Set
+`IRONMEM_MINE_HIDDEN=1` on the hook to include hidden paths. It rejects home,
+its ancestors, protected system folders and ironmem's data directory, and
+hidden folders in home such as `~/.config`, except a Git repository inside
+one (`~/.codex/worktrees/<name>`). If the worker cannot read an ignore file,
+or one is over 1 MiB, it skips the affected directory and its contents and
+reports an incomplete scan.
 
 Each hook waits up to 250 ms to request work. One worker per store exits
 when idle or after 10 minutes, with a default 60-second pause after
-writes. Each folder gets 50,000 walk entries, a budget of 64 files, 128
+writes (`IRONMEM_HOOK_MINING_INTERVAL_SECS`, at most 300). Each folder gets 50,000 walk entries, a budget of 64 files, 128
 chunks or 20 seconds (the first file can finish), and up to 256 removals
 on complete, nonempty scans.
 

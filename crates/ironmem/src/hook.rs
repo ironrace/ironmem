@@ -476,20 +476,24 @@ fn run_hook_with_program(
     Ok(response)
 }
 
+/// Give `request` 250 ms, then let the hook exit. A request cut off by that
+/// exit is lost, and the next hook in the workspace makes a new one.
 #[cfg(unix)]
 fn background_request(request: impl FnOnce() + Send + 'static) {
     const LIMIT: Duration = Duration::from_millis(250);
     let start = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     // Drop the handle: slow filesystem operations must never delay hook exit.
-    if std::thread::Builder::new()
-        .spawn(move || {
-            request();
-            let _ = tx.send(());
-        })
-        .is_ok()
+    let spawned = std::thread::Builder::new().spawn(move || {
+        request();
+        let _ = tx.send(());
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "Could not start the background mining request");
+    } else if rx.recv_timeout(LIMIT.saturating_sub(start.elapsed()))
+        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     {
-        let _ = rx.recv_timeout(LIMIT.saturating_sub(start.elapsed()));
+        tracing::warn!("Background mining request took over 250 ms and may be lost");
     }
 }
 
@@ -499,8 +503,9 @@ pub(crate) fn hook_mines_workspace(hook_name: &str) -> bool {
     matches!(hook_name, "precompact" | "stop")
 }
 
-/// Open `App` for a lifecycle hook. Without write access a hook never mines,
-/// writes a diary or searches, so nothing it does needs the embedder or the
+/// Open `App` for a lifecycle hook. Without write access a hook never mines in
+/// this process (it may queue a worker that does), writes a diary or searches,
+/// so nothing it does needs the embedder or the
 /// HNSW index: it opens the DB only, skipping a load that takes seconds on a
 /// large store and would otherwise run on every Stop. An empty store still gets
 /// the full `App`, because bootstrap may migrate a legacy store into it and
@@ -668,7 +673,7 @@ fn repository_name(workspace_root: &Path) -> Option<String> {
 fn repository_wing(repository_dir: &Path) -> Option<String> {
     let name = repository_dir.file_name()?.to_str()?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    Some(crate::ingest::sanitize_segment(name, "workspace"))
+    Some(crate::ingest::location_name(name, "workspace"))
 }
 
 /// The main worktree's directory; outside git, the workspace itself.
@@ -7951,6 +7956,8 @@ touch "$HOME/finished"
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // The developer's own shell may have turned the notice off.
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         std::env::set_var("IRONMEM_CONTEXT_WINDOW", "200000");
@@ -7997,6 +8004,8 @@ touch "$HOME/finished"
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // The developer's own shell may have turned the notice off.
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         std::env::set_var("IRONMEM_CONTEXT_WINDOW", "200000");
@@ -8121,6 +8130,7 @@ touch "$HOME/finished"
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_METRICS", "0");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
@@ -10466,6 +10476,7 @@ touch "$HOME/finished"
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         let _warn = ScopedEnvVar::set("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         let _handoff = ScopedEnvVar::set("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         let _window = ScopedEnvVar::set("IRONMEM_CONTEXT_WINDOW", "200000");

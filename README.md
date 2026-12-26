@@ -1014,10 +1014,14 @@ keeps synchronous mining. This opt-in grants no other hook writes.
 The worker scans the hook's `cwd`, even a subfolder, for changed UTF-8
 source, documentation and configuration files. It skips ignored files,
 hidden paths by default, build and dependency directories, empty or binary
-files, targets outside the workspace and files over 512 KiB. It refuses the
+files, targets outside the workspace and files over 512 KiB. Set
+`IRONMEM_MINE_HIDDEN=1` on the hook to include hidden paths. It refuses the
 home directory and its ancestors, protected system paths and the memory
-data directory. If the worker cannot read an ignore file, it skips
-the affected directory and its contents and reports an incomplete scan.
+data directory. It also refuses hidden folders in the home directory, such
+as `~/.ssh`, `~/.config` and `~/.claude`, except a Git repository inside
+one (`~/.codex/worktrees/<name>`). If the worker cannot read an ignore
+file, or one is over 1 MiB, it skips the affected directory and its
+contents and reports an incomplete scan.
 
 Edits preserving both size and modification time can be missed. Run
 `ironmem mine <dir>` to recheck or to seed a large checkout. Review file
@@ -1026,7 +1030,7 @@ the workspace.
 
 The hook waits up to 250 ms to queue work. One worker per store exits
 when idle or after 10 minutes. After writes it normally waits 60 seconds
-before another batch (`IRONMEM_HOOK_MINING_INTERVAL_SECS`). Per folder
+before another batch (`IRONMEM_HOOK_MINING_INTERVAL_SECS`, at most 300). Per folder
 it walks up to 50,000 entries and budgets 64 files, 128 chunks or 20 seconds
 for mining, always allowing the first file. It removes up to 256 missing
 sources after a complete, nonempty scan. Later hooks continue the backlog

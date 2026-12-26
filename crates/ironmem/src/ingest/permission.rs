@@ -52,8 +52,8 @@ impl MiningRoot {
             ));
         }
         let root = root.canonicalize()?;
-        // Config puts hook_state beside the database. Resolve the parent
-        // independently in case hook_state is itself a symlink.
+        // hook_state is always inside ~/.ironrace-memory, wherever the database
+        // is. Resolve the parent independently in case hook_state is a symlink.
         let in_data_dir = state_dir.ends_with("hook_state")
             && root.starts_with(state_dir.with_file_name("").canonicalize()?);
         if !root.is_dir() {
@@ -61,7 +61,8 @@ impl MiningRoot {
                 "Mining root is not a directory".into(),
             ));
         }
-        if home.canonicalize()?.starts_with(&root) {
+        let home = home.canonicalize()?;
+        if home.starts_with(&root) {
             return Err(MemoryError::Validation(
                 "Cannot mine the home directory or its ancestors".into(),
             ));
@@ -74,6 +75,12 @@ impl MiningRoot {
         if in_data_dir || root.starts_with(state_dir.canonicalize()?) {
             return Err(MemoryError::Validation(
                 "Cannot mine inside the ironmem data directory".into(),
+            ));
+        }
+        if hidden_home_folder(&root, &home) {
+            return Err(MemoryError::Validation(
+                "Cannot mine a hidden folder in the home directory, except a git repository inside it"
+                    .into(),
             ));
         }
         Ok(Self(root))
@@ -89,10 +96,30 @@ impl MiningRoot {
     }
 }
 
+/// Folders such as ~/.ssh, ~/.config and ~/.claude hold credentials and
+/// transcripts. Tools also keep checkouts there (~/.codex/worktrees), so a
+/// repository strictly below the hidden folder is still a workspace.
+fn hidden_home_folder(root: &Path, home: &Path) -> bool {
+    let Some(first) = root
+        .strip_prefix(home)
+        .ok()
+        .and_then(|path| path.components().next())
+    else {
+        return false;
+    };
+    let top = home.join(first);
+    first.as_os_str().as_encoded_bytes().starts_with(b".")
+        && !root
+            .ancestors()
+            .take_while(|dir| *dir != top)
+            .any(|dir| dir.join(".git").exists())
+}
+
 fn blocked_system_path(path: &Path) -> bool {
     super::BLOCKED_SYSTEM_PREFIXES
         .iter()
         .any(|prefix| path.starts_with(prefix))
+        || path.starts_with("/System")
         || path == Path::new("/private")
         || path.starts_with("/private/etc")
         || (path.starts_with("/private/var") && !path.starts_with("/private/var/folders"))
@@ -162,11 +189,40 @@ mod tests {
     }
 
     #[test]
+    fn hidden_home_folders_are_refused_except_repositories_inside_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let state = home.join(".ironrace-memory/hook_state");
+        std::fs::create_dir_all(&state).unwrap();
+        for (path, git, allowed) in [
+            (".ssh", None, false),
+            (".config/app", None, false),
+            // A repository of dotfiles is still the hidden folder itself.
+            (".claude", Some(".claude/.git"), false),
+            (".claude/projects", None, false),
+            (".codex/worktrees/a", Some(".codex/worktrees/a/.git"), true),
+            (".codex/worktrees/a/src", None, true),
+            (".codex/worktrees", None, false),
+            ("work/.hidden", None, true),
+        ] {
+            let dir = home.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(git) = git {
+                std::fs::create_dir_all(home.join(git)).unwrap();
+            }
+            let root = MiningRoot::check(&dir, home, &state);
+            assert_eq!(root.is_ok(), allowed, "{path}: {root:?}");
+        }
+        let error = MiningRoot::check(&state, home, &state).unwrap_err();
+        assert!(error.to_string().contains("data directory"), "{error}");
+    }
+
+    #[test]
     fn system_paths_are_component_aware() {
         for prefix in super::super::BLOCKED_SYSTEM_PREFIXES
             .iter()
             .copied()
-            .chain(["/private/etc", "/private/var"])
+            .chain(["/private/etc", "/private/var", "/System"])
         {
             assert!(blocked_system_path(Path::new(prefix)));
             assert!(blocked_system_path(&Path::new(prefix).join("subdir")));

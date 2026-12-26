@@ -159,6 +159,10 @@ impl Queue {
                 names.insert(claim, Some(path));
             }
         }
+        // A leftover claim may be what killed the last worker. Run it last so
+        // it cannot keep every newer request waiting.
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort_by_key(|(_, fresh)| fresh.is_none());
         Ok(names
             .into_iter()
             .filter_map(|(claim, path)| Self::claim(claim, path).transpose()))
@@ -292,6 +296,38 @@ mod tests {
         assert!(batch.next().is_none());
         current.acknowledge().unwrap();
         assert!(!queue.has_requests().unwrap());
+    }
+
+    #[test]
+    fn new_requests_run_before_interrupted_claims() {
+        let (tmp, queue, root) = fixture();
+        let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        let mut roots = vec![root];
+        for name in ["b", "c", "d"] {
+            let dir = tmp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            roots.push(MiningRoot::check(&dir, tmp.path(), &tmp.path().join("state")).unwrap());
+        }
+        // Whatever the hash order, each root must lose to every newer one.
+        for old in &roots {
+            queue.request(old).unwrap();
+            drop(queue.batch().unwrap().next().unwrap().unwrap());
+            for new in roots.iter().filter(|new| new.as_path() != old.as_path()) {
+                queue.request(new).unwrap();
+            }
+            let order: Vec<_> = queue
+                .batch()
+                .unwrap()
+                .map(|claim| {
+                    let claim = claim.unwrap();
+                    let root = claim.root.clone();
+                    claim.acknowledge().unwrap();
+                    root
+                })
+                .collect();
+            assert_eq!(order.len(), roots.len());
+            assert_eq!(order.last().unwrap(), old.as_path());
+        }
     }
 
     #[test]

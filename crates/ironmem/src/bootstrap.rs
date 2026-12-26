@@ -386,34 +386,39 @@ fn init_thread_body(config: Config, memory_ready: Arc<ReadinessGate>) {
 
 /// The canonical roots of every workspace whose mining has completed, as recorded in
 /// `state_dir`. A root that no longer resolves is gone, and left out, as is any entry
-/// that can't be read: recall uses these only to narrow a parent's scope.
+/// that can't be read: recall uses these only to narrow a parent's scope. Records
+/// from before per-store state name no store, so they count for every store until
+/// the root is mined again, as they always did.
 pub(crate) fn mined_workspace_roots(state_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(store_dir(state_dir, db_path, "workspaces")) else {
-        return Vec::new();
-    };
     let key = store_key(db_path);
-    let mut roots: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| {
-            let raw = std::fs::read_to_string(&path).ok()?;
-            match serde_json::from_str::<WorkspaceBootstrapState>(&raw) {
-                Ok(state)
-                    if state.initial_mine_completed
-                        && state.store_key.as_ref() == Some(&key)
-                        && !state.workspace_root.is_empty() =>
-                {
-                    Path::new(&state.workspace_root).canonicalize().ok()
-                }
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::debug!("skipping workspace state {}: {e}", path.display());
-                    None
-                }
+    let mut roots: Vec<PathBuf> = [
+        store_dir(state_dir, db_path, "workspaces"),
+        state_dir.join("workspaces"),
+    ]
+    .into_iter()
+    .filter_map(|dir| std::fs::read_dir(dir).ok())
+    .flatten()
+    .filter_map(Result::ok)
+    .map(|entry| entry.path())
+    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+    .filter_map(|path| {
+        let raw = std::fs::read_to_string(&path).ok()?;
+        match serde_json::from_str::<WorkspaceBootstrapState>(&raw) {
+            Ok(state)
+                if state.initial_mine_completed
+                    && state.store_key.as_ref().is_none_or(|store| *store == key)
+                    && !state.workspace_root.is_empty() =>
+            {
+                Path::new(&state.workspace_root).canonicalize().ok()
             }
-        })
-        .collect();
+            Ok(_) => None,
+            Err(e) => {
+                tracing::debug!("skipping workspace state {}: {e}", path.display());
+                None
+            }
+        }
+    })
+    .collect();
     roots.sort();
     roots.dedup();
     roots
@@ -650,6 +655,30 @@ mod tests {
             gate.is_ready(),
             "the drop guard must not downgrade an already-Ready gate"
         );
+    }
+
+    #[test]
+    fn records_without_a_store_still_narrow_recall_in_every_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("hook_state");
+        let root = temp.path().canonicalize().unwrap().join("nested");
+        std::fs::create_dir_all(state.join("workspaces")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let record = state.join("workspaces/record.json");
+        let mut raw = serde_json::json!({
+            "workspace_root": root, "initial_mine_completed": true, "last_mined_at": null
+        });
+        let default = temp.path().join("memory.sqlite3");
+        let custom = temp.path().join("custom.db");
+        std::fs::write(&record, raw.to_string()).unwrap();
+        for db in [&default, &custom] {
+            assert_eq!(mined_workspace_roots(&state, db), [root.as_path()]);
+        }
+        // A record which names a store counts for that store alone.
+        raw["store_key"] = store_key(&default).into();
+        std::fs::write(&record, raw.to_string()).unwrap();
+        assert_eq!(mined_workspace_roots(&state, &default), [root]);
+        assert!(mined_workspace_roots(&state, &custom).is_empty());
     }
 
     #[test]

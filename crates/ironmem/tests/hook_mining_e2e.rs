@@ -233,6 +233,40 @@ fn bare_read_only_and_home_stops_never_mine() {
     }
 }
 
+#[test]
+fn doctor_reports_an_opted_in_stop_beside_a_bare_precompact() {
+    let mut f = Install::new(OPT_IN);
+    fs::write(f.repo.join("note.md"), "text").unwrap();
+    f.run("Stop");
+    let command = &mut f.settings["hooks"]["PreCompact"][0]["hooks"][0]["command"];
+    *command = command.as_str().unwrap().replace(OPT_IN, "").into();
+    fs::write(f.home.join(".claude/settings.json"), f.settings.to_string()).unwrap();
+    let summary = f.doctor("warn", "ok");
+    for phrase in ["Stop background mining", "ago", "PreCompact: read-only"] {
+        assert!(summary.contains(phrase), "{summary}");
+    }
+}
+
+#[test]
+fn session_start_queues_nothing() {
+    let f = Install::new(OPT_IN);
+    fs::write(f.repo.join("note.md"), "text").unwrap();
+    let mut child = f
+        .command(BIN)
+        .env("IRONMEM_HOOK_MINING", "1")
+        .args(["hook", "session-start", "--harness", "claude-code"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = json!({"cwd":f.repo, "session_id":"test", "hook_event_name":"SessionStart"});
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    success(child);
+    assert!(!f.queue.exists());
+    assert!(f.rows().is_empty());
+}
+
 fn notes(repo: &Path, count: usize) {
     for i in 0..count {
         fs::write(repo.join(format!("note-{i}.md")), format!("text {i}")).unwrap();

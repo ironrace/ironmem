@@ -42,6 +42,10 @@ pub(crate) struct RunResult {
     /// Sources whose database transaction might be newer than the manifest.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) unconfirmed: BTreeSet<String>,
+    /// A malformed file held the previous `unconfirmed` set. Until a miner
+    /// rechecks the manifest against the database, trust none of its entries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) intent_lost: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -111,18 +115,9 @@ impl RunResult {
         let last = match load(config, root) {
             Ok(last) => last.unwrap_or_default(),
             Err(err @ MemoryError::Json(_)) => {
-                // Keep the unreadable history for diagnosis. Publish a valid
-                // failure now and leave the next request free to retry.
-                let snapshot = path(config, root);
-                let backup = snapshot.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
-                fs::rename(snapshot, backup)?;
-                Self {
-                    root: root.to_owned(),
-                    outcome: Outcome::Failed,
-                    error: Some("malformed mining status, previous snapshot preserved".into()),
-                    ..Self::default()
-                }
-                .save(config)?;
+                // Publish a valid failure now and leave the next request
+                // free to retry.
+                Self::replace_malformed(config, root)?;
                 return Err(err);
             }
             Err(err) => return Err(err),
@@ -131,13 +126,55 @@ impl RunResult {
             root: root.to_owned(),
             failures: last.failures,
             unconfirmed: last.unconfirmed,
+            intent_lost: last.intent_lost,
             ..Self::default()
         })
+    }
+
+    fn replace_malformed(config: &Config, root: &Path) -> Result<(), MemoryError> {
+        set_aside(&path(config, root))?;
+        Self {
+            root: root.to_owned(),
+            outcome: Outcome::Failed,
+            error: Some("malformed mining status, previous snapshot preserved".into()),
+            intent_lost: true,
+            ..Self::default()
+        }
+        .save(config)
     }
 
     pub(super) fn save(&mut self, config: &Config) -> Result<(), MemoryError> {
         self.time = Utc::now();
         write_private(&path(config, &self.root), self)
+    }
+}
+
+/// Keep an unreadable file for diagnosis without letting it block a miner.
+fn set_aside(file: &Path) -> Result<(), MemoryError> {
+    let backup = file.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
+    fs::rename(file, &backup)?;
+    tracing::warn!(path = %backup.display(), "Set aside a malformed mining state file");
+    Ok(())
+}
+
+/// Add the worker's unconfirmed sources to a manual run's `pending`. True if
+/// they were lost. A broken worker snapshot must not fail the manual run.
+pub(super) fn worker_intent(
+    config: &Config,
+    root: &Path,
+    pending: &mut BTreeSet<String>,
+) -> Result<bool, MemoryError> {
+    match load(config, root) {
+        Ok(None) => Ok(false),
+        Ok(Some(last)) => {
+            pending.extend(last.unconfirmed);
+            Ok(last.intent_lost)
+        }
+        Err(MemoryError::Json(_)) => {
+            RunResult::replace_malformed(config, root)?;
+            Ok(true)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -147,18 +184,27 @@ impl RunResult {
 pub(super) struct ManualJournal(PathBuf);
 
 impl ManualJournal {
+    /// Also returns true if a malformed journal lost the interrupted run's
+    /// intent. The caller must then recheck the whole manifest.
     pub(super) fn open(
         config: &Config,
         root: &Path,
         pending: &mut BTreeSet<String>,
-    ) -> Result<Self, MemoryError> {
+    ) -> Result<(Self, bool), MemoryError> {
         let file = path(config, root).with_extension("pending");
+        let mut lost = false;
         match fs::read(&file) {
-            Ok(raw) => pending.extend(serde_json::from_slice::<BTreeSet<String>>(&raw)?),
+            Ok(raw) => match serde_json::from_slice::<BTreeSet<String>>(&raw) {
+                Ok(sources) => pending.extend(sources),
+                Err(_) => {
+                    set_aside(&file)?;
+                    lost = true;
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        Ok(Self(file))
+        Ok((Self(file), lost))
     }
 
     pub(super) fn save(&self, pending: &BTreeSet<String>) -> Result<(), MemoryError> {
@@ -178,8 +224,9 @@ impl ManualJournal {
 
 pub(super) fn clear_worker_intent(config: &Config, root: &Path) -> Result<(), MemoryError> {
     if let Some(mut last) = load(config, root)? {
-        if !last.unconfirmed.is_empty() {
+        if !last.unconfirmed.is_empty() || last.intent_lost {
             last.unconfirmed.clear();
+            last.intent_lost = false;
             // Preserve the worker's original timestamp and outcome.
             write_private(&path(config, root), &last)?;
         }
@@ -199,7 +246,13 @@ fn write_private(dest: &Path, value: &impl Serialize) -> Result<(), MemoryError>
     }
     let raw = serde_json::to_vec(value)?;
     let mut file = options.open(&temp)?;
-    if let Err(e) = file.write_all(&raw).and_then(|_| fs::rename(&temp, dest)) {
+    // Sync before the rename, or a power loss can leave an empty journal
+    // beside transactions which did reach the disk.
+    if let Err(e) = file
+        .write_all(&raw)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&temp, dest))
+    {
         let _ = fs::remove_file(&temp);
         return Err(e.into());
     }

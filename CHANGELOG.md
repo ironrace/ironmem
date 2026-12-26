@@ -22,6 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 256 removals per run. Check `ironmem doctor` for `hook_mining` results
   and `mined_rows` age. See the [guide](README.md#background-workspace-mining).
 
+### Changed
+
+- **Mining state is kept per store (#418).** Stores other than
+  `~/.ironrace-memory/memory.sqlite3` used to share its mining manifests, so
+  one store could skip files another had mined. Each now has its own. After
+  upgrading, the first mine of a folder rechecks its files against the
+  database once and re-embeds only missing or changed ones.
+
+### Fixed
+
+- **A folder name that is not a valid wing or room no longer stops mining
+  (#418).** Names such as `x` or `日本語` now use `workspace` or `general`.
+
 ## [0.8.0] - 2026-12-21
 
 Autopilot can now report project status, use hosted Codex reviews and

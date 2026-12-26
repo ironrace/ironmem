@@ -686,15 +686,41 @@ fn background_mining_reports_store_results_and_stalled_requests() {
         }
         assert!(warning["hint"].is_string());
     }
+    // One folder's success neither hides another's failure nor is hidden by it.
+    let summary = |status: &str| check(status)["summary"].as_str().unwrap().to_owned();
+    let failed = run.clone();
     run["outcome"] = serde_json::json!("complete");
     run["files_left"] = serde_json::json!(0);
-    run["root"] = serde_json::json!(home);
+    run["oversized_count"] = serde_json::json!(0);
+    let other = home.join("other");
+    fs::create_dir(&other).unwrap();
+    run["root"] = serde_json::json!(other);
+    fs::remove_file(&snapshot).unwrap();
+    fs::remove_file(&request).unwrap();
+    assert!(summary("info").contains("no complete or partial run yet"));
     fs::write(
-        results.join(format!("{}.json", key(&home))),
+        results.join(format!("{}.json", key(&other))),
         run.to_string(),
     )
     .unwrap();
-    check("warn");
+    let mut problem = failed;
+    problem["error"] = serde_json::json!("reason");
+    for (outcome, status) in [("failed", "warn"), ("refused", "ok")] {
+        problem["outcome"] = serde_json::json!(outcome);
+        save(&problem);
+        let text = summary(status);
+        let note = format!("workspace: {outcome} reason");
+        assert!(text.contains("ago") && text.contains(&note), "{text}");
+    }
+    // An unreadable result is named without hiding the readable ones.
+    fs::write(&snapshot, "{").unwrap();
+    let text = summary("warn");
+    let name = snapshot.file_name().unwrap().to_str().unwrap();
+    assert!(text.contains("ago") && text.contains(name), "{text}");
+    // A deleted workspace needs no attention.
+    problem["outcome"] = serde_json::json!("failed");
+    save(&problem);
     fs::remove_dir(root).unwrap();
-    check("ok");
+    let text = summary("ok");
+    assert!(text.contains("ago") && !text.contains("failed"), "{text}");
 }

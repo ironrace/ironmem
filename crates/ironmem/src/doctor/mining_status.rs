@@ -42,33 +42,49 @@ pub(super) fn check(cfg: &Config, events: &[&str]) -> Check {
     }
 }
 
-fn snapshots(cfg: &Config) -> Result<BTreeMap<PathBuf, RunResult>, MemoryError> {
+/// Every readable snapshot by root, and a note for each file that is not.
+fn snapshots(cfg: &Config) -> Result<(BTreeMap<PathBuf, RunResult>, Vec<String>), MemoryError> {
     let mut results = BTreeMap::new();
+    let mut unreadable = Vec::new();
     let entries = match fs::read_dir(status::dir(cfg)) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(results),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((results, unreadable)),
         Err(err) => return Err(err.into()),
     };
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "json") && entry.file_type()?.is_file() {
-            let run: RunResult = serde_json::from_slice(&fs::read(path)?)?;
-            results.insert(run.root.clone(), run);
+            match fs::read(&path)
+                .map_err(MemoryError::from)
+                .and_then(|raw| Ok(serde_json::from_slice::<RunResult>(&raw)?))
+            {
+                Ok(run) => {
+                    results.insert(run.root.clone(), run);
+                }
+                Err(err) => unreadable.push(format!(
+                    "cannot read {}: {}",
+                    shown(&path.to_string_lossy()),
+                    shown(&err.to_string())
+                )),
+            }
         }
     }
-    Ok(results)
+    unreadable.sort_unstable();
+    Ok((results, unreadable))
 }
 
 fn inspect(cfg: &Config, label: &str) -> Result<Check, MemoryError> {
     let queue = Queue::for_store(&cfg.state_dir, &cfg.db_path);
     let pending = queue.pending()?;
-    let results = snapshots(cfg)?;
+    let (results, mut notes) = snapshots(cfg)?;
     let all_refused = results.values().all(|r| r.outcome == Outcome::Refused);
     let mut latest = None;
     let mut left = 0usize;
-    let mut notes = Vec::new();
     let mut fixes = Vec::new();
+    if !notes.is_empty() {
+        fixes.push("check permissions on the named result files and retry the hook");
+    }
     for run in results.values() {
         let folder = shown(&run.root.to_string_lossy());
         if matches!(run.outcome, Outcome::Complete | Outcome::Partial) {
@@ -95,6 +111,11 @@ fn inspect(cfg: &Config, label: &str) -> Result<Check, MemoryError> {
         }
         if !run.root.is_dir() {
             continue;
+        }
+        // Mining works elsewhere, so this folder needs a mention but no fix.
+        if run.outcome == Outcome::Refused {
+            let reason = run.error.as_deref().map(shown).unwrap_or_default();
+            notes.push(format!("{folder}: refused {reason}"));
         }
         if run.outcome == Outcome::Failed {
             let reason = run.error.as_deref().map(shown).unwrap_or_default();

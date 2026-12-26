@@ -33,6 +33,15 @@ struct MineManifest {
     files: HashMap<String, MineManifestEntry>,
 }
 
+impl MineManifest {
+    /// Recheck every entry against the database before relying on it again.
+    fn distrust(&mut self) {
+        for entry in self.files.values_mut() {
+            entry.verified = false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MineManifestEntry {
     /// Old manifests were shared by all stores. Trust each legacy fingerprint
@@ -159,16 +168,22 @@ pub(crate) fn mine_directory_if(
     if !should_mine(&root)? {
         return Ok(false);
     }
-    let manifest_path = manifest_path_for_root(&app.config, &root);
-    let mut manifest = load_manifest(&manifest_path, &root)?;
+    let (manifest_path, mut manifest) = load_store_manifest(&app.config, &root)?;
     let current_files = collect_candidate_files(&root, include_hidden_paths())?;
     let current_paths: HashSet<String> = current_files
         .iter()
         .map(|file| file.absolute_path.display().to_string())
         .collect();
 
-    let mut pending = status::RunResult::start(&app.config, &root)?.unconfirmed;
-    let journal = status::ManualJournal::open(&app.config, &root, &mut pending)?;
+    let mut pending = std::collections::BTreeSet::new();
+    let worker_lost = status::worker_intent(&app.config, &root, &mut pending)?;
+    let (journal, manual_lost) = status::ManualJournal::open(&app.config, &root, &mut pending)?;
+    let intent_lost = worker_lost || manual_lost;
+    if intent_lost {
+        manifest.distrust();
+        // Survive another interruption before the final save.
+        save_manifest(&manifest_path, &manifest)?;
+    }
     // Include interrupted first inserts even if no manifest ever listed them.
     pending.extend(
         manifest
@@ -228,7 +243,7 @@ pub(crate) fn mine_directory_if(
     }
 
     save_manifest(&manifest_path, &manifest)?;
-    if !pending.is_empty() {
+    if !pending.is_empty() || intent_lost {
         status::clear_worker_intent(&app.config, &root)?;
         journal.clear()?;
     }
@@ -278,7 +293,9 @@ impl PreparedFile {
             room,
             chunks,
         } = self;
-        db.with_transaction(|tx| {
+        // This reads before it writes. A deferred transaction would fail at
+        // once, instead of waiting, whenever another process is writing.
+        db.with_immediate_transaction(|tx| {
             Database::delete_drawers_by_source_file_tx(tx, source_file)?;
             for (chunk_index, chunk) in chunks.iter().enumerate() {
                 let start = chunk_index * ironrace_embed::embedder::EMBED_DIM;
@@ -419,7 +436,7 @@ fn has_candidate_name(path: &Path) -> bool {
 /// root-level files: the name of the directory mined, so a linked worktree gets its
 /// own rather than its main checkout's.
 pub(crate) fn checkout_wing(root: &Path) -> String {
-    sanitize_segment(
+    location_name(
         root.file_name()
             .and_then(|value| value.to_str())
             .unwrap_or("workspace"),
@@ -442,7 +459,7 @@ fn derive_location(
             parent
                 .components()
                 .filter_map(|component| component.as_os_str().to_str())
-                .map(|part| sanitize_segment(part, "general"))
+                .map(|part| location_name(part, "general"))
                 .collect()
         })
         .unwrap_or_default();
@@ -554,6 +571,38 @@ fn manifest_path_for_root(config: &crate::config::Config, root: &Path) -> PathBu
         .join(format!("{}.json", root_key(root)))
 }
 
+/// The manifest for `root` in this store, and the path to save it at. Before
+/// manifests were kept per store, every database shared one file per root.
+/// Start a store without its own manifest from that file: matching rows are
+/// not embedded again, and files deleted since are still removed.
+fn load_store_manifest(
+    config: &crate::config::Config,
+    root: &Path,
+) -> Result<(PathBuf, MineManifest), MemoryError> {
+    let path = manifest_path_for_root(config, root);
+    let shared = config
+        .state_dir
+        .join("mine_manifests")
+        .join(format!("{}.json", root_key(root)));
+    if path.is_file() || path == shared || !shared.is_file() {
+        let manifest = load_manifest(&path, root)?;
+        return Ok((path, manifest));
+    }
+    let manifest = match load_manifest(&shared, root) {
+        Ok(mut manifest) => {
+            // It can describe the default store instead of this one.
+            manifest.distrust();
+            manifest
+        }
+        // Another store's file. Without it this is an ordinary first mine.
+        Err(error) => {
+            tracing::warn!(%error, path = %shared.display(), "Ignoring unreadable shared mining manifest");
+            load_manifest(&path, root)?
+        }
+    };
+    Ok((path, manifest))
+}
+
 fn load_manifest(path: &Path, root: &Path) -> Result<MineManifest, MemoryError> {
     if !path.is_file() {
         return Ok(MineManifest {
@@ -599,7 +648,14 @@ fn save_manifest(path: &Path, manifest: &MineManifest) -> Result<(), MemoryError
     Ok(())
 }
 
-pub(crate) fn sanitize_segment(raw: &str, fallback: &str) -> String {
+/// A folder name as a valid wing or room. Names such as `x` or `日本語` are
+/// legal folders but not legal wings: one must not stop the whole workspace.
+pub(crate) fn location_name(raw: &str, fallback: &str) -> String {
+    let name = sanitize_segment(raw, fallback);
+    crate::sanitize::sanitize_name(&name, "name").unwrap_or_else(|_| fallback.to_owned())
+}
+
+fn sanitize_segment(raw: &str, fallback: &str) -> String {
     let mut sanitized = raw
         .trim_matches(|c: char| !c.is_alphanumeric())
         .chars()
@@ -647,6 +703,20 @@ mod tests {
         let (wing, room) = derive_location(root, &file, false).unwrap();
         assert_eq!(wing, "glp1-companion-frontend");
         assert_eq!(room, "Views");
+    }
+
+    #[test]
+    fn folder_names_which_are_not_valid_locations_use_the_fallback() {
+        let root = Path::new("/tmp/x");
+        for (file, git, expected) in [
+            ("a/util.go", true, ("workspace", "general")),
+            ("日本語/util.go", true, ("workspace", "general")),
+            ("src/util.go", true, ("workspace", "src")),
+            ("a/b/util.go", false, ("general", "general")),
+        ] {
+            let (wing, room) = derive_location(root, &root.join(file), git).unwrap();
+            assert_eq!((wing.as_str(), room.as_str()), expected, "{file}");
+        }
     }
 
     #[test]

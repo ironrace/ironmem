@@ -19,12 +19,19 @@ use crate::mcp::app::load_embedder;
 
 const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
 const LIFETIME: Duration = Duration::from_secs(600);
+/// The worker sleeps through the interval, so it must leave time to mine
+/// before LIFETIME ends the process.
+const MAX_INTERVAL: Duration = Duration::from_secs(300);
 
 fn interval() -> Duration {
     let Some(value) = env::var_os("IRONMEM_HOOK_MINING_INTERVAL_SECS") else {
         return DEFAULT_INTERVAL;
     };
     match value.to_str().and_then(|v| v.trim().parse().ok()) {
+        Some(seconds) if seconds > MAX_INTERVAL.as_secs() => {
+            tracing::warn!("IRONMEM_HOOK_MINING_INTERVAL_SECS is over 300, using 300 seconds");
+            MAX_INTERVAL
+        }
         Some(seconds) => Duration::from_secs(seconds),
         None => {
             tracing::warn!("Invalid IRONMEM_HOOK_MINING_INTERVAL_SECS, using 60 seconds");
@@ -41,10 +48,6 @@ pub(crate) fn request(
     path: &Path,
     program: fn() -> std::io::Result<std::path::PathBuf>,
 ) -> Result<(), MemoryError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
     let home = dirs::home_dir()
         .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
     let Some(root) = checked_root(config, &home, path)? else {
@@ -55,6 +58,25 @@ pub(crate) fn request(
     if queue.worker_running()? {
         return Ok(());
     }
+    spawn(config, program).inspect_err(|_| {
+        // Hook output is rarely seen. Doctor reads this snapshot.
+        record(
+            config,
+            root.as_path(),
+            Outcome::Failed,
+            "could not start mining worker",
+        );
+    })
+}
+
+#[cfg(unix)]
+fn spawn(
+    config: &Config,
+    program: fn() -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), MemoryError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
 
     let log = fs::OpenOptions::new()
         .create(true)
@@ -84,6 +106,7 @@ pub fn run() -> Result<(), MemoryError> {
     }
     thread::Builder::new().spawn(|| {
         thread::sleep(LIFETIME);
+        tracing::warn!("Mining worker reached its 10 minute limit, stopping");
         std::process::exit(1);
     })?;
     #[cfg(unix)]
@@ -132,7 +155,17 @@ pub fn run() -> Result<(), MemoryError> {
             }
             let mut retry = false;
             for claim in queue.batch()? {
-                let claim = claim?;
+                let claim = match claim {
+                    Ok(claim) => claim,
+                    // One bad request must not stop the others.
+                    Err(error) => {
+                        if delay == min_delay {
+                            tracing::warn!(%error, "Could not read a mining request, will retry");
+                        }
+                        retry = true;
+                        continue;
+                    }
+                };
                 let path = &claim.root;
                 let limits = Limits {
                     mine_hidden: claim.mine_hidden,
@@ -165,6 +198,10 @@ pub fn run() -> Result<(), MemoryError> {
                 if finished {
                     claim.acknowledge()?;
                 } else {
+                    // Once per backoff, not on every attempt.
+                    if delay == min_delay {
+                        tracing::warn!(path = %path.display(), "Workspace, store or status is unavailable, will retry");
+                    }
                     retry = true;
                 }
             }
@@ -197,16 +234,31 @@ fn mine(
     let root = match checked_root(config, home, path) {
         Ok(Some(root)) => root,
         Ok(None) => return Ok(Work::Finished { wrote: false }),
-        Err(_) => return Ok(Work::Retry),
+        Err(error) => {
+            tracing::warn!(
+                error = cause(&error),
+                "Could not save workspace mining status"
+            );
+            return Ok(Work::Retry);
+        }
     };
-    let db = Database::open(&config.db_path)?;
-    db.migrate()?;
+    let db = match Database::open(&config.db_path).and_then(|db| db.migrate().map(|()| db)) {
+        Ok(db) => db,
+        Err(error) if store_busy(&error) => return Ok(Work::Retry),
+        Err(error) => {
+            tracing::warn!(error = cause(&error), path = %config.db_path.display(), "Could not open mining store");
+            return Err(error);
+        }
+    };
     let before = db.with_connection(|conn| Ok(conn.total_changes()))?;
     let started = chrono::Utc::now();
     let run = bounded::run(&db, config, &root, limits, &mut |chunks| {
         if embedder.is_none() {
-            let model = load_embedder(config)
-                .map_err(|_| MemoryError::NotReady("could not load embedding model".into()))?;
+            let model = load_embedder(config).map_err(|error| {
+                // No document has reached the model yet, so this text is safe.
+                tracing::warn!(%error, path = %config.model_dir.display(), "Could not load embedding model");
+                MemoryError::NotReady("could not load embedding model".into())
+            })?;
             *embedder = Some(model);
         }
         embedder
@@ -217,10 +269,10 @@ fn mine(
     });
     match run {
         Ok(result) if result.outcome == Outcome::Busy => return Ok(Work::Retry),
-        Err(_) => {
+        Err(error) => {
             // bounded may have already recorded a detailed failure. Keep
             // that snapshot, but retry if saving the failure itself failed.
-            tracing::warn!("Could not finish workspace mining");
+            tracing::warn!(error = cause(&error), path = %path.display(), "Could not finish workspace mining");
             if !matches!(status::load(config, root.as_path()), Ok(Some(snapshot))
                 if snapshot.time >= started && snapshot.outcome == Outcome::Failed)
             {
@@ -241,18 +293,90 @@ fn checked_root(
     match MiningRoot::check(path, home, &config.state_dir) {
         Ok(root) => Ok(Some(root)),
         Err(error) => {
-            status::record(config, path, Outcome::Refused, &error.to_string())?;
+            // A folder which cannot be checked right now was not refused. One
+            // which is gone has nothing left to mine.
+            let outcome = match &error {
+                MemoryError::Io(e) if e.kind() != std::io::ErrorKind::NotFound => Outcome::Failed,
+                _ => Outcome::Refused,
+            };
+            status::record(config, path, outcome, &error.to_string())?;
             Ok(None)
         }
     }
 }
 
 fn record(config: &Config, path: &Path, outcome: Outcome, message: &str) -> bool {
-    if status::record(config, path, outcome, message).is_err() {
-        tracing::warn!("Could not save workspace mining status");
+    if let Err(error) = status::record(config, path, outcome, message) {
+        tracing::warn!(error = cause(&error), path = %path.display(), "Could not save workspace mining status");
         return false;
     }
     true
+}
+
+fn store_busy(error: &MemoryError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(error, MemoryError::Db(error)
+        if matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)))
+}
+
+/// Error text for the log. Database and embedder messages can quote the
+/// document being indexed, so reduce those to a kind.
+fn cause(error: &MemoryError) -> String {
+    match error {
+        MemoryError::Db(error) => match error.sqlite_error_code() {
+            Some(code) => format!("database error: {code:?}"),
+            None => "database error".into(),
+        },
+        MemoryError::Embed(_) => "embedding error".into(),
+        error => error.to_string(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unusable_folders_and_busy_stores_are_not_refusals() {
+    use crate::config::{EmbedMode, McpAccessMode};
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = Config {
+        db_path: home.path().join("memory.sqlite"),
+        state_dir: home.path().join(".ironrace-memory/hook_state"),
+        model_dir: home.path().join("model"),
+        model_dir_explicit: true,
+        mcp_access_mode: McpAccessMode::ReadOnly,
+        embed_mode: EmbedMode::Noop,
+    };
+    fs::create_dir_all(&config.state_dir).unwrap();
+    let outcome = |path: &Path| status::load(&config, path).unwrap().unwrap().outcome;
+    let cycle = home.path().join("cycle");
+    symlink(&cycle, &cycle).unwrap();
+    assert!(checked_root(&config, home.path(), &cycle)
+        .unwrap()
+        .is_none());
+    assert_eq!(outcome(&cycle), Outcome::Failed);
+    let gone = home.path().join("gone");
+    assert!(checked_root(&config, home.path(), &gone).unwrap().is_none());
+    assert_eq!(outcome(&gone), Outcome::Refused);
+
+    let root = home.path().join("project");
+    fs::create_dir(&root).unwrap();
+    assert!(request(&config, &root, || Err(std::io::Error::other("no program"))).is_err());
+    let failed = status::load(&config, &root.canonicalize().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.outcome, Outcome::Failed);
+    assert!(failed.error.unwrap().contains("start mining worker"));
+
+    let sqlite = |code| {
+        let error = rusqlite::ffi::Error::new(code);
+        MemoryError::Db(rusqlite::Error::SqliteFailure(error, None))
+    };
+    assert!(store_busy(&sqlite(rusqlite::ffi::SQLITE_BUSY)));
+    assert!(!store_busy(&sqlite(rusqlite::ffi::SQLITE_CORRUPT)));
+    let secret = rusqlite::Error::InvalidParameterName("document text".into());
+    assert!(!cause(&MemoryError::Db(secret)).contains("document"));
+    assert!(!cause(&MemoryError::Embed(anyhow::anyhow!("document text"))).contains("document"));
 }
 
 #[test]
