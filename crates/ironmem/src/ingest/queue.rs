@@ -22,6 +22,15 @@ impl Queue {
         &self.dir
     }
 
+    pub(crate) fn last_write(&self) -> PathBuf {
+        self.dir.join("last-write")
+    }
+
+    pub(crate) fn mark_write(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        fs::write(self.last_write(), b"1")
+    }
+
     /// Publish before probing the lock so an exiting worker sees our request.
     pub(crate) fn request(&self, root: &MiningRoot) -> Result<(), MemoryError> {
         let raw = serde_json::to_vec(root.as_path())?;

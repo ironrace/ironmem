@@ -73,7 +73,7 @@ pub fn run() -> Result<(), MemoryError> {
     };
     env::set_current_dir(&config.state_dir)?;
     let interval = interval();
-    let stamp = queue.dir().join("last-write");
+    let stamp = queue.last_write();
     let mut embedder = None;
     while let Some(owner) = lock {
         while queue.has_requests()? {
@@ -91,7 +91,7 @@ pub fn run() -> Result<(), MemoryError> {
                     mine(&config, &home, &path, &mut embedder)
                 }));
                 match result {
-                    Ok(Ok(true)) => fs::write(&stamp, b"1")?,
+                    Ok(Ok(true)) => queue.mark_write()?,
                     Ok(Ok(false)) => {}
                     Ok(Err(_)) => record(
                         &config,
@@ -103,7 +103,7 @@ pub fn run() -> Result<(), MemoryError> {
                         embedder = None;
                         record(&config, &path, Outcome::Failed, "workspace mining panicked");
                         // The panic may have happened after a commit.
-                        fs::write(&stamp, b"1")?;
+                        queue.mark_write()?;
                     }
                 }
             }

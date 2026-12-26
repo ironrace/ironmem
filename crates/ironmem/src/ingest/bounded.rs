@@ -7,6 +7,7 @@ use crate::db::schema::Database;
 use crate::error::MemoryError;
 use crate::ingest::lock::RootLock;
 use crate::ingest::permission::MiningRoot;
+use crate::ingest::queue::Queue;
 use crate::ingest::scan;
 pub(crate) use crate::ingest::scan::Limits;
 use crate::ingest::{
@@ -200,6 +201,9 @@ fn mine(
             .extend(pending.iter().map(|(file, _, _)| file.source_file.clone()));
         result.unconfirmed.extend(missing.iter().cloned());
         result.save(config)?;
+        // A kill after a commit can prevent the worker from refreshing
+        // the cooldown. Publish a conservative timestamp before writing.
+        Queue::for_store(&config.state_dir, &config.db_path).mark_write()?;
     }
     for (prepared, embeddings, change) in pending {
         if prepared.write(db, &embeddings).is_err() {
@@ -291,6 +295,72 @@ mod tests {
             1.0;
             chunks.len() * ironrace_embed::embedder::EMBED_DIM
         ])
+    }
+
+    #[test]
+    fn no_transaction_before_durable_cooldown_checkpoint() {
+        let (_tmp, app, root) = fixture();
+        let queue = Queue::for_store(&app.config.state_dir, &app.config.db_path);
+        let stamp = queue.dir().join("last-write");
+        fs::create_dir_all(&stamp).unwrap();
+        fs::write(root.as_path().join("note.md"), "changed").unwrap();
+        let before = app.db.vector_generation().unwrap();
+        let attempt = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut vectors,
+        );
+        assert_eq!(app.db.vector_generation().unwrap(), before);
+        assert!(attempt.is_err());
+        fs::remove_dir(&stamp).unwrap();
+        let result = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut vectors,
+        )
+        .unwrap();
+        assert_eq!(result.files, 1);
+        assert!(stamp.is_file());
+    }
+
+    #[test]
+    fn malformed_status_is_preserved_and_following_run_recovers() {
+        let (_tmp, app, root) = fixture();
+        let dir = crate::ingest::status::dir(&app.config);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{}.json", crate::ingest::root_key(root.as_path())));
+        fs::write(&path, b"{broken").unwrap();
+        fs::write(root.as_path().join("note.md"), "changed").unwrap();
+        assert!(run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut vectors
+        )
+        .is_err());
+        let failure = crate::ingest::status::load(&app.config, root.as_path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(failure.outcome, Outcome::Failed);
+        assert!(failure.error.unwrap().contains("status"));
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .any(|file| fs::read(file.unwrap().path()).unwrap() == b"{broken"));
+        let result = run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut vectors,
+        )
+        .unwrap();
+        assert_eq!(result.files, 1);
+        assert_eq!(result.outcome, Outcome::Complete);
     }
 
     #[test]

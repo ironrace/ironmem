@@ -93,7 +93,25 @@ pub(crate) fn load(config: &Config, root: &Path) -> Result<Option<RunResult>, Me
 
 impl RunResult {
     pub(super) fn start(config: &Config, root: &Path) -> Result<Self, MemoryError> {
-        let last = load(config, root)?.unwrap_or_default();
+        let last = match load(config, root) {
+            Ok(last) => last.unwrap_or_default(),
+            Err(err @ MemoryError::Json(_)) => {
+                // Keep the unreadable history for diagnosis. Publish a valid
+                // failure now and leave the next request free to retry.
+                let snapshot = path(config, root);
+                let backup = snapshot.with_extension(format!("corrupt-{}", uuid::Uuid::new_v4()));
+                fs::rename(snapshot, backup)?;
+                Self {
+                    root: root.to_owned(),
+                    outcome: Outcome::Failed,
+                    error: Some("malformed mining status, previous snapshot preserved".into()),
+                    ..Self::default()
+                }
+                .save(config)?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         Ok(Self {
             root: root.to_owned(),
             failures: last.failures,
