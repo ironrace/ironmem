@@ -212,20 +212,41 @@ fn mine(
         pending.push((prepared, embeddings, change));
     }
 
-    missing.truncate(if scan.complete && !empty {
-        limits.max_removals
-    } else {
-        0
-    });
+    // Only eligible paths consume a slot in the bounded crash journal.
+    // Resume after a failed transaction or a long prefix of retained links.
+    let can_remove = |key: &str| {
+        scan.exclusions
+            .can_remove(root, Path::new(key), &scan.listed)
+    };
+    let mut removals = Vec::new();
+    if scan.complete && !empty {
+        if let Some(cursor) = result.removal_cursor.take() {
+            let next = missing.partition_point(|key| key <= &cursor);
+            missing.rotate_left(next);
+        }
+        for key in missing {
+            if removals.len() >= limits.max_removals {
+                break;
+            }
+            if start.elapsed() >= limits.max_time {
+                break;
+            }
+            if can_remove(&key) {
+                removals.push(key);
+            } else {
+                result.removal_cursor = Some(key);
+            }
+        }
+    }
     // Publish intent before the first transaction. Only clear it after
     // save_manifest succeeds. Failed transactions roll back, so only older
     // uncertainty survives a normal failure.
     let mut unresolved = result.unconfirmed.clone();
-    if !pending.is_empty() || !missing.is_empty() {
+    if !pending.is_empty() || !removals.is_empty() {
         result
             .unconfirmed
             .extend(pending.iter().map(|(file, _, _)| file.source_file.clone()));
-        result.unconfirmed.extend(missing.iter().cloned());
+        result.unconfirmed.extend(removals.iter().cloned());
         // Doctor reads this snapshot if the run is still going or was killed.
         let error = result.error.clone();
         result
@@ -280,15 +301,12 @@ fn mine(
         result.files_left -= 1;
         dirty = true;
     }
-    for key in missing {
+    for key in removals {
         if store_failed || (attempted && start.elapsed() >= limits.max_time) {
             break;
         }
-        // Keep deferred paths in files_left without walking the tree again.
-        if !scan
-            .exclusions
-            .can_remove(root, Path::new(&key), &scan.listed)
-        {
+        // A source may have reappeared while earlier transactions ran.
+        if !can_remove(&key) {
             continue;
         }
         attempted = true;
@@ -299,6 +317,7 @@ fn mine(
             result
                 .error
                 .get_or_insert_with(|| format!("removal failed for {key}"));
+            result.removal_cursor = Some(key);
             continue;
         }
         unresolved.remove(&key);
@@ -1404,6 +1423,56 @@ mod tests {
         let result = once(&app, &root);
         assert_eq!((result.files, result.outcome), (2, Outcome::Complete));
         assert_eq!(contents(&app), ["a", "src"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_links_do_not_consume_the_removal_budget() {
+        let (tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let linked = dir.join("aaa");
+        fs::create_dir(&linked).unwrap();
+        for name in ["aaa/a.md", "aaa/b.md", "gone.md", "keep.md", "last.md"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        assert_eq!(once(&app, &root).files, 5);
+        let outside = tmp.path().join("outside");
+        fs::rename(&linked, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        fs::remove_file(dir.join("gone.md")).unwrap();
+        fs::remove_file(dir.join("last.md")).unwrap();
+        let limits = Limits {
+            max_removals: 1,
+            ..Limits::default()
+        };
+        for left in [3, 2] {
+            let result = run(&app.db, &app.config, &root, &limits, &mut vectors).unwrap();
+            assert_eq!((result.removed, result.files_left), (1, left));
+        }
+        assert_eq!(contents(&app), ["aaa/a.md", "aaa/b.md", "keep.md"]);
+    }
+
+    #[test]
+    fn failed_removal_does_not_starve_later_paths() {
+        let (_tmp, app, root) = fixture();
+        let dir = root.as_path();
+        for name in ["blocked.md", "gone.md", "keep.md"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        assert_eq!(once(&app, &root).files, 3);
+        fs::remove_file(dir.join("blocked.md")).unwrap();
+        fs::remove_file(dir.join("gone.md")).unwrap();
+        app.db.with_connection(|conn| Ok(conn.execute_batch(
+            "CREATE TEMP TRIGGER block BEFORE DELETE ON drawers WHEN OLD.content = 'blocked.md' BEGIN SELECT RAISE(ABORT, 'test'); END;"
+        )?)).unwrap();
+        let limits = Limits {
+            max_removals: 1,
+            ..Limits::default()
+        };
+        let attempt = || run(&app.db, &app.config, &root, &limits, &mut vectors).unwrap();
+        assert_eq!(attempt().outcome, Outcome::Failed);
+        assert_eq!(attempt().removed, 1);
+        assert_eq!(contents(&app), ["blocked.md", "keep.md"]);
     }
 
     #[test]

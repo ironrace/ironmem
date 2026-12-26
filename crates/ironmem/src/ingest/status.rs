@@ -37,6 +37,9 @@ pub(crate) struct RunResult {
     pub oversized: Vec<(String, u64)>,
     pub given_up: Vec<String>,
     pub error: Option<String>,
+    /// Resume after this path so deferred removals cannot block later files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) removal_cursor: Option<String>,
     #[serde(default)]
     pub(super) failures: BTreeMap<String, Failure>,
     /// Sources whose database transaction might be newer than the manifest.
@@ -125,6 +128,7 @@ impl RunResult {
         Ok(Self {
             root: root.to_owned(),
             failures: last.failures,
+            removal_cursor: last.removal_cursor,
             unconfirmed: last.unconfirmed,
             intent_lost: last.intent_lost,
             ..Self::default()
