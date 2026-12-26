@@ -1840,9 +1840,10 @@ it is green).",
             issue = request.issue.number,
             pr = request.pr_number,
         ),
-        HoldDisposition::Blocked if hold==&MergeHold::MissingEvidence => format!(
+        HoldDisposition::Blocked if hold == &MergeHold::MissingEvidence => format!(
             "{still_open}The issue is labeled `{}`. Check the reviewer settings and review the current snapshot. If saved evidence is unreadable, restore the complete evidence history from a verified backup. A push or label change cannot repair missing records. Once resolved, requeue with `{}`.",
-            AgentLabel::Blocked.as_str(),AgentLabel::Ready.as_str()
+            AgentLabel::Blocked.as_str(),
+            AgentLabel::Ready.as_str()
         ),
         HoldDisposition::Blocked => format!(
             "{still_open}{labeled_subject} is labeled `{}` for a human. Autopilot will not merge \

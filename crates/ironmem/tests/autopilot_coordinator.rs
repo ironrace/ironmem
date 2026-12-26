@@ -1167,7 +1167,20 @@ fn enforce_reproduced_pass_arms_and_replays_after_fix() {
     let mut args = f.check().to_vec();
     args.extend(["--merge", "--remediate"]);
     args[1] = r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
-    let reply=json!({"verdict":"pass","risk_class":"documentation","reason":"approved","findings":[{"category":"correctness","location":"bad.md:1","expected":"one day","observed":"zero days","proposed_checks":["checks::smoke"],"reproduction_steps":["run smoke"]}]}).to_string();
+    let reply = json!({
+        "verdict": "pass",
+        "risk_class": "documentation",
+        "reason": "approved",
+        "findings": [{
+            "category": "correctness",
+            "location": "bad.md:1",
+            "expected": "one day",
+            "observed": "zero days",
+            "proposed_checks": ["checks::smoke"],
+            "reproduction_steps": ["run smoke"]
+        }]
+    })
+    .to_string();
     executable(
         &f.bin.join("muse"),
         &format!(
