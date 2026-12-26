@@ -5,9 +5,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
 use crate::ingest::{
-    candidate_from_bytes, candidate_walk, has_candidate_name, include_hidden_paths,
-    permission::MiningRoot, CandidateFile, MineManifest, MAX_FILE_BYTES,
+    candidate_from_bytes, has_candidate_name, include_hidden_paths, permission::MiningRoot,
+    should_skip_entry, CandidateFile, MineManifest, MAX_FILE_BYTES,
 };
 
 pub(crate) struct Limits {
@@ -70,16 +72,50 @@ fn scan_with_hidden(
     if !root.as_path().is_dir() || !root.contains_target(root.as_path()) {
         return result;
     }
-    let mut walker = candidate_walk(root.as_path(), hidden);
-    let mut clean = true;
-    for _ in 0..limits.max_entries {
-        if start.elapsed() >= limits.max_time {
-            break;
+    // Walk::next can consume arbitrarily many ignored entries. Advance one
+    // raw entry at a time and apply ignore rules only after charging it.
+    let mut visited = 1; // root
+    if visited >= limits.max_entries || start.elapsed() >= limits.max_time {
+        return result;
+    }
+    let (global, error) = if hidden {
+        (Gitignore::empty(), None)
+    } else {
+        Gitignore::global()
+    };
+    let mut clean = error.is_none();
+    let mut rules = Vec::new();
+    if !hidden {
+        for parent in root
+            .as_path()
+            .ancestors()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            if start.elapsed() >= limits.max_time {
+                return result;
+            }
+            rules.push(Rules::load(root, parent, hidden, &mut clean));
         }
-        let Some(entry) = walker.next() else {
-            result.complete = clean && start.elapsed() < limits.max_time;
+    }
+    let Ok(entries) = root.as_path().read_dir() else {
+        return result;
+    };
+    let mut stack = vec![entries];
+    rules.push(Rules::load(root, root.as_path(), hidden, &mut clean));
+    while visited < limits.max_entries && start.elapsed() < limits.max_time {
+        let Some(entries) = stack.last_mut() else {
+            result.complete = clean;
             break;
         };
+        let Some(entry) = entries.next() else {
+            stack.pop();
+            rules.pop();
+            continue;
+        };
+        visited += 1;
         if start.elapsed() >= limits.max_time {
             break;
         }
@@ -87,13 +123,23 @@ fn scan_with_hidden(
             clean = false;
             continue;
         };
-        if entry.error().is_some() {
+        let Ok(kind) = entry.file_type() else {
             clean = false;
-        }
-        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            continue;
+        };
+        let path = entry.path();
+        if should_skip_entry(&path) || ignored(&rules, &global, &path, kind.is_dir(), hidden) {
             continue;
         }
-        if result.inspect(root, entry.path(), manifest, now).is_err() {
+        if kind.is_dir() {
+            match path.read_dir() {
+                Ok(entries) => {
+                    rules.push(Rules::load(root, &path, hidden, &mut clean));
+                    stack.push(entries);
+                }
+                Err(_) => clean = false,
+            }
+        } else if result.inspect(root, &path, manifest, now).is_err() {
             clean = false;
         }
     }
@@ -103,6 +149,107 @@ fn scan_with_hidden(
             .then_with(|| a.path.cmp(&b.path))
     });
     result
+}
+
+// Match candidate_walk's standard_filters(!hidden), git_ignore(true) and
+// git_exclude(true). Within each rule type the closest directory wins.
+struct Rules {
+    repo: bool,
+    ignore: Gitignore,
+    git: Gitignore,
+    exclude: Gitignore,
+}
+
+impl Rules {
+    fn load(root: &MiningRoot, dir: &Path, hidden: bool, clean: &mut bool) -> Self {
+        let git = dir.join(".git");
+        let repo = git.exists() || dir.join(".jj").exists();
+        let outside = |path: &Path| path.starts_with(root.as_path()) && !root.contains_target(path);
+        let blocked_git = git.is_symlink() && outside(&git);
+        if blocked_git {
+            *clean = false;
+        }
+        let mut load = |path: PathBuf| {
+            if (path.is_symlink() || path.is_file()) && outside(&path) {
+                *clean = false;
+                return Gitignore::empty();
+            }
+            if !path.is_file() {
+                return Gitignore::empty();
+            }
+            let mut builder = GitignoreBuilder::new(dir);
+            if builder.add(path).is_some() {
+                *clean = false;
+            }
+            builder.build().unwrap_or_else(|_| {
+                *clean = false;
+                Gitignore::empty()
+            })
+        };
+        let ignore = if hidden {
+            Gitignore::empty()
+        } else {
+            load(dir.join(".ignore"))
+        };
+        let exclude = if blocked_git {
+            Gitignore::empty()
+        } else if git.is_file() {
+            worktree_exclude(&git)
+                .map(&mut load)
+                .unwrap_or_else(Gitignore::empty)
+        } else {
+            load(git.join("info/exclude"))
+        };
+        Self {
+            repo,
+            ignore,
+            git: load(dir.join(".gitignore")),
+            exclude,
+        }
+    }
+}
+
+// Linked worktrees keep info/exclude under the common Git directory.
+fn worktree_exclude(git: &Path) -> Option<PathBuf> {
+    fn line(path: &Path) -> Option<String> {
+        let mut text = String::new();
+        File::open(path)
+            .ok()?
+            .take(8192)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text.lines().next()?.to_owned())
+    }
+    let git_dir = git.parent()?.join(line(git)?.strip_prefix("gitdir: ")?);
+    let common = git_dir.join(line(&git_dir.join("commondir"))?);
+    Some(common.join("info/exclude"))
+}
+
+fn ignored(rules: &[Rules], global: &Gitignore, path: &Path, dir: bool, hidden: bool) -> bool {
+    for layer in rules.iter().rev() {
+        let matched = layer.ignore.matched(path, dir);
+        if !matched.is_none() {
+            return matched.is_ignore();
+        }
+    }
+    if let Some(repo) = rules.iter().rposition(|layer| layer.repo) {
+        for matcher in rules[repo..]
+            .iter()
+            .rev()
+            .map(|r| &r.git)
+            .chain(rules[repo..].iter().rev().map(|r| &r.exclude))
+            .chain(std::iter::once(global))
+        {
+            let matched = matcher.matched(path, dir);
+            if !matched.is_none() {
+                return matched.is_ignore();
+            }
+        }
+    }
+    !hidden
+        && path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 impl Scan {
@@ -250,6 +397,77 @@ mod tests {
         }
         fs::remove_dir_all(root.as_path()).unwrap();
         assert!(!run(Limits::default()).complete);
+    }
+
+    #[test]
+    fn ignored_entries_consume_the_walk_budget() {
+        let (_tmp, root) = fixture();
+        fs::write(root.as_path().join(".ignore"), "*.rs\n").unwrap();
+        for i in 0..8 {
+            fs::write(root.as_path().join(format!("{i}.rs")), "ignored").unwrap();
+        }
+        let run = |max_entries| {
+            scan_with_hidden(
+                &root,
+                &MineManifest::default(),
+                &Limits {
+                    max_entries,
+                    ..Limits::default()
+                },
+                false,
+            )
+        };
+        let whole = run(20);
+        assert!(whole.complete);
+        assert!(whole.listed.is_empty());
+        assert!(!run(4).complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outside_ignore_link_cannot_hide_workspace_files() {
+        let (tmp, root) = fixture();
+        let outside = tmp.path().join("rules");
+        fs::write(&outside, "*.rs\n").unwrap();
+        std::os::unix::fs::symlink(outside, root.as_path().join(".ignore")).unwrap();
+        fs::write(root.as_path().join("lib.rs"), "test").unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert_eq!(result.changed.len(), 1);
+        assert!(!result.complete);
+    }
+
+    #[test]
+    fn nested_ignore_rules_match_manual_walk() {
+        let (tmp, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir_all(dir.join(".git/info")).unwrap();
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(tmp.path().join(".ignore"), "parent.md\n").unwrap();
+        fs::write(dir.join(".git/info/exclude"), "/src/excluded.md\n").unwrap();
+        fs::write(dir.join(".gitignore"), "*.rs\n!.shown.md\n").unwrap();
+        fs::write(dir.join("src/.gitignore"), "!keep.rs\n").unwrap();
+        fs::write(dir.join(".ignore"), "!allow.rs\n").unwrap();
+        for path in [
+            "src/excluded.md",
+            "src/keep.rs",
+            "src/skip.rs",
+            "allow.rs",
+            "parent.md",
+            ".shown.md",
+        ] {
+            fs::write(dir.join(path), "contents").unwrap();
+        }
+        for hidden in [false, true] {
+            let expected: HashSet<_> = collect_candidate_files(dir, hidden)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.absolute_path.display().to_string())
+                .collect();
+            let result =
+                scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), hidden);
+            assert!(result.complete);
+            assert_eq!(result.listed, expected);
+        }
     }
 
     #[test]
