@@ -582,7 +582,7 @@ fn focused_rollover_replays_on_fixed_snapshot() {
     .unwrap();
     views.head = commit(dir);
     let gate: GateConfig = serde_json::from_value(serde_json::json!({
-        "repo":"org/repo", "state":"approved",
+        "repo":"Org/Repo", "state":"approved",
         "gate_commands":["cargo test --workspace"], "proposed_at":"now"
     }))
     .unwrap();
@@ -822,4 +822,26 @@ fn focused_verify_stamps_named_check_even_without_replay_artifact() {
     old.as_object_mut().unwrap().remove("check_digest");
     let legacy: focused::Verification = serde_json::from_value(old).unwrap();
     assert!(legacy.check_digest.is_none());
+}
+
+#[test]
+fn snapshot_repo_identity_is_ascii_case_canonical() {
+    let (tmp, mut views) = fixture();
+    let upper = Snapshot::resolve(
+        &mut views,
+        tmp.path(),
+        &IssueRef::new("Org/Repo", 1),
+        2,
+        Tier::Standard,
+    )
+    .unwrap();
+    let lower = Snapshot::resolve(
+        &mut views,
+        tmp.path(),
+        &IssueRef::new("org/repo", 1),
+        2,
+        Tier::Standard,
+    )
+    .unwrap();
+    assert_eq!(upper.key(), lower.key());
 }

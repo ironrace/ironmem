@@ -56,17 +56,22 @@ impl Selection {
 
     /// Retain preceding reasons even on escalation.
     pub fn reviewer_risk(&mut self, risk: RiskClass) {
-        let floor = match risk {
-            RiskClass::Security => Tier::Deep,
-            RiskClass::DependencyBump
-            | RiskClass::Logic
-            | RiskClass::Protocol
-            | RiskClass::PublicApi => Tier::Thorough,
-            RiskClass::Documentation | RiskClass::MechanicalRename | RiskClass::TestOnly => {
-                Tier::Standard
-            }
-        };
+        let floor = reviewer_risk_floor(risk);
         self.record(floor, &format!("reviewer: {risk:?}"), &[]);
+    }
+}
+
+/// Minimum tier implied by a reviewer classification.
+pub fn reviewer_risk_floor(risk: RiskClass) -> Tier {
+    match risk {
+        RiskClass::Security => Tier::Deep,
+        RiskClass::DependencyBump
+        | RiskClass::Logic
+        | RiskClass::Protocol
+        | RiskClass::PublicApi => Tier::Thorough,
+        RiskClass::Documentation | RiskClass::MechanicalRename | RiskClass::TestOnly => {
+            Tier::Standard
+        }
     }
 }
 

@@ -219,6 +219,7 @@ pub mod clear;
 pub mod codex_dispatch;
 pub mod dispatch;
 pub mod dispatch_state;
+pub mod evidence;
 pub mod focused;
 pub mod gate_config;
 pub mod gh;

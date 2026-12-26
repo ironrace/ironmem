@@ -154,15 +154,40 @@ fn digest(value: &impl Serialize) -> Result<String, MemoryError> {
 fn round_key(key: &SnapshotKey, round: u64) -> Result<String, MemoryError> {
     Ok(format!(
         "assessment:v1:round:{}",
-        digest(&(&key.repo, key.issue, key.pr, round))?
+        digest(&(key.repo.to_ascii_lowercase(), key.issue, key.pr, round))?
     ))
 }
 fn latest_key(repo: &str, issue: u64, pr: u64) -> Result<String, MemoryError> {
     Ok(format!(
         "assessment:v1:latest:{}",
-        digest(&(repo, issue, pr))?
+        digest(&(repo.to_ascii_lowercase(), issue, pr))?
     ))
 }
+// #460 briefly allowed mixed-case hashed streams. Do not silently start a
+// canonical stream when an older spelling has already stored a round.
+fn reject_legacy_stream(db: &Database, repo: &str, issue: u64, pr: u64) -> Result<(), MemoryError> {
+    db.with_connection(|conn| {
+        let mut stmt = conn.prepare("SELECT source_file, content FROM drawers WHERE wing = ?1 AND room = ?2 AND source_file LIKE 'logical:assessment:v1:round:%' AND superseded_by IS NULL AND CASE WHEN json_valid(content) THEN lower(json_extract(content, '$.key.repo')) = lower(?3) AND CAST(json_extract(content, '$.key.issue') AS TEXT) = ?4 AND CAST(json_extract(content, '$.key.pr') AS TEXT) = ?5 ELSE 0 END")?;
+        let mut rows = stmt.query(rusqlite::params![super::WING, super::ROOM, repo, issue.to_string(), pr.to_string()])?;
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            let a: Assessment = serde_json::from_str(&content)?;
+            if a.key.repo.eq_ignore_ascii_case(repo) && a.key.issue == issue && a.key.pr == pr {
+                let expected = format!("logical:{}", round_key(&a.key, a.round)?);
+                if source != expected { return Err(invalid("legacy noncanonical assessment stream requires migration")); }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn source_claim(source: &SourceIdentity) -> Result<String, MemoryError> {
+    let mut canonical = source.clone();
+    canonical.repo.make_ascii_lowercase();
+    Ok(format!("assessment:v1:source:{}", digest(&canonical)?))
+}
+
 fn get<T: DeserializeOwned>(db: &Database, key: &str) -> Result<Option<T>, MemoryError> {
     super::read_current(db, key)?
         .map(|d| serde_json::from_str(&d.content).map_err(Into::into))
@@ -230,6 +255,7 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
     let rk = round_key(&a.key, a.round)?;
     let lk = latest_key(&a.key.repo, a.key.issue, a.key.pr)?;
     db.with_immediate_transaction(|tx| {
+        reject_legacy_stream(db, &a.key.repo, a.key.issue, a.key.pr)?;
         if get::<Assessment>(db, &rk)?.is_some()
             || get::<u64>(db, &lk)?.is_some_and(|n| n >= a.round)
         {
@@ -249,14 +275,18 @@ pub fn latest(
     pr: u64,
 ) -> Result<Option<Assessment>, MemoryError> {
     db.with_transaction(|_| {
+        reject_legacy_stream(db, repo, issue, pr)?;
         let Some(round) = get::<u64>(db, &latest_key(repo, issue, pr)?)? else {
             return Ok(None);
         };
-        let rk = format!("assessment:v1:round:{}", digest(&(repo, issue, pr, round))?);
+        let rk = format!(
+            "assessment:v1:round:{}",
+            digest(&(repo.to_ascii_lowercase(), issue, pr, round))?
+        );
         let a: Assessment = get(db, &rk)?.ok_or_else(|| invalid("missing latest assessment"))?;
         if a.version != VERSION
             || a.round != round
-            || a.key.repo != repo
+            || !a.key.repo.eq_ignore_ascii_case(repo)
             || a.key.issue != issue
             || a.key.pr != pr
         {
@@ -276,13 +306,17 @@ pub fn by_round(
     round: u64,
 ) -> Result<Option<Assessment>, MemoryError> {
     db.with_transaction(|_| {
-        let rk = format!("assessment:v1:round:{}", digest(&(repo, issue, pr, round))?);
+        reject_legacy_stream(db, repo, issue, pr)?;
+        let rk = format!(
+            "assessment:v1:round:{}",
+            digest(&(repo.to_ascii_lowercase(), issue, pr, round))?
+        );
         let Some(a) = get::<Assessment>(db, &rk)? else {
             return Ok(None);
         };
         if a.version != VERSION
             || a.round != round
-            || a.key.repo != repo
+            || !a.key.repo.eq_ignore_ascii_case(repo)
             || a.key.issue != issue
             || a.key.pr != pr
         {
@@ -319,13 +353,13 @@ fn validate_evidence(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
             "assessment:v1:review:{}",
             digest(&(&a.key.repo, a.key.issue, a.key.pr, a.round, &e.request.role))?
         );
-        let claim = format!("assessment:v1:source:{}", digest(&e.source)?);
+        let claim = source_claim(&e.source)?;
         if !seen.insert(id)
             || *id != expected
             || !a.required_roles.contains(&e.request)
             || !e.request.valid()
             || e.key != a.key
-            || e.source.repo != a.key.repo
+            || !e.source.repo.eq_ignore_ascii_case(&a.key.repo)
             || e.source.pr != a.key.pr
             || e.source.commit != a.key.head
             || e.source.provider.is_empty()
@@ -391,7 +425,7 @@ pub fn record_review(
     e: &ReviewEvidence,
 ) -> Result<(), MemoryError> {
     if e.key != *key
-        || e.source.repo != key.repo
+        || !e.source.repo.eq_ignore_ascii_case(&key.repo)
         || e.source.pr != key.pr
         || e.source.commit != key.head
         || e.result.reviewed_sha != key.head
@@ -405,7 +439,7 @@ pub fn record_review(
         return Err(invalid("review evidence mismatch"));
     }
     let rk = round_key(key, round)?;
-    let source = format!("assessment:v1:source:{}", digest(&e.source)?);
+    let source = source_claim(&e.source)?;
     let evidence = format!(
         "assessment:v1:review:{}",
         digest(&(&key.repo, key.issue, key.pr, round, &e.request.role))?
@@ -520,43 +554,74 @@ pub fn settle(
     state: State,
     decision: String,
 ) -> Result<(), MemoryError> {
+    db.with_immediate_transaction(|tx| settle_tx(db, tx, supplied, state, decision))
+}
+
+pub(crate) fn settle_tx(
+    db: &Database,
+    tx: &rusqlite::Transaction<'_>,
+    supplied: &Assessment,
+    state: State,
+    decision: String,
+) -> Result<(), MemoryError> {
     if !matches!(state, State::Complete | State::Held) || decision.trim().is_empty() {
         return Err(invalid("invalid final decision"));
     }
     let rk = round_key(&supplied.key, supplied.round)?;
-    db.with_immediate_transaction(|tx| {
-        let mut a = load(db, &supplied.key, supplied.round)?;
-        if !mutable(&a) {
-            return Err(invalid("assessment already settled"));
-        }
-        if supplied.revision != a.revision {
-            return Err(invalid("assessment changed since it was observed"));
-        }
-        if state == State::Complete
-            && (a.reviews.len() != a.required_roles.len()
-                || a.checks.len() != a.required_checks.len()
-                || !a.missing_or_skipped.is_empty())
-        {
-            return Err(invalid("required evidence missing"));
-        }
-        if state == State::Complete {
-            for id in &a.checks {
-                let evidence: CheckEvidence =
-                    get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
-                if evidence.verification.key != a.key
-                    || matches!(
-                        evidence.verification.outcome,
-                        Outcome::Skipped | Outcome::Inconclusive
-                    )
-                {
-                    return Err(invalid("check was skipped or inconclusive"));
-                }
+    let mut a = load(db, &supplied.key, supplied.round)?;
+    if !mutable(&a) {
+        return Err(invalid("assessment already settled"));
+    }
+    if supplied.revision != a.revision {
+        return Err(invalid("assessment changed since it was observed"));
+    }
+    if state == State::Complete
+        && (a.reviews.len() != a.required_roles.len()
+            || a.checks.len() != a.required_checks.len()
+            || !a.missing_or_skipped.is_empty())
+    {
+        return Err(invalid("required evidence missing"));
+    }
+    if state == State::Complete {
+        for id in &a.checks {
+            let evidence: CheckEvidence =
+                get(db, id)?.ok_or_else(|| invalid("missing check evidence"))?;
+            if evidence.verification.key != a.key
+                || matches!(
+                    evidence.verification.outcome,
+                    Outcome::Skipped | Outcome::Inconclusive
+                )
+            {
+                return Err(invalid("check was skipped or inconclusive"));
             }
         }
-        a.state = state;
-        a.decision = Some(clean(&decision));
-        save(tx, &rk, &mut a)
-    })
+    }
+    a.state = state;
+    a.decision = Some(clean(&decision));
+    save(tx, &rk, &mut a)
+}
+
+pub(crate) fn settle_project_tx(
+    db: &Database,
+    tx: &rusqlite::Transaction<'_>,
+    supplied: &Assessment,
+    state: State,
+    decision: String,
+    record: Option<&super::review::ReviewRecord>,
+) -> Result<(), MemoryError> {
+    reject_legacy_stream(db, &supplied.key.repo, supplied.key.issue, supplied.key.pr)?;
+    if get::<u64>(
+        db,
+        &latest_key(&supplied.key.repo, supplied.key.issue, supplied.key.pr)?,
+    )? != Some(supplied.round)
+    {
+        return Err(invalid("assessment is no longer latest"));
+    }
+    settle_tx(db, tx, supplied, state, decision)?;
+    if let Some(record) = record {
+        super::review::record_review_tx(tx, record)?;
+    }
+    Ok(())
 }
 
 /// Record why work remains or is deferred without treating the round as judged.

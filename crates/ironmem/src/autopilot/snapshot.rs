@@ -202,7 +202,7 @@ impl Snapshot {
         }
         let selection = tier::select(&changes, &requirements, minimum);
         let key = SnapshotKey {
-            repo: issue.repo.clone(),
+            repo: issue.repo.to_ascii_lowercase(),
             issue: issue.number,
             pr,
             base_branch: meta.base_ref_name,
