@@ -713,16 +713,31 @@ pub(super) fn record_hosted(
         .filter(|_| result.judged())
         .ok_or_else(|| invalid("unjudged hosted review"))?;
     let rk = round_key(key, round)?;
-    db.with_immediate_transaction(|tx|{
-        let mut a=load(db,key,round)?;
-        if !mutable(&a) || a.active_batch.is_none() || a.hosted.is_some() || a.tier!=Tier::Standard
-            || !matches!(&a.required_roles[..],[role] if role.slot==Slot::Codex && role.model=="codex-github") {
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        if !mutable(&a)
+            || a.active_batch.is_none()
+            || a.hosted.is_some()
+            || a.tier != Tier::Standard
+            || !matches!(
+                &a.required_roles[..],
+                [role] if role.slot == Slot::Codex && role.model == "codex-github"
+            )
+        {
             return Err(invalid("unexpected hosted assessment"));
         }
-        a.active_batch=None;
-        a.hosted=Some(HostedReview{head:key.head.clone(),verdict,reason:hosted_reason(result.reason.as_deref().unwrap_or("Hosted Codex review"),key.pr,super::lineage::MAX_LINEAGE_FIELD_CHARS)});
-        a.missing_or_skipped=vec!["hosted Codex lacks independent risk classification".into()];
-        save(tx,&rk,&mut a)
+        a.active_batch = None;
+        a.hosted = Some(HostedReview {
+            head: key.head.clone(),
+            verdict,
+            reason: hosted_reason(
+                result.reason.as_deref().unwrap_or("Hosted Codex review"),
+                key.pr,
+                super::lineage::MAX_LINEAGE_FIELD_CHARS,
+            ),
+        });
+        a.missing_or_skipped = vec!["hosted Codex lacks independent risk classification".into()];
+        save(tx, &rk, &mut a)
     })
 }
 

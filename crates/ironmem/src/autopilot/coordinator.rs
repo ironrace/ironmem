@@ -597,7 +597,15 @@ pub(super) fn run(
             // Preserve its separate diagnostic, never synthesize a local vote.
             // An Opus escalation can leave just Codex pending at Deep.
             if a.tier == Tier::Deep || pending.len() != 1 {
-                assessment::mark_incomplete(db,key,a.round,vec!["Deep requires an independent structured reviewer alongside Opus; hosted Codex cannot supply one".into()])?;
+                assessment::mark_incomplete(
+                    db,
+                    key,
+                    a.round,
+                    vec![
+                        "Deep requires an independent structured reviewer alongside Opus; hosted Codex cannot supply one"
+                            .into(),
+                    ],
+                )?;
                 break;
             }
             match hosted_review(db, &a, limits, settings.review_timeout())? {

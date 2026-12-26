@@ -177,7 +177,7 @@ impl Snapshot {
                 Incomplete::Git(_) => Incomplete::Git(format!(
                     "Cannot copy the exact PR commits. In the approved checkout run `git fetch --no-tags REMOTE {base} {head}` with REMOTE set to the trusted repository remote, then retry."
                 )),
-                other=>other,
+                other => other,
             })?;
         let merge_base = git(source.path(), &["merge-base", "--all", &base, &head])?
             .trim()
@@ -277,7 +277,7 @@ impl Snapshot {
     /// with bounded reference excerpts for symbols visible in its hunks.
     /// Search committed blobs only, using fixed strings and no textconv.
     pub(super) fn references(&self, patch: &str) -> Result<String, Incomplete> {
-        let declaration=regex::Regex::new(r"^\s*(?:(?:pub(?:\(crate\))?|export|public|private|static|async|unsafe|const|open|internal|final)\s+)*(?:fn|func|def|function|fun|struct|enum|class|trait|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,99})\s*[({:<\[=]")
+        let declaration = regex::Regex::new(r"^\s*(?:(?:pub(?:\(crate\))?|export|public|private|static|async|unsafe|const|open|internal|final)\s+)*(?:fn|func|def|function|fun|struct|enum|class|trait|interface|type)\s+([A-Za-z_][A-Za-z0-9_]{2,99})\s*[({:<\[=]")
             .expect("static declaration pattern");
         let mut names = std::collections::BTreeSet::new();
         for line in patch
