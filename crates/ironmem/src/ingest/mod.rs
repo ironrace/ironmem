@@ -4,6 +4,8 @@
 pub(crate) mod bounded;
 pub mod lock;
 pub mod permission;
+#[allow(dead_code)] // Used by the worker and doctor.
+pub(crate) mod queue;
 #[allow(dead_code)] // The removal budget is consumed in Task 7.
 mod scan;
 #[allow(dead_code)] // Used by the worker and doctor.
