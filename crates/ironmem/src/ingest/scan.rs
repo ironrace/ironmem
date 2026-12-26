@@ -13,6 +13,7 @@ use crate::ingest::{
 };
 
 pub(crate) struct Limits {
+    pub mine_hidden: bool,
     pub max_entries: usize,
     pub max_files: usize,
     pub max_chunks: usize,
@@ -23,6 +24,7 @@ pub(crate) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            mine_hidden: include_hidden_paths(),
             max_entries: 50_000,
             max_files: 64,
             max_chunks: 128,
@@ -57,7 +59,7 @@ pub(super) struct Scan {
 }
 
 pub(super) fn scan(root: &MiningRoot, manifest: &MineManifest, limits: &Limits) -> Scan {
-    scan_with_hidden(root, manifest, limits, include_hidden_paths())
+    scan_with_hidden(root, manifest, limits, limits.mine_hidden)
 }
 
 fn scan_with_hidden(

@@ -47,7 +47,7 @@ pub(crate) fn request(
 
     let home = dirs::home_dir()
         .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
-    let Some(root) = checked_root(config, &home, path) else {
+    let Some(root) = checked_root(config, &home, path)? else {
         return Ok(());
     };
     let queue = Queue::for_store(&config.state_dir, &config.db_path);
@@ -79,7 +79,7 @@ pub(crate) fn request(
 /// Only call from the dedicated mine-worker command. Changes cwd and
 /// priority, and terminates the process even if SQLite or inference hangs.
 pub fn run() -> Result<(), MemoryError> {
-    if !matches!(hook_mining_from_env(), Ok(HookMining::Background)) {
+    if !cfg!(unix) || !matches!(hook_mining_from_env(), Ok(HookMining::Background)) {
         return Ok(());
     }
     thread::Builder::new().spawn(|| {
@@ -118,6 +118,8 @@ pub fn run() -> Result<(), MemoryError> {
     let interval = interval();
     let stamp = queue.last_write();
     let mut embedder = None;
+    let min_delay = Duration::from_millis(250);
+    let mut delay = min_delay;
     while let Some(owner) = lock {
         while queue.has_requests()? {
             match fs::metadata(&stamp) {
@@ -128,27 +130,51 @@ pub fn run() -> Result<(), MemoryError> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
-            for path in queue.batch()? {
-                let path = path?;
+            let mut retry = false;
+            for claim in queue.batch()? {
+                let claim = claim?;
+                let path = &claim.root;
+                let limits = Limits {
+                    mine_hidden: claim.mine_hidden,
+                    ..Limits::default()
+                };
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    mine(&config, &home, &path, &mut embedder)
+                    mine(&config, &home, path, &limits, &mut embedder)
                 }));
-                match result {
-                    Ok(Ok(true)) => queue.mark_write()?,
-                    Ok(Ok(false)) => {}
+                let finished = match result {
+                    Ok(Ok(Work::Finished { wrote })) => {
+                        if wrote {
+                            queue.mark_write()?;
+                        }
+                        true
+                    }
+                    Ok(Ok(Work::Retry)) => false,
                     Ok(Err(_)) => record(
                         &config,
-                        &path,
+                        path,
                         Outcome::Failed,
                         "could not open mining store",
                     ),
                     Err(_) => {
                         embedder = None;
-                        record(&config, &path, Outcome::Failed, "workspace mining panicked");
                         // The panic may have happened after a commit.
                         queue.mark_write()?;
+                        record(&config, path, Outcome::Failed, "workspace mining panicked")
                     }
+                };
+                if finished {
+                    claim.acknowledge()?;
+                } else {
+                    retry = true;
                 }
+            }
+            // Leave busy or unrecorded claims recoverable even if the
+            // watchdog ends the worker during this backoff.
+            if retry {
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_secs(5));
+            } else {
+                delay = min_delay;
             }
         }
         lock = owner.release_and_recheck(&queue)?;
@@ -156,20 +182,28 @@ pub fn run() -> Result<(), MemoryError> {
     Ok(())
 }
 
-/// Return whether this workspace changed the store, even on a later manifest error.
+enum Work {
+    Finished { wrote: bool },
+    Retry,
+}
+
 fn mine(
     config: &Config,
     home: &Path,
     path: &Path,
+    limits: &Limits,
     embedder: &mut Option<Embedder>,
-) -> Result<bool, MemoryError> {
-    let Some(root) = checked_root(config, home, path) else {
-        return Ok(false);
+) -> Result<Work, MemoryError> {
+    let root = match checked_root(config, home, path) {
+        Ok(Some(root)) => root,
+        Ok(None) => return Ok(Work::Finished { wrote: false }),
+        Err(_) => return Ok(Work::Retry),
     };
     let db = Database::open(&config.db_path)?;
     db.migrate()?;
     let before = db.with_connection(|conn| Ok(conn.total_changes()))?;
-    let run = bounded::run(&db, config, &root, &Limits::default(), &mut |chunks| {
+    let started = chrono::Utc::now();
+    let run = bounded::run(&db, config, &root, limits, &mut |chunks| {
         if embedder.is_none() {
             let model = load_embedder(config)
                 .map_err(|_| MemoryError::NotReady("could not load embedding model".into()))?;
@@ -181,28 +215,44 @@ fn mine(
             .embed_batch(chunks)
             .map_err(MemoryError::Embed)
     });
-    // bounded saves the detailed result under the root lock.
-    // Count commits even if saving the manifest then failed.
-    if run.is_err() {
-        tracing::warn!("Could not finish workspace mining");
+    match run {
+        Ok(result) if result.outcome == Outcome::Busy => return Ok(Work::Retry),
+        Err(_) => {
+            // bounded may have already recorded a detailed failure. Keep
+            // that snapshot, but retry if saving the failure itself failed.
+            tracing::warn!("Could not finish workspace mining");
+            if !matches!(status::load(config, root.as_path()), Ok(Some(snapshot))
+                if snapshot.time >= started && snapshot.outcome == Outcome::Failed)
+            {
+                return Ok(Work::Retry);
+            }
+        }
+        Ok(_) => {}
     }
-    db.with_connection(|conn| Ok(conn.total_changes() != before))
+    let wrote = db.with_connection(|conn| Ok(conn.total_changes() != before))?;
+    Ok(Work::Finished { wrote })
 }
 
-fn checked_root(config: &Config, home: &Path, path: &Path) -> Option<MiningRoot> {
+fn checked_root(
+    config: &Config,
+    home: &Path,
+    path: &Path,
+) -> Result<Option<MiningRoot>, MemoryError> {
     match MiningRoot::check(path, home, &config.state_dir) {
-        Ok(root) => Some(root),
+        Ok(root) => Ok(Some(root)),
         Err(error) => {
-            record(config, path, Outcome::Refused, &error.to_string());
-            None
+            status::record(config, path, Outcome::Refused, &error.to_string())?;
+            Ok(None)
         }
     }
 }
 
-fn record(config: &Config, path: &Path, outcome: Outcome, message: &str) {
+fn record(config: &Config, path: &Path, outcome: Outcome, message: &str) -> bool {
     if status::record(config, path, outcome, message).is_err() {
         tracing::warn!("Could not save workspace mining status");
+        return false;
     }
+    true
 }
 
 #[test]
@@ -219,7 +269,17 @@ fn worker_refusal_records_the_reason_before_opening_the_store() {
         embed_mode: EmbedMode::Noop,
     };
     fs::create_dir_all(&config.state_dir).unwrap();
-    assert!(!mine(&config, home.path(), home.path(), &mut None).unwrap());
+    assert!(matches!(
+        mine(
+            &config,
+            home.path(),
+            home.path(),
+            &Limits::default(),
+            &mut None
+        )
+        .unwrap(),
+        Work::Finished { wrote: false }
+    ));
     let status = status::load(&config, home.path()).unwrap().unwrap();
     assert_eq!(status.outcome, Outcome::Refused);
     let error = status.error.unwrap();

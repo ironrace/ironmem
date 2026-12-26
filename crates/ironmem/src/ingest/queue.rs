@@ -1,14 +1,54 @@
 //! One replaceable request per canonical workspace and one worker per store.
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::MemoryError;
 use crate::ingest::{permission::MiningRoot, root_key, status::store_key};
 
 pub(crate) struct Queue {
     dir: PathBuf,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Request {
+    root: PathBuf,
+    mine_hidden: bool,
+}
+
+impl Request {
+    fn decode(raw: &[u8]) -> Option<Self> {
+        // Legacy requests contain only the path. Never grant access to
+        // hidden files based on a different hook's worker environment.
+        serde_json::from_slice::<Self>(raw)
+            .ok()
+            .or_else(|| {
+                serde_json::from_slice::<PathBuf>(raw)
+                    .ok()
+                    .map(|root| Self {
+                        root,
+                        mine_hidden: false,
+                    })
+            })
+            .filter(|request| request.root.is_absolute())
+    }
+}
+
+/// Dropping without acknowledgement leaves the claim for the next batch.
+pub(super) struct Claim {
+    path: PathBuf,
+    pub root: PathBuf,
+    pub mine_hidden: bool,
+}
+
+impl Claim {
+    pub(super) fn acknowledge(self) -> io::Result<()> {
+        fs::remove_file(self.path)
+    }
 }
 
 impl Queue {
@@ -33,7 +73,10 @@ impl Queue {
 
     /// Publish before probing the lock so an exiting worker sees our request.
     pub(crate) fn request(&self, root: &MiningRoot) -> Result<(), MemoryError> {
-        let raw = serde_json::to_vec(root.as_path())?;
+        let raw = serde_json::to_vec(&Request {
+            root: root.as_path().to_owned(),
+            mine_hidden: super::include_hidden_paths(),
+        })?;
         fs::create_dir_all(&self.dir)?;
         let dest = self.dir.join(format!("{}.json", root_key(root.as_path())));
         let temp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
@@ -76,57 +119,66 @@ impl Queue {
         let mut pending = Vec::new();
         for path in self.requests()? {
             let path = path?;
-            let file = match File::open(&path) {
+            let mut file = match File::open(&path) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if let Ok(root) = serde_json::from_reader::<_, PathBuf>(&file) {
-                pending.push((root, file.metadata()?.modified()?));
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut raw)?;
+            if let Some(request) = Request::decode(&raw) {
+                pending.push((request.root, file.metadata()?.modified()?));
             }
         }
         Ok(pending)
     }
 
-    /// Only the worker holding the lock consumes requests. Rename before
-    /// reading so cleanup cannot unlink a concurrent replacement. A crash
-    /// during the read leaves a claim visible to the next worker.
+    /// Consume a request immediately in tests that stand in for a worker.
+    #[cfg(test)]
     pub(crate) fn take_next(&self) -> Result<Option<PathBuf>, MemoryError> {
-        self.batch()?.next().transpose()
+        let Some(claim) = self.batch()?.next().transpose()? else {
+            return Ok(None);
+        };
+        let root = claim.root.clone();
+        claim.acknowledge()?;
+        Ok(Some(root))
     }
 
-    /// Snapshot names after the cooldown. Each claim remains on disk until
-    /// its turn, and arrivals for an already claimed root wait one interval.
-    pub(crate) fn batch(
+    /// Snapshot names after the cooldown. When a retry and a newer request
+    /// coexist, the new request supersedes the retry exactly once per batch.
+    pub(super) fn batch(
         &self,
-    ) -> Result<impl Iterator<Item = Result<PathBuf, MemoryError>>, MemoryError> {
-        // A crash can leave both an older claim and its replacement.
-        let mut names = self.requests()?.collect::<io::Result<Vec<_>>>()?;
-        names.sort_unstable_by_key(|path| path.extension().is_some_and(|ext| ext == "claimed"));
+    ) -> Result<impl Iterator<Item = Result<Claim, MemoryError>>, MemoryError> {
+        let mut names = BTreeMap::new();
+        for path in self.requests()? {
+            let path = path?;
+            let claim = path.with_extension("claimed");
+            if path == claim {
+                names.entry(claim).or_insert(None);
+            } else {
+                names.insert(claim, Some(path));
+            }
+        }
         Ok(names
             .into_iter()
-            .filter_map(|path| Self::claim(path).transpose()))
+            .filter_map(|(claim, path)| Self::claim(claim, path).transpose()))
     }
 
-    fn claim(path: PathBuf) -> Result<Option<PathBuf>, MemoryError> {
-        let claim = path.with_extension("claimed");
-        if path != claim {
-            fs::rename(&path, &claim)?;
+    fn claim(claim: PathBuf, path: Option<PathBuf>) -> Result<Option<Claim>, MemoryError> {
+        if let Some(path) = path {
+            fs::rename(path, &claim)?;
         }
-        // If both extensions existed on restart the new request supersedes
-        // the old one. Its claim may already have been consumed.
-        let raw = match fs::read(&claim) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        fs::remove_file(&claim)?;
-        match serde_json::from_slice::<PathBuf>(&raw) {
-            Ok(root) if root.is_absolute() => Ok(Some(root)),
-            _ => {
-                tracing::warn!(path = %path.display(), "Discarding malformed mining request");
-                Ok(None)
-            }
+        let raw = fs::read(&claim)?;
+        if let Some(request) = Request::decode(&raw) {
+            Ok(Some(Claim {
+                path: claim,
+                root: request.root,
+                mine_hidden: request.mine_hidden,
+            }))
+        } else {
+            fs::remove_file(&claim)?;
+            tracing::warn!(path = %claim.display(), "Discarding malformed mining request");
+            Ok(None)
         }
     }
 
@@ -204,6 +256,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_claim_stays_visible_and_recoverable() {
+        let (_tmp, queue, root) = fixture();
+        queue.request(&root).unwrap();
+        let lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        drop(queue.batch().unwrap().next().unwrap().unwrap());
+        drop(lock);
+        let pending = queue.pending().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, root.as_path());
+        let _replacement = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        assert_eq!(queue.take_next().unwrap().as_deref(), Some(root.as_path()));
+        assert!(queue.pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacement_supersedes_interrupted_claim_only_once() {
+        let (_tmp, queue, root) = fixture();
+        let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        queue.request(&root).unwrap();
+        let old = queue.batch().unwrap().next().unwrap().unwrap();
+        let replacement = Request {
+            root: root.as_path().to_owned(),
+            mine_hidden: !old.mine_hidden,
+        };
+        fs::write(
+            old.path.with_extension("json"),
+            serde_json::to_vec(&replacement).unwrap(),
+        )
+        .unwrap();
+        drop(old);
+        let mut batch = queue.batch().unwrap();
+        let current = batch.next().unwrap().unwrap();
+        assert_eq!(current.mine_hidden, replacement.mine_hidden);
+        assert!(batch.next().is_none());
+        current.acknowledge().unwrap();
+        assert!(!queue.has_requests().unwrap());
+    }
+
+    #[test]
     fn private_requests_coalesce_again_during_a_run() {
         let (_tmp, queue, root) = fixture();
         assert!(!queue.worker_running().unwrap());
@@ -239,8 +330,10 @@ mod tests {
         let _lock = WorkerLock::try_acquire(&queue).unwrap().unwrap();
         let mut batch = queue.batch().unwrap();
         assert!(queue.has_requests().unwrap());
-        assert_eq!(batch.next().unwrap().unwrap(), root.as_path());
+        let claim = batch.next().unwrap().unwrap();
+        assert_eq!(claim.root, root.as_path());
         queue.request(&root).unwrap();
+        claim.acknowledge().unwrap();
         assert!(batch.next().is_none());
         assert!(queue.has_requests().unwrap());
     }
