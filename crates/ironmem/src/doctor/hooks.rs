@@ -294,6 +294,7 @@ fn plugin_command(hook: &PluginHook) -> HookCommand {
 #[derive(Debug, Clone, Copy)]
 struct Context<'a> {
     env: ModeEnv<'a>,
+    mining: ModeEnv<'a>,
     /// The home directory a `~/` program path expands to.
     home: &'a Path,
     /// The checks run on the plugin path, where Claude Code sets
@@ -306,13 +307,21 @@ struct Context<'a> {
 
 impl<'a> Context<'a> {
     fn new(
-        settings: Option<&'a str>,
+        settings: &'a SettingsEnv,
         process: Option<&'a str>,
+        process_mining: Option<&'a str>,
         home: &'a Path,
         plugin: bool,
     ) -> Self {
         Self {
-            env: ModeEnv { settings, process },
+            env: ModeEnv {
+                settings: settings.mode.as_deref(),
+                process,
+            },
+            mining: ModeEnv {
+                settings: settings.mining.as_deref(),
+                process: process_mining,
+            },
             home,
             plugin,
         }
@@ -363,6 +372,7 @@ enum HookWiring {
 /// What settings.json's `env` says about `IRONMEM_MCP_MODE`.
 #[derive(Debug, Default)]
 struct SettingsEnv {
+    mining: Option<String>,
     /// `env.IRONMEM_MCP_MODE`, when it is a string.
     mode: Option<String>,
     /// `env.IRONMEM_MCP_MODE` is there but is not a string; doctor then
@@ -374,6 +384,10 @@ impl SettingsEnv {
     fn of(doc: &Value) -> Self {
         let value = doc.pointer("/env/IRONMEM_MCP_MODE");
         Self {
+            mining: doc
+                .pointer("/env/IRONMEM_HOOK_MINING")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             mode: value.and_then(Value::as_str).map(str::to_owned),
             not_string: value.is_some_and(|v| !v.is_string()),
         }
@@ -382,11 +396,12 @@ impl SettingsEnv {
 
 /// Build the `hooks` and `hook_mining` checks for Claude Code: exactly those
 /// two keys, in that order, so doctor's key set is stable.
-/// `process_env_mode` is doctor's own `IRONMEM_MCP_MODE`, passed in so tests
+/// Doctor's mode and mining permission are passed in so tests
 /// don't mutate the process environment.
-pub(super) fn claude_hook_checks(
+pub(super) fn claude_hook_checks_with_env(
     home: Option<&Path>,
     process_env_mode: Option<&str>,
+    process_mining: Option<&str>,
 ) -> [Check; 2] {
     let Some(home) = home else {
         return skipped(
@@ -470,7 +485,7 @@ pub(super) fn claude_hook_checks(
                 .iter()
                 .map(|hook| (hook, vec![plugin_command(hook)]))
                 .collect();
-            let ctx = Context::new(env.mode.as_deref(), process_env_mode, home, true);
+            let ctx = Context::new(&env, process_env_mode, process_mining, home, true);
             // A hand-wired copy runs as well as the plugin's, so it can start,
             // recall and mine in the plugin copy's place.
             let candidates: WiredHooks = wired
@@ -499,7 +514,7 @@ pub(super) fn claude_hook_checks(
             mentioned,
             env,
         } => {
-            let ctx = Context::new(env.mode.as_deref(), process_env_mode, home, false);
+            let ctx = Context::new(&env, process_env_mode, process_mining, home, false);
             let wired: WiredHooks = hooks
                 .iter()
                 .filter_map(|(hook, commands)| Some((*hook, commands.clone()?)))
@@ -529,9 +544,9 @@ pub(super) fn claude_hook_checks(
     }
 }
 
-/// True when the run's mode lets the hook mine: the hook's own gate.
+/// True for synchronous mining. Background permission alone proves no work ran.
 fn can_mine(run: &RunMode) -> bool {
-    run.mode.as_ref().is_ok_and(|mode| mode.allows_writes())
+    run.mining == Some(crate::ingest::permission::HookMining::InHook)
 }
 
 /// True when some plugin miner mines only through a hand-wired copy: the
@@ -796,9 +811,10 @@ fn hook_command(hook: &Value) -> Option<HookCommand> {
 fn runs(hook: &PluginHook, commands: &[HookCommand], ctx: Context<'_>) -> Vec<RunMode> {
     commands
         .iter()
-        .flat_map(|c| c.hook_modes(hook.name, ctx.env))
+        .flat_map(|c| c.hook_runs(hook.name, ctx.env, ctx.mining))
         .map(|mut run| {
             if let Some((word, problem)) = launch_problem(&run.program, ctx) {
+                run.mining = None;
                 run.mode = Err(ModeError::NoProgram(word, problem));
             }
             run
@@ -1477,6 +1493,54 @@ fn read_only_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claude_hook_checks(home: Option<&Path>, mode: Option<&str>) -> [Check; 2] {
+        claude_hook_checks_with_env(home, mode, None)
+    }
+
+    #[test]
+    fn mining_permission_follows_each_invocation_and_the_effective_mode() {
+        use crate::ingest::permission::HookMining::{Background, InHook, Off};
+
+        let home = tempfile::tempdir().unwrap();
+        let settings = SettingsEnv::of(&serde_json::json!({"env":{"IRONMEM_HOOK_MINING":"no"}}));
+        let ctx = Context::new(&settings, None, Some("1"), home.path(), false);
+        let stop = PLUGIN_HOOKS.iter().find(|h| h.name == "stop").unwrap();
+        let command = HookCommand::Shell(
+            "ironmem hook stop; export IRONMEM_HOOK_MINING=Yes; bash -c 'ironmem hook stop'; \
+             IRONMEM_HOOK_MINING=$M ironmem hook stop; IRONMEM_MCP_MODE=read-only ironmem hook stop; \
+             IRONMEM_MCP_MODE=restricted ironmem hook stop; IRONMEM_MCP_MODE=$M ironmem hook stop; \
+             IRONMEM_MCP_MODE=trusted IRONMEM_HOOK_MINING=$M ironmem hook stop; \
+             unset IRONMEM_HOOK_MINING; ironmem hook stop".into(),
+        );
+        assert_eq!(
+            runs(stop, &[command], ctx)
+                .iter()
+                .map(|r| r.mining)
+                .collect::<Vec<_>>(),
+            [
+                Some(Off),
+                Some(Background),
+                None,
+                Some(Off),
+                Some(Off),
+                None,
+                Some(InHook),
+                Some(Off)
+            ]
+        );
+        let empty = SettingsEnv::of(&serde_json::json!({}));
+        let inherited = Context::new(&empty, None, Some(" TRUE "), home.path(), false);
+        let bare = HookCommand::Shell("ironmem hook stop".into());
+        assert_eq!(runs(stop, &[bare], inherited)[0].mining, Some(Background));
+        let exec = HookCommand::Exec {
+            program: "env".into(),
+            args: ["IRONMEM_HOOK_MINING=1", "ironmem", "hook", "stop"]
+                .map(String::from)
+                .into(),
+        };
+        assert_eq!(runs(stop, &[exec], ctx)[0].mining, Some(Background));
+    }
 
     /// Create an executable file at `path`, with its parent directories.
     fn make_executable(path: &Path) {
@@ -3279,6 +3343,7 @@ mod tests {
             );
             let home = tempfile::tempdir().unwrap();
             let settings = Context {
+                mining: ModeEnv::default(),
                 env: ModeEnv {
                     settings: Some("$M"),
                     process: None,
@@ -3294,6 +3359,7 @@ mod tests {
             // A defensive case: the CLI's `Config::load` rejects this value
             // in doctor's own environment before doctor runs.
             let shell = Context {
+                mining: ModeEnv::default(),
                 env: ModeEnv {
                     settings: None,
                     process: Some("$(cat /m)"),
