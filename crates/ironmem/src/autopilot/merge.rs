@@ -2002,12 +2002,15 @@ pub(super) fn reconcile_deep(
     request: &MergeRequest,
     green: &str,
 ) -> Result<Option<(MergeExecution, String, bool)>, MemoryError> {
-    let Some(previous) = last_record_for_pr(db, request.issue, request.pr_number, false)? else {
+    // A standalone merge can observe the human landing without asserting
+    // --gate-green. Its AlreadyMerged record describes the label attempt,
+    // not the head that was watched. Keep the original hold for retries.
+    let Some(previous) = records_for_pr(db, request.issue, request.pr_number, false)?
+        .rfind(|record| !matches!(record.outcome, MergeOutcome::AlreadyMerged { .. }))
+    else {
         return Ok(None);
     };
-    if previous.outcome.hold().is_none()
-        && !matches!(previous.outcome, MergeOutcome::AlreadyMerged { .. })
-    {
+    if previous.outcome.hold().is_none() {
         return Ok(None);
     }
     let pr = gh::pr_snapshot(gh, &request.issue.repo, request.pr_number)?;
@@ -2029,9 +2032,7 @@ pub(super) fn reconcile_deep(
         return Ok(None);
     }
     let head_sha = pr.head_ref_oid.clone();
-    let gate_green = green == head_sha
-        && previous.head_sha.as_ref() == Some(&head_sha)
-        && (previous.gate_green || !matches!(previous.outcome, MergeOutcome::AlreadyMerged { .. }));
+    let gate_green = green == head_sha && previous.head_sha.as_ref() == Some(&head_sha);
     let confirmed = MergeRequest {
         gate_green,
         ..*request
@@ -2253,6 +2254,15 @@ fn last_record_for_pr(
     pr_number: u64,
     dry_run: bool,
 ) -> Result<Option<RecordedMergeSummary>, MemoryError> {
+    Ok(records_for_pr(db, issue, pr_number, dry_run)?.next_back())
+}
+
+fn records_for_pr(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    dry_run: bool,
+) -> Result<impl DoubleEndedIterator<Item = RecordedMergeSummary>, MemoryError> {
     let records = merges_for_issue(db, issue)?;
     // Filtered on the issue for the reason `says_the_same_as` compares it:
     // `repo_slug` collapses `owner/repo` and `owner-repo` onto one lineage
@@ -2265,7 +2275,7 @@ fn last_record_for_pr(
     // exact match would miss this issue's own records whenever the caller
     // spelled the repo differently.
     let canonical = issue.canonical();
-    Ok(records.into_iter().rfind(|r| {
+    Ok(records.into_iter().filter(move |r| {
         r.issue.eq_ignore_ascii_case(&canonical) && r.pr_number == pr_number && r.dry_run == dry_run
     }))
 }

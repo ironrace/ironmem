@@ -973,6 +973,55 @@ fn enforce_deep_waits_for_human_even_with_approval() {
 }
 
 #[test]
+fn enforce_deep_standalone_landing_retry_uses_watched_head() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let view = f.bin.join("view");
+    fs::write(
+        &view,
+        fs::read_to_string(&view).unwrap().replace("OPEN", "MERGED"),
+    )
+    .unwrap();
+    fs::write(f.bin.join("fail-clear"), "").unwrap();
+    // The standalone caller has no --gate-green assertion.
+    let output = ironmem()
+        .args([
+            "autopilot",
+            "merge",
+            REPO,
+            "17",
+            "--pr",
+            "42",
+            "--json",
+            "--path",
+        ])
+        .arg(&f.repo)
+        .arg("--db")
+        .arg(&f.db)
+        .env("PATH", isolated_path(&f.bin))
+        .env("FIX", &f.bin)
+        .output()
+        .unwrap();
+    let first: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(first["outcome"], "already_merged");
+    assert!(first["label_error"]
+        .as_str()
+        .unwrap()
+        .contains("label clear failed"));
+    let tree = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    assert!(tree.is_dir());
+    let retry = f.full(true, &args);
+    assert_eq!(retry["merge"]["outcome"], "already_merged");
+    assert!(retry["merge"]["label_error"].is_null());
+    assert!(!f.bin.join("blocked").exists());
+    assert!(!retry["cleanup"].is_null(), "{retry}");
+    assert!(!tree.exists());
+}
+
+#[test]
 fn enforce_deep_label_clear_retries_only_for_confirmed_landing() {
     let f = Fixture::new("billing.rs");
     let mut args = f.check().to_vec();
