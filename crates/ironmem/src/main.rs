@@ -41,6 +41,8 @@ enum Commands {
     Init,
     /// Download the embedding model
     Setup,
+    #[command(hide = true)]
+    MineWorker,
     /// Mine files into memory
     Mine {
         /// Directory to mine
@@ -1877,6 +1879,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
             eprintln!("Model ready at {}.", cfg.model_dir.display());
             Ok(())
         }
+        Commands::MineWorker => ingest::worker::run(),
         Commands::Mine { path } => {
             let cfg = config::Config::load(None)?;
             let app = mcp::app::App::new(cfg)?;

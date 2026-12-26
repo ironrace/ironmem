@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::config::McpAccessMode;
+use crate::config::{Config, McpAccessMode};
+use crate::ingest::permission::HookMining;
 
 use super::hook_command::{
     best_result, source_label, HookCommand, ModeEnv, ModeError, ModeSource, Program,
@@ -203,8 +204,8 @@ fn read_only_hint(events: &[&str], fix: ReadOnlyFix) -> String {
         ),
     };
     format!(
-        "expected outside a plugin install: MCP writes and prompt recall still work. A cheaper \
-         way to mine without the plugin is tracked in #418. To mine now, {fix}; each run then \
+        "expected outside a plugin install: MCP writes and prompt recall still work. For background mining, run \
+         scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; each run then \
          loads the embedding model and rebuilds the vector index"
     )
 }
@@ -268,7 +269,7 @@ const SETTINGS_SIZE_CAP: u64 = 8 << 20;
 /// (C0, DEL, C1) in its `escape_default` form, so a path or mode holding a
 /// newline or an escape sequence cannot break or restyle doctor's lines.
 /// Other text is unchanged.
-fn shown(text: &str) -> String {
+pub(super) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
@@ -294,6 +295,7 @@ fn plugin_command(hook: &PluginHook) -> HookCommand {
 #[derive(Debug, Clone, Copy)]
 struct Context<'a> {
     env: ModeEnv<'a>,
+    mining: ModeEnv<'a>,
     /// The home directory a `~/` program path expands to.
     home: &'a Path,
     /// The checks run on the plugin path, where Claude Code sets
@@ -306,13 +308,21 @@ struct Context<'a> {
 
 impl<'a> Context<'a> {
     fn new(
-        settings: Option<&'a str>,
+        settings: &'a SettingsEnv,
         process: Option<&'a str>,
+        process_mining: Option<&'a str>,
         home: &'a Path,
         plugin: bool,
     ) -> Self {
         Self {
-            env: ModeEnv { settings, process },
+            env: ModeEnv {
+                settings: settings.mode.as_deref(),
+                process,
+            },
+            mining: ModeEnv {
+                settings: settings.mining.as_deref(),
+                process: process_mining,
+            },
             home,
             plugin,
         }
@@ -363,6 +373,7 @@ enum HookWiring {
 /// What settings.json's `env` says about `IRONMEM_MCP_MODE`.
 #[derive(Debug, Default)]
 struct SettingsEnv {
+    mining: Option<String>,
     /// `env.IRONMEM_MCP_MODE`, when it is a string.
     mode: Option<String>,
     /// `env.IRONMEM_MCP_MODE` is there but is not a string; doctor then
@@ -374,6 +385,10 @@ impl SettingsEnv {
     fn of(doc: &Value) -> Self {
         let value = doc.pointer("/env/IRONMEM_MCP_MODE");
         Self {
+            mining: doc
+                .pointer("/env/IRONMEM_HOOK_MINING")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             mode: value.and_then(Value::as_str).map(str::to_owned),
             not_string: value.is_some_and(|v| !v.is_string()),
         }
@@ -382,11 +397,13 @@ impl SettingsEnv {
 
 /// Build the `hooks` and `hook_mining` checks for Claude Code: exactly those
 /// two keys, in that order, so doctor's key set is stable.
-/// `process_env_mode` is doctor's own `IRONMEM_MCP_MODE`, passed in so tests
+/// Doctor's mode and mining permission are passed in so tests
 /// don't mutate the process environment.
-pub(super) fn claude_hook_checks(
+pub(super) fn claude_hook_checks_with_env(
+    cfg: &Config,
     home: Option<&Path>,
     process_env_mode: Option<&str>,
+    process_mining: Option<&str>,
 ) -> [Check; 2] {
     let Some(home) = home else {
         return skipped(
@@ -470,7 +487,7 @@ pub(super) fn claude_hook_checks(
                 .iter()
                 .map(|hook| (hook, vec![plugin_command(hook)]))
                 .collect();
-            let ctx = Context::new(env.mode.as_deref(), process_env_mode, home, true);
+            let ctx = Context::new(&env, process_env_mode, process_mining, home, true);
             // A hand-wired copy runs as well as the plugin's, so it can start,
             // recall and mine in the plugin copy's place.
             let candidates: WiredHooks = wired
@@ -485,7 +502,7 @@ pub(super) fn claude_hook_checks(
             // A `Maybe` here needs a dynamic hand-wired copy (the plugin's copy
             // never has one), which `split_hand_wired` already reports.
             let (failures, _) = startup_failures(&candidates, ctx);
-            let mut mining = mining_check(&candidates, ctx, Some(&hand_wired));
+            let mut mining = mining_check(cfg, &candidates, ctx, Some(&hand_wired));
             if mined_only_by_hand_wired(&wired, &candidates, ctx) {
                 add_hint(&mut mining, PLUGIN_OVERRIDE_HINT);
             }
@@ -499,7 +516,7 @@ pub(super) fn claude_hook_checks(
             mentioned,
             env,
         } => {
-            let ctx = Context::new(env.mode.as_deref(), process_env_mode, home, false);
+            let ctx = Context::new(&env, process_env_mode, process_mining, home, false);
             let wired: WiredHooks = hooks
                 .iter()
                 .filter_map(|(hook, commands)| Some((*hook, commands.clone()?)))
@@ -519,7 +536,7 @@ pub(super) fn claude_hook_checks(
                 &may_fail,
                 trusted_env,
             );
-            let mut mining = mining_check(&wired, ctx, None);
+            let mut mining = mining_check(cfg, &wired, ctx, None);
             if env.not_string {
                 add_hint(&mut hooks_line, ENV_NOT_STRING_HINT);
                 add_hint(&mut mining, ENV_NOT_STRING_HINT);
@@ -529,9 +546,9 @@ pub(super) fn claude_hook_checks(
     }
 }
 
-/// True when the run's mode lets the hook mine: the hook's own gate.
+/// True for synchronous mining. Background permission alone proves no work ran.
 fn can_mine(run: &RunMode) -> bool {
-    run.mode.as_ref().is_ok_and(|mode| mode.allows_writes())
+    run.mining == Some(crate::ingest::permission::HookMining::InHook)
 }
 
 /// True when some plugin miner mines only through a hand-wired copy: the
@@ -796,9 +813,10 @@ fn hook_command(hook: &Value) -> Option<HookCommand> {
 fn runs(hook: &PluginHook, commands: &[HookCommand], ctx: Context<'_>) -> Vec<RunMode> {
     commands
         .iter()
-        .flat_map(|c| c.hook_modes(hook.name, ctx.env))
+        .flat_map(|c| c.hook_runs(hook.name, ctx.env, ctx.mining))
         .map(|mut run| {
             if let Some((word, problem)) = launch_problem(&run.program, ctx) {
+                run.mining = None;
                 run.mode = Err(ModeError::NoProgram(word, problem));
             }
             run
@@ -1217,6 +1235,8 @@ enum NoMineCause {
     NoProgram(&'static str),
     /// The mode is built by the shell, so doctor can't judge it.
     Dynamic,
+    /// A shell expression determines background permission with no mode set.
+    DynamicMining,
     /// A plugin hook whose wrapper default is overridden by settings.json
     /// `env` or the shell.
     PluginOverride,
@@ -1267,6 +1287,7 @@ impl NoMineCause {
             Self::Invalid => INVALID_MODE_HINT.to_owned(),
             Self::NoProgram(hint) => (*hint).to_owned(),
             Self::Dynamic => DYNAMIC_MODE_HINT.to_owned(),
+            Self::DynamicMining => "set IRONMEM_HOOK_MINING to a literal 1 or 0 in the hook command so doctor can check it".to_owned(),
             Self::PluginOverride => PLUGIN_OVERRIDE_HINT.to_owned(),
             Self::Inline(raw) => {
                 let sets = if events.len() == 1 {
@@ -1348,7 +1369,12 @@ fn mining_headline(mined: &[&str], not_mined: &[&str], unknown: &[&str]) -> Stri
 /// with [`HINT_JOINER`]. `hand_wired` is `Some` on the plugin path, where
 /// the miners are the plugin's hooks plus those hand-wired copies; a miner
 /// that mines only through the plugin's copy gets [`PLUGIN_HEDGE`].
-fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredHooks>) -> Check {
+fn mining_check(
+    cfg: &Config,
+    wired: &WiredHooks,
+    ctx: Context<'_>,
+    hand_wired: Option<&WiredHooks>,
+) -> Check {
     let plugin = hand_wired.is_some();
     // True when the hand-wired copies of `hook` mine without the plugin's.
     let hand_wired_mines = |hook: &PluginHook| {
@@ -1364,9 +1390,25 @@ fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredH
     let (mut mined, mut not_mined, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
     let mut lines = Vec::new();
     let mut causes: Vec<CauseGroup> = Vec::new();
+    let mut background = Vec::new();
     for (hook, commands) in miners {
         let event = hook.event;
-        let run = event_mode(hook, commands, ctx);
+        let candidates = runs(hook, commands, ctx);
+        // best_result ranks access modes, which tie for bare and opted-in
+        // commands. A trusted run still takes precedence for this event.
+        let worker = !plugin
+            && candidates
+                .iter()
+                .any(|r| r.mining == Some(HookMining::Background));
+        let dynamic_mining = !plugin
+            && candidates
+                .iter()
+                .any(|r| r.mode.is_ok() && r.mining.is_none());
+        let run = best_result(candidates);
+        if worker && !can_mine(&run) {
+            background.push(event);
+            continue;
+        }
         let label = source_label(run.source);
         let mines = can_mine(&run);
         lines.push(match run.mode {
@@ -1386,6 +1428,11 @@ fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredH
                 } else {
                     format!("{event}: {} ({label}) -> mined{hedge}", mode.as_str())
                 }
+            }
+            Ok(_) if dynamic_mining => {
+                unknown.push(event);
+                add_cause(&mut causes, NoMineCause::DynamicMining, event);
+                format!("{event}: IRONMEM_HOOK_MINING cannot be determined statically")
             }
             Ok(mode) => {
                 not_mined.push(event);
@@ -1427,6 +1474,17 @@ fn mining_check(wired: &WiredHooks, ctx: Context<'_>, hand_wired: Option<&WiredH
                 )
             }
         });
+    }
+    if !background.is_empty() {
+        let mut check = super::mining_status::check(cfg, &background);
+        if !lines.is_empty() {
+            check.summary.push_str(&format!("; {}", lines.join("; ")));
+        }
+        for group in causes {
+            check.status = CheckStatus::Warn;
+            add_hint(&mut check, &group.cause.hint(&group.events));
+        }
+        return check;
     }
     let summary = format!(
         "{} — {}",
@@ -1477,6 +1535,55 @@ fn read_only_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claude_hook_checks(home: Option<&Path>, mode: Option<&str>) -> [Check; 2] {
+        let cfg = super::super::tests::test_doctor_config(home.unwrap_or(Path::new("")));
+        claude_hook_checks_with_env(&cfg, home, mode, None)
+    }
+
+    #[test]
+    fn mining_permission_follows_each_invocation_and_the_effective_mode() {
+        use crate::ingest::permission::HookMining::{Background, InHook, Off};
+
+        let home = tempfile::tempdir().unwrap();
+        let settings = SettingsEnv::of(&serde_json::json!({"env":{"IRONMEM_HOOK_MINING":"no"}}));
+        let ctx = Context::new(&settings, None, Some("1"), home.path(), false);
+        let stop = PLUGIN_HOOKS.iter().find(|h| h.name == "stop").unwrap();
+        let command = HookCommand::Shell(
+            "ironmem hook stop; export IRONMEM_HOOK_MINING=Yes; bash -c 'ironmem hook stop'; \
+             IRONMEM_HOOK_MINING=$M ironmem hook stop; IRONMEM_MCP_MODE=read-only ironmem hook stop; \
+             IRONMEM_MCP_MODE=restricted ironmem hook stop; IRONMEM_MCP_MODE=$M ironmem hook stop; \
+             IRONMEM_MCP_MODE=trusted IRONMEM_HOOK_MINING=$M ironmem hook stop; \
+             unset IRONMEM_HOOK_MINING; ironmem hook stop".into(),
+        );
+        assert_eq!(
+            runs(stop, &[command], ctx)
+                .iter()
+                .map(|r| r.mining)
+                .collect::<Vec<_>>(),
+            [
+                Some(Off),
+                Some(Background),
+                None,
+                Some(Off),
+                Some(Off),
+                None,
+                Some(InHook),
+                Some(Off)
+            ]
+        );
+        let empty = SettingsEnv::of(&serde_json::json!({}));
+        let inherited = Context::new(&empty, None, Some(" TRUE "), home.path(), false);
+        let bare = HookCommand::Shell("ironmem hook stop".into());
+        assert_eq!(runs(stop, &[bare], inherited)[0].mining, Some(Background));
+        let exec = HookCommand::Exec {
+            program: "env".into(),
+            args: ["IRONMEM_HOOK_MINING=1", "ironmem", "hook", "stop"]
+                .map(String::from)
+                .into(),
+        };
+        assert_eq!(runs(stop, &[exec], ctx)[0].mining, Some(Background));
+    }
 
     /// Create an executable file at `path`, with its parent directories.
     fn make_executable(path: &Path) {
@@ -1654,7 +1761,11 @@ mod tests {
             "{}",
             checks[1].summary
         );
-        assert!(checks[1].hint.as_deref().unwrap().contains("#418"));
+        assert!(checks[1]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("scripts/install-ironmem.sh --hook-mining"));
     }
 
     #[test]
@@ -2648,7 +2759,7 @@ mod tests {
     fn read_only_text(commands: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, \
              prefix the {commands} with IRONMEM_MCP_MODE=trusted; each run then loads \
              the embedding model and rebuilds the vector index"
         )
@@ -3168,6 +3279,25 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_mining_permission_is_unknown_even_beside_a_bare_run() {
+        let dynamic = "IRONMEM_HOOK_MINING=$M ironmem hook stop";
+        for command in [dynamic.to_owned(), format!("ironmem hook stop; {dynamic}")] {
+            let settings = settings_with(&[("Stop", &command)]);
+            let line = mining_of(&settings, None);
+            assert_eq!(line.status, CheckStatus::Warn);
+            assert!(
+                line.summary.contains("Stop may not be mined"),
+                "{}",
+                line.summary
+            );
+            assert!(line.summary.contains("IRONMEM_HOOK_MINING"));
+            assert!(line.hint.unwrap().contains("IRONMEM_HOOK_MINING"));
+            let explicit = mining_of(&settings, Some("restricted"));
+            assert!(explicit.summary.contains("no wired hook mines"));
+        }
+    }
+
+    #[test]
     fn an_unknown_mode_outranks_a_read_only_one_in_either_order() {
         let dynamic = "IRONMEM_MCP_MODE=$M ironmem hook stop";
         for pair in [
@@ -3279,6 +3409,7 @@ mod tests {
             );
             let home = tempfile::tempdir().unwrap();
             let settings = Context {
+                mining: ModeEnv::default(),
                 env: ModeEnv {
                     settings: Some("$M"),
                     process: None,
@@ -3294,6 +3425,7 @@ mod tests {
             // A defensive case: the CLI's `Config::load` rejects this value
             // in doctor's own environment before doctor runs.
             let shell = Context {
+                mining: ModeEnv::default(),
                 env: ModeEnv {
                     settings: None,
                     process: Some("$(cat /m)"),
@@ -3876,7 +4008,7 @@ mod tests {
     fn exec_read_only_text(entries: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, in \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, in \
              the {entries} (exec form, args set) make env the command and put \
              IRONMEM_MCP_MODE=trusted, then the program, first in args; each run then loads \
              the embedding model and rebuilds the vector index"
@@ -4009,7 +4141,7 @@ mod tests {
     fn read_only_text_fixed_by(fix: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, {fix}; \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; \
              each run then loads the embedding model and rebuilds the vector index"
         )
     }
@@ -4153,11 +4285,11 @@ mod tests {
             c[1].summary
         );
     }
-    /// The bare-read-only hint with `fix` as its "To mine now" clause.
+    /// The bare-read-only hint with `fix` as its "To mine synchronously" clause.
     fn read_only_with(fix: &str) -> String {
         format!(
             "expected outside a plugin install: MCP writes and prompt recall still work. \
-             A cheaper way to mine without the plugin is tracked in #418. To mine now, {fix}; \
+             For background mining, run scripts/install-ironmem.sh --hook-mining. To mine synchronously, {fix}; \
              each run then loads the embedding model and rebuilds the vector index"
         )
     }

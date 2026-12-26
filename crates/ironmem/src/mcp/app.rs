@@ -110,6 +110,20 @@ pub struct App {
         RwLock<std::collections::HashMap<(String, crate::collab::Agent), u64>>,
 }
 
+pub(crate) fn load_embedder(config: &Config) -> Result<Embedder, MemoryError> {
+    Ok(match config.embed_mode {
+        EmbedMode::Noop => Embedder::new_noop(),
+        EmbedMode::Real => {
+            let model_dir = ironrace_embed::embedder::ensure_model_in_dir(
+                &config.model_dir,
+                !config.model_dir_explicit,
+            )
+            .map_err(MemoryError::Embed)?;
+            Embedder::new(&model_dir).map_err(MemoryError::Embed)?
+        }
+    })
+}
+
 impl App {
     /// Initialize the application: open DB, load model, rebuild HNSW index.
     pub fn new(config: Config) -> Result<Self, MemoryError> {
@@ -124,17 +138,7 @@ impl App {
         }
 
         // Load embedder
-        let embedder = match config.embed_mode {
-            EmbedMode::Noop => Embedder::new_noop(),
-            EmbedMode::Real => {
-                let model_dir = ironrace_embed::embedder::ensure_model_in_dir(
-                    &config.model_dir,
-                    !config.model_dir_explicit,
-                )
-                .map_err(MemoryError::Embed)?;
-                Embedder::new(&model_dir).map_err(MemoryError::Embed)?
-            }
-        };
+        let embedder = load_embedder(&config)?;
 
         // Load vectors and build HNSW index
         // Capture before the snapshot, so a racing commit remains detectable.
@@ -863,17 +867,7 @@ impl App {
 
     /// Swap the real embedder into this App. Called once after background init completes.
     fn reload_embedder(&self) -> Result<(), MemoryError> {
-        let new_embedder = match self.config.embed_mode {
-            EmbedMode::Noop => Embedder::new_noop(),
-            EmbedMode::Real => {
-                let model_dir = ironrace_embed::embedder::ensure_model_in_dir(
-                    &self.config.model_dir,
-                    !self.config.model_dir_explicit,
-                )
-                .map_err(MemoryError::Embed)?;
-                Embedder::new(&model_dir).map_err(MemoryError::Embed)?
-            }
-        };
+        let new_embedder = load_embedder(&self.config)?;
         let mut emb = self
             .embedder
             .write()
