@@ -312,6 +312,22 @@ fn run_hook_with_input(
     config: Config,
     input: serde_json::Value,
 ) -> Result<HookResponse, MemoryError> {
+    // A unit test executable must never be invoked as a mining worker.
+    let program = (!cfg!(test)).then_some(std::env::current_exe as WorkerProgram);
+    run_hook_with_program(hook_name, harness, config, input, program)
+}
+
+type WorkerProgram = fn() -> std::io::Result<PathBuf>;
+
+fn run_hook_with_program(
+    hook_name: &str,
+    harness: &str,
+    config: Config,
+    input: serde_json::Value,
+    program: Option<WorkerProgram>,
+) -> Result<HookResponse, MemoryError> {
+    #[cfg(not(unix))]
+    let _ = program;
     let payload = HookPayload::parse(&input);
     let workspace_root = payload.workspace_root.clone();
     let transcript_path = payload.transcript_path.clone();
@@ -440,7 +456,41 @@ fn run_hook_with_input(
         }
     }
 
+    #[cfg(unix)]
+    if !allows_writes && hook_mines_workspace(hook_name) {
+        use crate::ingest::permission::{hook_mining_from_env, HookMining};
+
+        if let (Some(program), Some(root), Ok(HookMining::Background)) =
+            (program, workspace_root, hook_mining_from_env())
+        {
+            let config = app.config.clone();
+            drop(app);
+            background_request(move || {
+                if let Err(error) = crate::ingest::worker::request(&config, &root, program) {
+                    tracing::warn!(%error, "Could not request background mining");
+                }
+            });
+        }
+    }
+
     Ok(response)
+}
+
+#[cfg(unix)]
+fn background_request(request: impl FnOnce() + Send + 'static) {
+    const LIMIT: Duration = Duration::from_millis(250);
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Drop the handle: slow filesystem operations must never delay hook exit.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            request();
+            let _ = tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = rx.recv_timeout(LIMIT.saturating_sub(start.elapsed()));
+    }
 }
 
 /// True for the hooks whose run, with write access, mines the workspace's
@@ -4369,6 +4419,153 @@ mod tests {
             mcp_access_mode: mode,
             embed_mode: EmbedMode::Noop,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_hook_does_not_join_a_stalled_helper() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        background_request(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        assert!(start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn check_background_failures(config: &Config, project: &Path) {
+        use crate::ingest::queue::{Queue, WorkerLock};
+        use crate::ingest::status::{self, Outcome};
+        use std::fs;
+
+        let run = |path: &Path, program| {
+            let payload = serde_json::json!({"cwd": path});
+            let response = run_hook_with_program(
+                "precompact",
+                "claude-code",
+                config.clone(),
+                payload,
+                program,
+            )
+            .unwrap();
+            format_hook_output(&response).unwrap()
+        };
+        let missing: Option<WorkerProgram> = Some(|| Ok(dirs::home_dir().unwrap().join("absent")));
+        let baseline = run(project, None);
+        let queue = Queue::for_store(&config.state_dir, &config.db_path);
+        assert!(!queue.dir().exists());
+
+        let refused = Path::new("relative");
+        assert_eq!(run(refused, missing), run(refused, None));
+        let status = status::load(config, refused).unwrap().unwrap();
+        assert_eq!(status.outcome, Outcome::Refused);
+        assert!(status.error.unwrap().contains("absolute path"));
+        assert!(!queue.dir().exists());
+
+        let blocked = config.state_dir.join("mine_queue");
+        fs::write(&blocked, "").unwrap();
+        assert_eq!(run(project, missing), baseline);
+        fs::remove_file(blocked).unwrap();
+
+        let owner = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        assert_eq!(run(project, missing), baseline);
+        assert_eq!(queue.take_next().unwrap().as_deref(), Some(project));
+        assert!(!config.state_dir.join("mine-worker.log").exists());
+        drop(owner);
+
+        assert_eq!(run(project, missing), baseline);
+        assert_eq!(queue.take_next().unwrap().as_deref(), Some(project));
+        assert!(config.state_dir.join("mine-worker.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_hook_returns_while_worker_is_alive() {
+        use crate::ingest::queue::Queue;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Isolate HOME, the opt-in and cwd. Capturing both pipes waits for
+        // EOF on both, even if the hook process itself exited earlier.
+        if std::env::var_os("IRONMEM_TEST_BACKGROUND_CHILD").is_some() {
+            let config = Config::load(None).unwrap();
+            let project = std::env::current_dir().unwrap();
+            check_background_failures(&config, &project);
+            std::fs::write(config.state_dir.join("mine-worker.log"), vec![0; 1_048_577]).unwrap();
+            let payload = serde_json::json!({"cwd": project});
+            let result = run_hook_with_program(
+                "stop",
+                "codex",
+                config,
+                payload,
+                Some(|| Ok(dirs::home_dir().unwrap().join("worker"))),
+            )
+            .unwrap();
+            println!("{}", format_hook_output(&result).unwrap());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let project = home.join("project");
+        let state = home.join(".ironrace-memory/hook_state");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&project).unwrap();
+        let log = state.join("mine-worker.log");
+
+        let program = home.join("worker");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+test -f store.sqlite || exit 1
+echo "$1" >&2
+echo output-must-be-discarded
+touch "$HOME/started"
+i=0
+while [ ! -f "$HOME/release" ] && [ "$i" -lt 200 ]; do
+    sleep 0.02
+    i=$((i+1))
+done
+touch "$HOME/finished"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hook::tests::background_hook_returns_while_worker_is_alive",
+                "--nocapture",
+            ])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("IRONMEM_TEST_BACKGROUND_CHILD", "1")
+            .env("IRONMEM_AUTO_BOOTSTRAP", "0")
+            .env("IRONMEM_EMBED_MODE", "noop")
+            .env("IRONMEM_DB_PATH", "store.sqlite")
+            .env("IRONMEM_MODEL_DIR", "model")
+            .env_remove("IRONMEM_MCP_MODE")
+            .env("IRONMEM_HOOK_MINING", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let queue = Queue::for_store(&state, &project.join("store.sqlite"));
+        assert_eq!(queue.take_next().unwrap(), Some(project));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !home.join("started").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(home.join("started").exists());
+        assert!(!home.join("finished").exists());
+        fs::write(home.join("release"), "").unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), "mine-worker\n");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("output-must-be-discarded"));
+        while !home.join("finished").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(home.join("finished").exists());
     }
 
     /// A Claude Code transcript whose only tool call is a `git push`.

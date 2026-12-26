@@ -33,6 +33,53 @@ fn interval() -> Duration {
     }
 }
 
+/// Publish before probing so a worker exiting concurrently either sees the
+/// request on its final check or has already released its lock.
+#[cfg(unix)]
+pub(crate) fn request(
+    config: &Config,
+    path: &Path,
+    program: fn() -> std::io::Result<std::path::PathBuf>,
+) -> Result<(), MemoryError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let home = dirs::home_dir()
+        .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
+    let root = match MiningRoot::check(path, &home, &config.state_dir) {
+        Ok(root) => root,
+        Err(error) => {
+            record(config, path, Outcome::Refused, &error.to_string());
+            return Ok(());
+        }
+    };
+    let queue = Queue::for_store(&config.state_dir, &config.db_path);
+    queue.request(&root)?;
+    if queue.worker_running()? {
+        return Ok(());
+    }
+
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(config.state_dir.join("mine-worker.log"))?;
+    if log.metadata()?.len() > 1024 * 1024 {
+        log.set_len(0)?;
+    }
+    // Inherit cwd until run() resolves relative database and model paths.
+    Command::new(program()?)
+        .arg("mine-worker")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
 /// Only call from the dedicated mine-worker command. Changes cwd and
 /// priority, and terminates the process even if SQLite or inference hangs.
 pub fn run() -> Result<(), MemoryError> {
