@@ -248,7 +248,7 @@ The engine latency/recall benchmark is reproduced separately; see the README
 ## Stop and PreCompact latency before deferred mining (#418)
 
 ```sh
-cargo test --release -p ironmem --test hook_mining_cost -- --ignored --nocapture --test-threads=1
+cargo test --release -p ironmem --test hook_mining_cost hook_mining_cost -- --ignored --nocapture --test-threads=1
 ```
 
 Measured on 2026-12-26 at `5d06d42d` (0.8.0), Apple M5, 32 GiB, macOS
@@ -292,3 +292,71 @@ the warm delay but had a much shorter first mine. The earlier inputs and
 cache state were uncontrolled across runs. At 40k seeded rows even noop
 took 9.68 seconds on unchanged files. These end-to-end timings alone
 cannot separate index construction, scanning, and database work.
+
+### Stage timings and dispatch choice (#418)
+
+On the same host and model, using the release binary at `ec2839e0` with
+the new Unix-only test, run the stage measurements separately.
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost hook_stage_cost -- --ignored --nocapture --test-threads=1
+```
+
+**Choose a detached worker.** From a small parent before loading any
+model or index, constructing and spawning the real `ironmem --version`
+command with its own process group and null streams took 0.29 / 0.81 /
+1.58 ms (median / p95 / maximum, 20 samples). The p95 is below the
+60 ms added startup budget. Waiting for and verifying exit happened
+outside the timer. This measures launch overhead only.
+
+The daemon uses `serve --listen` with auto-bootstrap disabled and the same
+temporary paths and cleared environment as the hooks. Every request opens
+a fresh Unix socket. After warm-up, an external SQLite connection replaces
+one seeded drawer with a nonzero vector and verifies that the vector
+generation advanced. The first unfiltered `search` for `Benchmark context`
+(limit five) pays the rebuild cost. A second client issues `initialize`
+100 ms into that outstanding search. The next search runs after both
+complete. Idle measurements use the same `initialize` call before the write.
+
+| Seed rows | Samples | Idle client | Client during rebuild | First search | Next search |
+|---|---:|---:|---:|---:|---:|
+| 1k | 20 | 0.05 / 0.06 / 0.10 | 426.15 / 460.50 / 486.18 | 531.15 / 565.49 / 589.36 | 7.16 / 7.99 / 8.43 |
+| 40k | 5 | 0.06 / 0.23 | 9203.51 / 9416.71 | 9308.50 / 9521.71 | 50.25 / 51.15 |
+
+Times are milliseconds, median / p95 / maximum for 20 samples and
+median / maximum for five. **Allow 60 seconds between runs that write.**
+The slowest first search at 40k took 9521.71 ms, well above the 250 ms
+threshold for choosing a delay over zero. Spacing writes limits rebuild
+frequency. It leaves the first reader exposed to the full rebuild.
+
+The stage test uses a separate seeded store. Open includes migration and
+WAL pruning. Vector loading includes cloning for HNSW, built with
+`ef_construction=100`. The walk reads and hashes each short Markdown
+file with SHA-256. The first six stages are single observations. The last
+two show median / p95 / maximum over 20 replacements after one initial
+insert. Each file contributes one chunk to `embed_batch` and one SQLite
+transaction deleting by source path and inserting the new drawer.
+
+| Files / rows | Open | Checksum | Load model | Load vectors | Build HNSW | Walk/read/hash | Embed chunk | Replace file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 / 1k | 0.42 | 760.62 | 151.54 | 1.54 | 522.64 | 6.92 | 5.43 / 5.76 / 5.80 | 0.94 / 1.04 / 1.24 |
+| 2000 / 40k | 0.46 | 871.31 | 206.37 | 108.26 | 9353.31 | 169.17 | 5.46 / 5.57 / 5.73 | 25.77 / 26.32 / 26.72 |
+
+The estimates below sum the first six stages and add the median embed
+and replacement costs per changed file. Noop drops the model and embed
+terms. First mine uses replacement cost as a proxy for inserting each
+file into a growing store. Cells show estimated milliseconds and signed
+difference from the trusted Stop measurements above.
+
+| Files / rows | Embedding | First | Unchanged | Five changed |
+|---|---|---:|---:|---:|
+| 100 / 1k | Real | 2080.68 (−8.7%) | 1443.68 (−10.1%) | 1475.53 (−8.3%) |
+| 100 / 1k | Noop | 625.52 (−4.4%) | 531.52 (−8.0%) | 536.22 (−6.6%) |
+| 2000 / 40k | Real | 73168.88 (−7.2%) | 10708.88 (+0.2%) | 10865.03 (−3.6%) |
+| 2000 / 40k | Noop | 61171.20 (+0.1%) | 9631.20 (−0.5%) | 9760.05 (−0.2%) |
+
+All twelve estimates fall within 15%. The stage test omits process
+startup and teardown, manifest bookkeeping and previously mined vectors
+on repeat runs. At 40k, rebuilding HNSW alone takes 9.35 seconds even
+when no file has changed. The release stage command passed one test in
+178.68 seconds, with three filtered out.

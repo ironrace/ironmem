@@ -82,18 +82,16 @@ impl Fixture {
         }
     }
 
-    fn run(&self, hook: &str, mode: &str, embed: &str, model: &Path) -> f64 {
+    fn command(&self, mode: &str, embed: &str, model: &Path) -> Command {
         let home = self.root.join("home");
         let socket = self.root.join("daemon.sock");
         for path in [&home, &self.db, &socket, &self.workspace] {
             assert!(inside(&self.root, path), "outside fixture: {path:?}");
         }
-        let payload = serde_json::json!({"cwd": self.workspace, "session_id": "cost"}).to_string();
         let mut command = Command::new(env!("CARGO_BIN_EXE_ironmem"));
         command
             .env_clear()
             .current_dir(&self.workspace)
-            .args(["hook", hook, "--harness", "claude-code"])
             .env("HOME", home)
             .env("IRONMEM_DB_PATH", &self.db)
             .env("IRONMEM_DAEMON_SOCKET", socket)
@@ -101,7 +99,15 @@ impl Fixture {
             .env("IRONMEM_MODEL_DIR", model)
             .env("IRONMEM_MCP_MODE", mode)
             .env("IRONMEM_EMBED_MODE", embed)
-            .env("IRONMEM_METRICS", "0")
+            .env("IRONMEM_METRICS", "0");
+        command
+    }
+
+    fn run(&self, hook: &str, mode: &str, embed: &str, model: &Path) -> f64 {
+        let payload = serde_json::json!({"cwd": self.workspace, "session_id": "cost"}).to_string();
+        let mut command = self.command(mode, embed, model);
+        command
+            .args(["hook", hook, "--harness", "claude-code"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -156,6 +162,11 @@ fn samples(label: &str, once: bool, mut run: impl FnMut(usize) -> f64) {
     for i in 1..n {
         times.push(run(i));
     }
+    report(label, times);
+}
+
+fn report(label: &str, mut times: Vec<f64>) {
+    let n = times.len();
     times.sort_by(f64::total_cmp);
     let median = (times[(n - 1) / 2] + times[n / 2]) / 2.0;
     let max = times[n - 1];
@@ -233,4 +244,239 @@ fn hook_mining_cost() {
 fn absent_model_keeps_noop() {
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(embed_modes(temp.path()), ["noop"]);
+}
+
+#[cfg(unix)]
+mod stages {
+    use super::*;
+    use ironrace_embed::{embedder::ensure_model_in_dir, Embedder};
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "release benchmark, see docs/BENCHMARKS.md"]
+    fn hook_stage_cost() {
+        let model = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(".ironrace/models/bge-base-en-v1.5");
+        let small = Fixture::new(5, 0);
+        measure_spawn(&small, &model);
+        for (files, rows, count) in [(100, 1000, 20), (2000, 40000, 5)] {
+            let fixture = Fixture::new(files, rows);
+            if embed_modes(&model).contains(&"real") {
+                measure_daemon(&fixture, &model, count);
+            }
+            measure_stages(&Fixture::new(files, rows), &model, rows);
+        }
+    }
+
+    fn timed<T>(action: impl FnOnce() -> T) -> (T, f64) {
+        let start = Instant::now();
+        let result = action();
+        (result, start.elapsed().as_secs_f64() * 1000.)
+    }
+
+    fn measure_spawn(f: &Fixture, model: &Path) {
+        samples("detached spawn", false, |_| {
+            let (mut child, ms) = timed(|| {
+                f.command("trusted", "real", model)
+                    .arg("--version")
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            });
+            assert!(child.wait().unwrap().success());
+            ms
+        });
+    }
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn request(socket: &Path, method: &str, params: Value) -> Value {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        assert!(
+            response["result"].is_object() && response["result"]["isError"] != true,
+            "{response}"
+        );
+        response
+    }
+
+    fn measure_daemon(f: &Fixture, model: &Path, n: usize) {
+        let socket = f.root.join("daemon.sock");
+        let mut daemon = Daemon(
+            f.command("trusted", "real", model)
+                .env("IRONMEM_AUTO_BOOTSTRAP", "0")
+                .args(["serve", "--listen"])
+                .arg(&socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let search = || {
+            let response = request(
+                &socket,
+                "tools/call",
+                json!({"name":"search","arguments":{"query":"Benchmark context","limit":5}}),
+            );
+            let body: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            if body["warming_up"] == true {
+                return false;
+            }
+            assert!(
+                body["results"].is_array() || body["results"].is_object(),
+                "{body}"
+            );
+            true
+        };
+        let start = Instant::now();
+        while !socket.exists() || !search() {
+            assert!(start.elapsed().as_secs() < 120 && daemon.0.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ping = || timed(|| request(&socket, "initialize", json!({}))).1;
+        let db = Database::open(&f.db).unwrap();
+        let mut first = vec![];
+        let mut next = vec![];
+        let mut busy = vec![];
+        let mut idle = vec![];
+        for i in 0..n {
+            idle.push(ping());
+            let generation = db.vector_generation().unwrap();
+            let id = format!("bench-{i}");
+            assert!(db.delete_drawer(&id).unwrap());
+            db.insert_drawer(
+                &id,
+                &format!("Benchmark context revised {i}"),
+                &[0.01; EMBED_DIM],
+                "bench",
+                "general",
+                "test",
+                "test",
+            )
+            .unwrap();
+            assert!(db.vector_generation().unwrap() > generation);
+            std::thread::scope(|scope| {
+                let rebuilding = scope.spawn(|| timed(search));
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!rebuilding.is_finished(), "search ended before probe");
+                busy.push(ping());
+                let (ok, ms) = rebuilding.join().unwrap();
+                assert!(ok);
+                first.push(ms);
+            });
+            next.push(timed(|| assert!(search())).1);
+        }
+        for (name, times) in [
+            ("idle", idle),
+            ("busy", busy),
+            ("first", first),
+            ("next", next),
+        ] {
+            report(&format!("{} files daemon {name}", f.files), times);
+        }
+    }
+
+    fn measure_stages(f: &Fixture, model: &Path, rows: usize) {
+        let (db, open) = timed(|| {
+            let db = Database::open(&f.db).unwrap();
+            db.migrate().unwrap();
+            db.wal_prune(None).unwrap();
+            db
+        });
+        let (mut embedder, checksum, load) = if embed_modes(model).contains(&"real") {
+            let (path, checksum) = timed(|| ensure_model_in_dir(model, false).unwrap());
+            let (embedder, load) = timed(|| Embedder::new(&path).unwrap());
+            (embedder, checksum, load)
+        } else {
+            (Embedder::new_noop(), 0., 0.)
+        };
+        let (vectors, read) = timed(|| {
+            let pairs = db.load_all_vectors().unwrap();
+            pairs.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        });
+        let (index, build) = timed(|| ironrace_core::VectorIndex::build(&vectors, 100));
+        assert_eq!(index.len(), rows);
+        let (count, scan) = timed(|| {
+            let mut count = 0;
+            for entry in ignore::WalkBuilder::new(&f.workspace)
+                .git_global(false)
+                .parents(false)
+                .build()
+            {
+                let entry = entry.unwrap();
+                if entry.path().is_file() {
+                    let content = fs::read_to_string(entry.path()).unwrap();
+                    std::hint::black_box(format!(
+                        "{:x}",
+                        Sha256::digest(content.trim().as_bytes())
+                    ));
+                    count += 1;
+                }
+            }
+            count
+        });
+        assert_eq!(count, f.files);
+        eprintln!("{rows} rows open={open:.2} checksum={checksum:.2} load={load:.2} vectors={read:.2} build={build:.2} scan={scan:.2} ms");
+        let path = f.workspace.join("note-0.md");
+        let source = path.to_str().unwrap();
+        let mut embeds = vec![];
+        let mut writes = vec![];
+        for i in 0..=20 {
+            f.write_notes(1, i);
+            let content = fs::read_to_string(&path).unwrap();
+            let (v, embed) = timed(|| embedder.embed_batch(&[&content]).unwrap());
+            let (deleted, write) = timed(|| {
+                db.with_connection(|c| Ok(c.execute_batch("BEGIN")?))
+                    .unwrap();
+                let deleted = db.delete_drawers_by_source_file(source).unwrap();
+                db.insert_drawer(
+                    &format!("changed-{i}"),
+                    &content,
+                    &v,
+                    "workspace",
+                    "general",
+                    source,
+                    "mine",
+                )
+                .unwrap();
+                db.with_connection(|c| Ok(c.execute_batch("COMMIT")?))
+                    .unwrap();
+                deleted
+            });
+            if i > 0 {
+                assert_eq!(deleted, 1);
+                embeds.push(embed);
+                writes.push(write);
+            }
+        }
+        report("embed chunk", embeds);
+        report("replace file", writes);
+    }
 }
