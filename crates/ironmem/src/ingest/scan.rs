@@ -90,7 +90,7 @@ fn scan_with_hidden(
     let global = if hidden {
         Gitignore::empty()
     } else {
-        let Some(global) = global_rules(ignore::gitignore::gitconfig_excludes_path()) else {
+        let Some(global) = global_rules(root, ignore::gitignore::gitconfig_excludes_path()) else {
             return result;
         };
         global
@@ -173,13 +173,13 @@ fn scan_with_hidden(
     result
 }
 
-// Gitignore::global discards I/O errors. Keep its pattern base and
-// configuration lookup, but distinguish absent rules from unreadable ones.
-fn global_rules(path: Option<PathBuf>) -> Option<Gitignore> {
+// Gitignore::global discards I/O errors and anchors patterns to the process
+// cwd. The worker runs in hook_state, so anchor them to the checked workspace.
+fn global_rules(root: &MiningRoot, path: Option<PathBuf>) -> Option<Gitignore> {
     let Some(path) = path else {
         return Some(Gitignore::empty());
     };
-    load_rules(&std::env::current_dir().ok()?, path, None)
+    load_rules(root.as_path(), path, None)
 }
 
 fn load_rules(dir: &Path, path: PathBuf, root: Option<&MiningRoot>) -> Option<Gitignore> {
@@ -536,14 +536,29 @@ mod tests {
         assert!(!run(4).complete);
     }
 
+    #[test]
+    fn anchored_global_rules_use_workspace_even_when_worker_runs_elsewhere() {
+        let (tmp, root) = fixture();
+        let dir = root.as_path();
+        assert!(!std::env::current_dir().unwrap().starts_with(dir));
+        fs::create_dir(dir.join(".git")).unwrap();
+        let path = tmp.path().join("global-ignore");
+        fs::write(&path, "/private.md\n").unwrap();
+        let global = global_rules(&root, Some(path)).unwrap();
+        let rules = [Rules::load(&root, dir, false).unwrap()];
+        let excluded = |name: &str| ignored(&rules, &global, &dir.join(name), false, false);
+        assert!(excluded("private.md"));
+        assert!(!excluded("nested/private.md"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_global_rules_are_optional_but_broken_links_are_not() {
-        let tmp = tempfile::tempdir().unwrap();
+        let (tmp, root) = fixture();
         let rules = tmp.path().join("ignore");
-        assert!(global_rules(Some(rules.clone())).is_some());
+        assert!(global_rules(&root, Some(rules.clone())).is_some());
         std::os::unix::fs::symlink(tmp.path().join("missing"), &rules).unwrap();
-        assert!(global_rules(Some(rules)).is_none());
+        assert!(global_rules(&root, Some(rules)).is_none());
     }
 
     #[test]
