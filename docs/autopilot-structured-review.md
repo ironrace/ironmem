@@ -1,7 +1,6 @@
 # Structured review slots (#457)
 
-The new Rust entry point is `autopilot::review::structured::run`. The live
-CLI, prompt, review persistence and merge policy stay unchanged until #462.
+The [review coordinator](AUTOPILOT.md#review-policy-and-evidence) uses `autopilot::review::structured::run` for local sessions.
 The coordinator must supply a fresh disposable checkout at the specified SHA,
 the issue requirements, full diff and relevant caller and test context. The
 reviewer runs in an empty scratch directory and can reason only from this

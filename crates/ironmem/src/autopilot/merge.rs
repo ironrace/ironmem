@@ -24,6 +24,16 @@
 //!    A `PASS` recorded when the gate was green says nothing about a gate
 //!    that has since gone red.
 //!
+//! # Evidence and label order
+//!
+//! [`standalone`] and advance both check terminal PR state, then the
+//! round limit, then live identity and independent evidence. Missing,
+//! inconclusive, conflicting or Deep evidence blocks the issue without
+//! another paid review of the same settled snapshot. Exhausted stays
+//! exhausted. The legacy [`execute_merge`] API has no checkout or policy
+//! and can only reconcile terminal state or hold. The existing gate,
+//! class, draft, commit, base, protection, CI and head pin remain mandatory.
+//!
 //! # Five more guards, all execution-time
 //!
 //! Rung 5's guards are about the review. These are about the world between
@@ -83,6 +93,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::evidence_report::Report;
 use super::gh::{self, BranchProtection, GhRunner, MergeStrategy, PrSnapshot};
 use super::labels::{self, AgentLabel};
 use super::lineage::MAX_LINEAGE_FIELD_CHARS;
@@ -116,6 +127,10 @@ pub const MAX_COMMENT_CHARS: usize = 20_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "hold", rename_all = "snake_case")]
 pub enum MergeHold {
+    DeepHumanRequired,
+    MissingEvidence,
+    ReviewersDisagree,
+    VerificationInconclusive,
     /// Rung 5's fail-closed gate said no.
     Review(super::review::HoldReason),
     /// No review has ever been recorded for this issue *and this PR*.
@@ -125,7 +140,9 @@ pub enum MergeHold {
     /// A review exists but does not record which commit it read, so it cannot
     /// be tied to the commit being merged. Every review recorded before rung
     /// 6 is in this state.
-    ReviewHeadUnknown { reviewed_at: String },
+    ReviewHeadUnknown {
+        reviewed_at: String,
+    },
     /// The PR's head has moved since the review. The IC pushed again, or
     /// somebody did.
     ReviewIsStale {
@@ -134,7 +151,9 @@ pub enum MergeHold {
     },
     /// The PR is neither open nor merged — closed without merging, most
     /// likely. A merged PR is [`MergeOutcome::AlreadyMerged`], not a hold.
-    PrNotOpen { state: String },
+    PrNotOpen {
+        state: String,
+    },
     /// The PR is a draft. A draft is an explicit "not yet" from whoever set
     /// it, including the IC.
     PrIsDraft,
@@ -168,10 +187,14 @@ pub enum MergeHold {
         review_decision: String,
     },
     /// The base branch's protection rules could not be read.
-    ProtectionUnknown { detail: String },
+    ProtectionUnknown {
+        detail: String,
+    },
     /// `gh pr merge` itself refused, and a re-read confirmed the PR is still
     /// open — so the merge definitely did not land.
-    MergeCommandFailed { detail: String },
+    MergeCommandFailed {
+        detail: String,
+    },
     /// `gh pr merge` failed *and* the PR's state could not be re-read, so
     /// whether the merge landed is genuinely unknown.
     ///
@@ -198,6 +221,22 @@ impl MergeHold {
             // payloads, and Debug-formatting them put
             // `ClassMismatch { dispatch_class: "documentation", .. }` into a
             // comment written for a human.
+            MergeHold::DeepHumanRequired => {
+                "Deep requires a human to merge on GitHub. Approval or re-adding agent:ready \
+                 alone cannot authorize Autopilot"
+                    .into()
+            }
+            MergeHold::MissingEvidence => {
+                "required review evidence is missing, incomplete or no longer matches the \
+                 live PR and review settings"
+                    .into()
+            }
+            MergeHold::ReviewersDisagree => {
+                "reviewers disagree about whether this change can land".into()
+            }
+            MergeHold::VerificationInconclusive => {
+                "focused verification was skipped or inconclusive".into()
+            }
             MergeHold::Review(reason) => reason.summary(),
             MergeHold::NotReviewed => {
                 "no review has been recorded for this PR, and gates alone never authorize a merge"
@@ -347,6 +386,10 @@ pull request before doing anything else"
         matches!(
             self,
             MergeHold::Review(_)
+                | MergeHold::DeepHumanRequired
+                | MergeHold::MissingEvidence
+                | MergeHold::ReviewersDisagree
+                | MergeHold::VerificationInconclusive
                 | MergeHold::NotReviewed
                 | MergeHold::ReviewHeadUnknown { .. }
                 | MergeHold::ReviewIsStale { .. }
@@ -427,6 +470,8 @@ impl MergeOutcome {
 /// The full result of one merge attempt.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MergeExecution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Report>,
     #[serde(serialize_with = "serialize_issue")]
     pub issue: IssueRef,
     pub pr_number: u64,
@@ -465,10 +510,10 @@ pub struct MergeExecution {
     /// caller that did not ask for merges reads this, not its own flag, to
     /// tell a real write from a rehearsal (#404).
     pub rehearsed: bool,
-    /// The drawer id of the merge record describing this attempt — the one
-    /// just appended, or the identical existing one when
-    /// `record_appended` is false. Always present: a storage failure is an
-    /// `Err` rather than a missing id.
+    /// The drawer id of the new or reused audit record. Repeated observations
+    /// of a landed commit retain the evidence recovered during cleanup, even
+    /// when the current caller supplies no gate assertion. A storage failure
+    /// returns `Err` before this report is built.
     pub record_drawer_id: String,
 }
 
@@ -520,7 +565,7 @@ pub struct MergeRequest<'a> {
 
 // ── execution ───────────────────────────────────────────────────────────
 
-/// Execute rung 5's merge decision for one PR.
+/// Reconcile terminal state for legacy callers. Use [`standalone`] for live merges.
 ///
 /// Never returns `Ok` with a merge that skipped a guard: every early return
 /// below is a hold, and the `gh pr merge` call is reachable only by falling
@@ -531,8 +576,143 @@ pub fn execute_merge(
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
 ) -> Result<MergeExecution, MemoryError> {
+    // There is no checkout or policy here. A legacy API call can still
+    // reconcile a landed PR and apply a hold, never authorize a new merge.
+    execute_guarded(db, gh_runner, request, |_, _| {
+        Ok((None, Some(MergeHold::MissingEvidence)))
+    })
+}
+
+/// Standalone callers take the same lock as review. Advance holds it already.
+pub fn standalone(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    request: &MergeRequest,
+    source: &std::path::Path,
+    settings: &super::coordinator::Settings,
+) -> Result<MergeExecution, MemoryError> {
+    let _lock = super::issue_lock::lock_for_run(source, request.issue)?;
+    execute_live(db, gh, request, source, settings, None)
+}
+
+pub(super) fn execute_live(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    request: &MergeRequest,
+    source: &std::path::Path,
+    settings: &super::coordinator::Settings,
+    advance_snapshot: Option<&super::snapshot::SnapshotKey>,
+) -> Result<MergeExecution, MemoryError> {
+    use super::{assessment, coordinator, evidence};
+    execute_guarded(db, gh, request, |gh, pr| {
+        let issue = request.issue;
+        let missing = Some(MergeHold::MissingEvidence);
+        let Some(a) = assessment::latest(db, &issue.repo, issue.number, request.pr_number)? else {
+            return Ok((None, missing));
+        };
+        let decision = evidence::decide_stored(db, &a.key, settings.selected())?;
+        let (report, hold) = Report::load(db, &a, settings.selected(), decision)?;
+        let report = Some(report);
+        if request.round_limit.is_some() {
+            return Ok((report, None));
+        }
+        if a.key.head != pr.head_ref_oid {
+            return Ok((
+                report,
+                Some(MergeHold::ReviewIsStale {
+                    reviewed_head: a.key.head,
+                    current_head: pr.head_ref_oid.clone(),
+                }),
+            ));
+        }
+        if a.key.base_branch != pr.base_ref_name {
+            return Ok((
+                report,
+                Some(MergeHold::BaseBranchMismatch {
+                    reviewed_base: a.key.base_branch,
+                    current_base: pr.base_ref_name.clone(),
+                }),
+            ));
+        }
+        // Never remove a ready label because GitHub or the local source
+        // could not be read. A verified mismatch below is a different case.
+        let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
+            .map_err(|err| MemoryError::NotReady(err.to_string()))?;
+        if live.key() != &a.key {
+            // Only advance can buy a replacement review next pass. A base
+            // tip moving under that pass must not remove agent:ready.
+            if advance_snapshot == Some(&a.key) && a.key.base != live.key().base {
+                let mut updated = a.key.clone();
+                updated.base.clone_from(&live.key().base);
+                updated.merge_base.clone_from(&live.key().merge_base);
+                if &updated == live.key() {
+                    return Err(MemoryError::NotReady(
+                        "PR base changed during review. Retry advance for a fresh assessment"
+                            .into(),
+                    ));
+                }
+            }
+            return Ok((report, missing));
+        }
+        let reviews = assessment::review_results(db, &a.key, a.round)?;
+        let mut selection = live.selection().clone();
+        for r in &reviews {
+            selection.reviewer_risk(r.result.judgment.risk_class);
+        }
+        if selection.tier() > a.tier
+            || assessment::latest(db, &issue.repo, issue.number, request.pr_number)?.as_ref()
+                != Some(&a)
+        {
+            return Ok((report, missing));
+        }
+        if hold.is_some() {
+            return Ok((report, hold));
+        }
+        if decision == evidence::Decision::Remediate {
+            return Ok((
+                report,
+                Some(MergeHold::Review(super::review::HoldReason::NeedsChanges)),
+            ));
+        }
+        let aggregate = evidence::aggregate(&reviews, decision);
+        // The aggregate used by the existing class guard must agree with
+        // the current independent reviews, even if another writer added a
+        // different legacy drawer at the same SHA.
+        let valid = latest_review_for_pr(db, issue, request.pr_number)?.is_some_and(|r| {
+            r.risk_class == aggregate.risk_class
+                && r.verdict == aggregate.verdict
+                && r.head_sha.as_ref() == Some(&a.key.head)
+                && r.base_branch.as_ref() == Some(&a.key.base_branch)
+        });
+        Ok((report, if valid { None } else { missing }))
+    })
+}
+
+type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
+
+/// Missing or inconsistent evidence is a hold. Preserve operational errors
+/// so a transient failure cannot remove an issue from the ready queue.
+pub(super) fn read_evidence<T>(result: Result<T, MemoryError>) -> Result<Option<T>, MemoryError> {
+    match result {
+        Err(MemoryError::Validation(_) | MemoryError::Json(_)) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+fn execute_guarded(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    request: &MergeRequest,
+    guard: impl FnOnce(&mut dyn GhRunner, &PrSnapshot) -> EvidenceResult,
+) -> Result<MergeExecution, MemoryError> {
     validate_repo(&request.issue.repo)?;
-    let (outcome, snapshot) = evaluate(db, gh_runner, request)?;
+    let mut evidence = None;
+    let (outcome, snapshot) = evaluate(db, gh_runner, request, |gh, pr| {
+        let (report, hold) =
+            read_evidence(guard(gh, pr))?.unwrap_or((None, Some(MergeHold::MissingEvidence)));
+        evidence = report;
+        Ok(hold)
+    })?;
     // #404: a request that sets `rehearse_other_outcomes` is real for the
     // round-limit hold and for nothing else. `evaluate` returns before
     // anything that writes when a round limit is set, so rehearsing here, in
@@ -547,9 +727,9 @@ pub fn execute_merge(
             dry_run: true,
             ..*request
         };
-        return finish(db, gh_runner, &rehearsal, outcome, snapshot);
+        return finish(db, gh_runner, &rehearsal, outcome, snapshot, evidence);
     }
-    finish(db, gh_runner, request, outcome, snapshot)
+    finish(db, gh_runner, request, outcome, snapshot, evidence)
 }
 
 /// Run every guard and report what the merge *is*, performing the merge
@@ -567,6 +747,7 @@ fn evaluate(
     db: &Database,
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
+    guard: impl FnOnce(&mut dyn GhRunner, &PrSnapshot) -> Result<Option<MergeHold>, MemoryError>,
 ) -> Result<(MergeOutcome, Option<PrSnapshot>), MemoryError> {
     // 1. The PR as GitHub sees it now — before any storage guard, and that
     //    ordering is load-bearing.
@@ -619,11 +800,23 @@ fn evaluate(
     //     ask for merges (`advance` without `--merge`); only `finish`, after
     //     `RoundLimit::rehearse_other_outcomes` has been applied, may write.
     if let Some(RoundLimit { rounds, limit, .. }) = request.round_limit {
+        // Attach the report without giving any other policy decision
+        // precedence over this absolute hold. No merge can be attempted.
+        let _ = guard(gh_runner, &snapshot)?;
         let reason = super::review::HoldReason::ReviewRoundsExhausted { rounds, limit };
         return Ok((
             MergeOutcome::Held(MergeHold::Review(reason)),
             Some(snapshot),
         ));
+    }
+
+    // 2b. After terminal state and the absolute round limit, before any
+    // legacy verdict. Missing/stale evidence, reviewer disagreement,
+    // inconclusive checks and Deep all block the issue (exhausted stays
+    // exhausted). None is an approval-only wait. A reproduced defect
+    // reaches the existing needs-changes path, rehearsed while armed.
+    if let Some(hold) = guard(gh_runner, &snapshot)? {
+        return Ok((MergeOutcome::Held(hold), Some(snapshot)));
     }
 
     // 3. The review.
@@ -905,11 +1098,13 @@ fn finish(
     request: &MergeRequest,
     outcome: MergeOutcome,
     snapshot: Option<PrSnapshot>,
+    evidence: Option<Report>,
 ) -> Result<MergeExecution, MemoryError> {
     // Read before anything is appended, or it would always find itself.
     let previous = last_record_for_pr(db, request.issue, request.pr_number, request.dry_run)?;
 
     let record = MergeRecord {
+        evidence: evidence.clone(),
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         gate_green: request.gate_green,
@@ -918,13 +1113,32 @@ fn finish(
         base_branch: snapshot.as_ref().map(|s| s.base_ref_name.clone()),
         head_sha: snapshot.as_ref().map(|s| s.head_ref_oid.clone()),
     };
-    let repeat = previous.filter(|p| p.says_the_same_as(&record));
+    // A landing needs one comment per SHA, even after the watch retires.
+    // A retry can recover a gate or evidence, but a later observation
+    // without that information cannot invalidate what we already verified.
+    let deep_marker = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
+    let pending_landing = !request.dry_run
+        && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        && super::read_current(db, &deep_marker)?.is_some();
+    let same_landing = !request.dry_run
+        && matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        && previous.as_ref().is_some_and(|p| p.outcome == outcome);
+    let repeat = previous.filter(|p| {
+        if same_landing {
+            let recovered = pending_landing
+                && ((record.evidence.is_some() && record.evidence != p.evidence)
+                    || (record.gate_green && !p.gate_green && p.evidence.is_none()));
+            return !recovered;
+        }
+        p.says_the_same_as(&record)
+    });
     // An identical hold after a *new* review is not a repeat (Greptile P1
     // on #371): the review is a new fact the last hold predates, and
     // deduping here would freeze the recorded hold that bounds the
     // failed-review streak, so a re-queued issue went straight back to
     // the hold without a fresh review ever being counted.
     let repeat = match repeat {
+        previous if same_landing => previous,
         Some(previous) => {
             // "Newer" by write order, not `recorded_at`: a review written
             // after the hold under a clock stepped back would otherwise
@@ -996,7 +1210,7 @@ fn finish(
             // same rule as the `Merged` arm.
             (label_plan, label_error) =
                 split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
-            if repeat.is_none() {
+            if !same_landing && repeat.is_none() {
                 gh::comment_on_issue(
                     gh_runner,
                     request.issue,
@@ -1005,6 +1219,12 @@ fn finish(
                 commented = true;
             }
             record_drawer_id = record_once(db, &record, repeat.as_ref())?;
+            // Keep the marker until both the landing record and label
+            // clear succeed. A failed edit leaves the issue off the ready
+            // list, so only this marker can trigger a later retry.
+            if pending_landing && label_error.is_none() {
+                db.delete_drawer(&super::logical_drawer_id(&deep_marker))?;
+            }
         }
         // Recorded *after* the comment, and the opposite of the merge case
         // for the opposite reason: nothing irreversible has happened, and
@@ -1066,7 +1286,7 @@ fn finish(
                             gh_runner,
                             &request.issue.repo,
                             request.pr_number,
-                            &render_hold_comment_with_rounds(request, hold, disposition, &rounds),
+                            &hold_comment(request, hold, disposition, &rounds, evidence.as_ref()),
                         )?;
                         if let Some(newest) = newest {
                             record_round_limit_notice(
@@ -1083,7 +1303,7 @@ fn finish(
                     gh::comment_on_issue(
                         gh_runner,
                         request.issue,
-                        &render_hold_comment(request, hold, disposition),
+                        &hold_comment(request, hold, disposition, &[], evidence.as_ref()),
                     )?;
                     commented = true;
                 }
@@ -1146,7 +1366,9 @@ fn finish(
         }
     }
 
+    let evidence = repeat.as_ref().map_or(evidence, |p| p.evidence.clone());
     Ok(MergeExecution {
+        evidence,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         outcome,
@@ -1345,7 +1567,17 @@ fn record_once(
     repeat: Option<&RecordedMergeSummary>,
 ) -> Result<String, MemoryError> {
     match repeat {
-        Some(previous) => Ok(previous.drawer_id.clone()),
+        Some(previous) => {
+            // Closing a PR retires its watch. Reopening it can leave the
+            // audit record unchanged, but the next human merge still matters.
+            if watches_deep(record) {
+                let key = deep_key(&record.issue.repo, record.issue.number, record.pr_number);
+                if super::read_current(db, &key)?.is_none() {
+                    db.with_transaction(|tx| watch_deep(tx, record))?;
+                }
+            }
+            Ok(previous.drawer_id.clone())
+        }
         None => record_merge(db, record),
     }
 }
@@ -1513,7 +1745,34 @@ pub(crate) fn render_hold_comment_with_rounds(
     disposition: HoldDisposition,
     rounds: &[RecordedReviewSummary],
 ) -> String {
-    let rounds_block = render_rounds_block(rounds);
+    hold_comment(request, hold, disposition, rounds, None)
+}
+
+fn hold_comment(
+    request: &MergeRequest,
+    hold: &MergeHold,
+    disposition: HoldDisposition,
+    rounds: &[RecordedReviewSummary],
+    evidence: Option<&Report>,
+) -> String {
+    let mut rounds_block = render_rounds_block(rounds);
+    if let Some(report) = evidence {
+        // Indent every line as code, including lines supplied by reviewers.
+        let text = report
+            .text()
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = scrub_and_bound(
+            &text,
+            MAX_COMMENT_CHARS.saturating_sub(rounds_block.chars().count() + 2500),
+        );
+        rounds_block.push_str(&format!("### Review evidence\n\n{}\n\n", text.text));
+        if text.truncated {
+            rounds_block.push_str("See the stored assessment for the complete report.\n\n");
+        }
+    }
     let round_limit = hold.is_round_limit();
     // `pub`, so a caller could pair a disposition with a hold it does not
     // describe — and `AwaitsApproval`'s text tells a human to approve.
@@ -1580,6 +1839,11 @@ it is green).",
             repo = request.issue.repo,
             issue = request.issue.number,
             pr = request.pr_number,
+        ),
+        HoldDisposition::Blocked if hold == &MergeHold::MissingEvidence => format!(
+            "{still_open}The issue is labeled `{}`. Check the reviewer settings and review the current snapshot. If saved evidence is unreadable, restore the complete evidence history from a verified backup. A push or label change cannot repair missing records. Once resolved, requeue with `{}`.",
+            AgentLabel::Blocked.as_str(),
+            AgentLabel::Ready.as_str()
         ),
         HoldDisposition::Blocked => format!(
             "{still_open}{labeled_subject} is labeled `{}` for a human. Autopilot will not merge \
@@ -1672,6 +1936,7 @@ const HAS_MERGE_PREDICATE: &str = "has_merge";
 /// One merge attempt, as the caller supplies it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergeRecord {
+    pub evidence: Option<Report>,
     pub issue: IssueRef,
     pub pr_number: u64,
     pub gate_green: bool,
@@ -1683,6 +1948,8 @@ pub struct MergeRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MergeBody {
+    #[serde(default)]
+    evidence: Option<Report>,
     issue: String,
     repo: String,
     issue_number: u64,
@@ -1699,6 +1966,103 @@ struct MergeBody {
     /// a held PR is re-attempted after a human resolves the hold.
     record_id: String,
     recorded_at: String,
+}
+
+// A real Deep hold removes agent:ready. Track that exact issue and PR in
+// the same transaction as its audit record, independent of GitHub listings.
+fn deep_key(repo: &str, issue: u64, pr: u64) -> String {
+    format!("deep-hold:{repo}:{issue}:{pr}")
+}
+
+// These observations leave the existing Deep watch unchanged. They must
+// also be skipped when reconstructing its head from the audit history.
+fn preserves_deep_watch(outcome: &MergeOutcome, evidence: Option<&Report>) -> bool {
+    matches!(outcome, MergeOutcome::AlreadyMerged { .. })
+        || (outcome.hold() == Some(&MergeHold::MissingEvidence) && evidence.is_none())
+}
+
+fn watches_deep(record: &MergeRecord) -> bool {
+    !record.dry_run
+        && record.outcome.hold().is_some_and(|hold| {
+            hold == &MergeHold::DeepHumanRequired
+                || record
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|report| report.tier == super::tier::Tier::Deep)
+        })
+}
+
+fn watch_deep(tx: &rusqlite::Transaction<'_>, record: &MergeRecord) -> Result<(), MemoryError> {
+    let key = deep_key(&record.issue.repo, record.issue.number, record.pr_number);
+    super::write_current_tx(
+        tx,
+        &key,
+        &serde_json::to_string(&(record.issue.number, record.pr_number))?,
+    )?;
+    Ok(())
+}
+
+pub(super) fn deep_holds(db: &Database, repo: &str) -> Result<Vec<(IssueRef, u64)>, MemoryError> {
+    let prefix = format!("{}deep-hold:{repo}:", super::LOGICAL_KEY_SOURCE_PREFIX);
+    let mut pending = vec![];
+    for drawer in db.get_drawers_by_source_prefix(WING, ROOM, &prefix, MAX_ISSUE_EDGES)? {
+        let (number, pr): (u64, u64) = serde_json::from_str(&drawer.content)?;
+        if drawer.id == super::logical_drawer_id(&deep_key(repo, number, pr)) {
+            pending.push((IssueRef::new(repo, number), pr));
+        }
+    }
+    Ok(pending)
+}
+
+/// A closed PR retires the watch. Only a confirmed human merge of the
+/// same branch with no open successor may touch labels. Never merge here.
+pub(super) fn reconcile_deep(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    request: &MergeRequest,
+    green: &str,
+) -> Result<Option<(MergeExecution, String, bool)>, MemoryError> {
+    // A standalone merge can observe the human landing without asserting
+    // --gate-green. Its AlreadyMerged record describes the label attempt,
+    // not the head that was watched. Keep the original hold for retries.
+    let Some(previous) = records_for_pr(db, request.issue, request.pr_number, false)?
+        .rfind(|record| !preserves_deep_watch(&record.outcome, record.evidence.as_ref()))
+    else {
+        return Ok(None);
+    };
+    if previous.outcome.hold().is_none() {
+        return Ok(None);
+    }
+    let pr = gh::pr_snapshot(gh, &request.issue.repo, request.pr_number)?;
+    if pr.head_ref_name != super::worktree::branch_name(request.issue) {
+        return Ok(None);
+    }
+    if pr.state.eq_ignore_ascii_case("closed") && !request.dry_run {
+        let key = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
+        db.delete_drawer(&super::logical_drawer_id(&key))?;
+        return Ok(None);
+    }
+    if !pr.state.eq_ignore_ascii_case("merged")
+        || pr.head_ref_oid.is_empty()
+        || !matches!(
+            gh::open_pr_for_branch(gh, &request.issue.repo, &pr.head_ref_name)?,
+            gh::PrLookup::None
+        )
+    {
+        return Ok(None);
+    }
+    let head_sha = pr.head_ref_oid.clone();
+    let gate_green = green == head_sha && previous.head_sha.as_ref() == Some(&head_sha);
+    let confirmed = MergeRequest {
+        gate_green,
+        ..*request
+    };
+    let outcome = MergeOutcome::AlreadyMerged {
+        head_sha: head_sha.clone(),
+    };
+    let evidence = if gate_green { previous.evidence } else { None };
+    let execution = finish(db, gh, &confirmed, outcome, Some(pr), evidence)?;
+    Ok(Some((execution, head_sha, gate_green)))
 }
 
 /// Append a merge record to the issue's lineage.
@@ -1724,6 +2088,7 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
     validate_repo(&record.issue.repo)?;
 
     let body = MergeBody {
+        evidence: record.evidence.clone(),
         issue: record.issue.canonical(),
         repo: record.issue.repo.clone(),
         issue_number: record.issue.number,
@@ -1757,6 +2122,17 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
             1.0,
             None,
         )?;
+        if !body.dry_run {
+            let key = deep_key(&body.repo, body.issue_number, body.pr_number);
+            // Keep the watch through pending label cleanup or an unreadable
+            // assessment, which tells us nothing about a previous Deep tier.
+            let preserve = preserves_deep_watch(&body.outcome, body.evidence.as_ref());
+            if watches_deep(record) {
+                watch_deep(tx, record)?;
+            } else if !preserve && super::read_current(db, &key)?.is_some() {
+                Database::delete_drawer_tx(tx, &super::logical_drawer_id(&key))?;
+            }
+        }
         Database::wal_log_tx(
             tx,
             "autopilot_record_merge",
@@ -1777,6 +2153,8 @@ pub fn record_merge(db: &Database, record: &MergeRecord) -> Result<String, Memor
 /// One recorded merge attempt, read back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordedMergeSummary {
+    #[serde(default)]
+    pub evidence: Option<Report>,
     /// The drawer this was read out of, so a caller that decides *not* to
     /// append a duplicate can still name the record that says the same
     /// thing.
@@ -1822,6 +2200,7 @@ impl RecordedMergeSummary {
             && self.pr_number == candidate.pr_number
             && self.gate_green == candidate.gate_green
             && self.dry_run == candidate.dry_run
+            && self.evidence == candidate.evidence
             && self.outcome == candidate.outcome
             && self.base_branch == candidate.base_branch
             && self.head_sha == candidate.head_sha
@@ -1857,6 +2236,7 @@ pub fn merges_for_issue(
         };
         let body: MergeBody = serde_json::from_str(&drawer.content)?;
         records.push(RecordedMergeSummary {
+            evidence: body.evidence,
             drawer_id: object_entity.name.clone(),
             issue: body.issue,
             pr_number: body.pr_number,
@@ -1892,6 +2272,15 @@ fn last_record_for_pr(
     pr_number: u64,
     dry_run: bool,
 ) -> Result<Option<RecordedMergeSummary>, MemoryError> {
+    Ok(records_for_pr(db, issue, pr_number, dry_run)?.next_back())
+}
+
+fn records_for_pr(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    dry_run: bool,
+) -> Result<impl DoubleEndedIterator<Item = RecordedMergeSummary>, MemoryError> {
     let records = merges_for_issue(db, issue)?;
     // Filtered on the issue for the reason `says_the_same_as` compares it:
     // `repo_slug` collapses `owner/repo` and `owner-repo` onto one lineage
@@ -1904,7 +2293,7 @@ fn last_record_for_pr(
     // exact match would miss this issue's own records whenever the caller
     // spelled the repo differently.
     let canonical = issue.canonical();
-    Ok(records.into_iter().rfind(|r| {
+    Ok(records.into_iter().filter(move |r| {
         r.issue.eq_ignore_ascii_case(&canonical) && r.pr_number == pr_number && r.dry_run == dry_run
     }))
 }
@@ -1949,6 +2338,15 @@ pub(crate) fn latest_review_for_pr(
 }
 
 #[cfg(test)]
+pub(super) fn exercise_guard_chain(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    req: &MergeRequest,
+) -> Result<MergeExecution, MemoryError> {
+    execute_guarded(db, gh, req, |_, _| Ok((None, None)))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::autopilot::gh::testing::ScriptedGh;
@@ -1956,6 +2354,16 @@ mod tests {
     use crate::autopilot::review::{
         record_review, HoldReason, ReviewOutcome, ReviewRecord, ReviewVerdict, RiskClass,
     };
+
+    // The existing scripted GitHub tests exercise the guard chain after
+    // assessment validation. Public entry points are covered separately.
+    fn execute_merge(
+        db: &Database,
+        gh: &mut dyn GhRunner,
+        req: &MergeRequest,
+    ) -> Result<MergeExecution, MemoryError> {
+        super::exercise_guard_chain(db, gh, req)
+    }
 
     fn issue() -> IssueRef {
         IssueRef::new("owner/repo", 42)
@@ -2103,6 +2511,23 @@ mod tests {
             dry_run,
             round_limit: None,
         }
+    }
+
+    #[test]
+    fn enforce_no_configuration_cannot_merge_a_legacy_pass() {
+        let database = db();
+        store_review(&database, 7, Some(HEAD), pass_outcome());
+        let mut gh_runner = ScriptedGh::new(vec![
+            Ok(pr_view_ok("OPEN", HEAD)),
+            Ok(unprotected()),
+            Ok(no_rules()),
+        ]);
+        let exec = super::execute_merge(&database, &mut gh_runner, &request(true)).unwrap();
+        assert_eq!(
+            serde_json::to_value(exec).unwrap()["hold"],
+            "missing_evidence"
+        );
+        assert_eq!(gh_runner.seen.len(), 1);
     }
 
     // ── the happy path ──────────────────────────────────────────────────

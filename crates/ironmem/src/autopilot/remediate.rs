@@ -1564,6 +1564,7 @@ unbounded reason grows each dispatch's input cost without limit"
         record_merge(
             db,
             &MergeRecord {
+                evidence: None,
                 issue: on.clone(),
                 pr_number,
                 gate_green: true,

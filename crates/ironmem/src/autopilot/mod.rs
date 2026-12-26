@@ -221,6 +221,7 @@ pub mod coordinator;
 pub mod dispatch;
 pub mod dispatch_state;
 pub mod evidence;
+pub mod evidence_report;
 pub mod focused;
 pub mod gate_config;
 pub mod gh;
