@@ -295,8 +295,8 @@ mod stages {
         });
     }
 
-    struct Daemon(std::process::Child);
-    impl Drop for Daemon {
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -325,9 +325,59 @@ mod stages {
         response
     }
 
+    fn fresh_client(f: &Fixture, model: &Path, socket: &Path) -> Value {
+        let mut proxy = KillOnDrop(
+            f.command("trusted", "real", model)
+                .env("IRONMEM_AUTO_BOOTSTRAP", "0")
+                .args(["serve", "--no-autospawn", "--connect"])
+                .arg(socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = proxy.0.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+        )
+        .unwrap();
+        // Keep stdin open until the proxy has delivered its reply.
+        let mut line = String::new();
+        BufReader::new(proxy.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        drop(input);
+        assert!(proxy.0.wait().unwrap().success());
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        response
+    }
+
+    fn walk_files(f: &Fixture) -> Vec<PathBuf> {
+        ignore::WalkBuilder::new(&f.workspace)
+            .git_global(false)
+            .parents(false)
+            .build()
+            .map(|entry| entry.unwrap().into_path())
+            .filter(|path| path.is_file())
+            .collect()
+    }
+
+    fn read_and_hash(paths: &[PathBuf]) -> usize {
+        let mut count = 0;
+        for path in paths {
+            let content = fs::read_to_string(path).unwrap();
+            std::hint::black_box(format!("{:x}", Sha256::digest(content.trim().as_bytes())));
+            count += 1;
+        }
+        count
+    }
+
     fn measure_daemon(f: &Fixture, model: &Path, n: usize) {
         let socket = f.root.join("daemon.sock");
-        let mut daemon = Daemon(
+        let mut daemon = KillOnDrop(
             f.command("trusted", "real", model)
                 .env("IRONMEM_AUTO_BOOTSTRAP", "0")
                 .args(["serve", "--listen"])
@@ -360,7 +410,11 @@ mod stages {
             assert!(start.elapsed().as_secs() < 120 && daemon.0.try_wait().unwrap().is_none());
             std::thread::sleep(Duration::from_millis(100));
         }
-        let ping = || timed(|| request(&socket, "initialize", json!({}))).1;
+        let ping = || {
+            let (reply, ms) = timed(|| fresh_client(f, model, &socket));
+            assert!(reply["result"]["protocolVersion"].is_string(), "{reply}");
+            ms
+        };
         let db = Database::open(&f.db).unwrap();
         let mut first = vec![];
         let mut next = vec![];
@@ -423,27 +477,11 @@ mod stages {
         });
         let (index, build) = timed(|| ironrace_core::VectorIndex::build(&vectors, 100));
         assert_eq!(index.len(), rows);
-        let (count, scan) = timed(|| {
-            let mut count = 0;
-            for entry in ignore::WalkBuilder::new(&f.workspace)
-                .git_global(false)
-                .parents(false)
-                .build()
-            {
-                let entry = entry.unwrap();
-                if entry.path().is_file() {
-                    let content = fs::read_to_string(entry.path()).unwrap();
-                    std::hint::black_box(format!(
-                        "{:x}",
-                        Sha256::digest(content.trim().as_bytes())
-                    ));
-                    count += 1;
-                }
-            }
-            count
-        });
+        let (paths, walk) = timed(|| walk_files(f));
+        assert_eq!(paths.len(), f.files);
+        let (count, hash) = timed(|| read_and_hash(&paths));
         assert_eq!(count, f.files);
-        eprintln!("{rows} rows open={open:.2} checksum={checksum:.2} load={load:.2} vectors={read:.2} build={build:.2} scan={scan:.2} ms");
+        eprintln!("{rows} rows open={open:.2} checksum={checksum:.2} load={load:.2} vectors={read:.2} build={build:.2} walk={walk:.2} read_hash={hash:.2} ms");
         let path = f.workspace.join("note-0.md");
         let source = path.to_str().unwrap();
         let mut embeds = vec![];

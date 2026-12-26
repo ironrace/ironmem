@@ -295,7 +295,7 @@ cannot separate index construction, scanning, and database work.
 
 ### Stage timings and dispatch choice (#418)
 
-On the same host and model, using the release binary at `ec2839e0` with
+On the same host and model, using the release binary at `e7e79228` with
 the new Unix-only test, run the stage measurements separately.
 
 ```sh
@@ -304,14 +304,17 @@ cargo test --release -p ironmem --test hook_mining_cost hook_stage_cost -- --ign
 
 **Choose a detached worker.** From a small parent before loading any
 model or index, constructing and spawning the real `ironmem --version`
-command with its own process group and null streams took 0.29 / 0.81 /
-1.58 ms (median / p95 / maximum, 20 samples). The p95 is below the
+command with its own process group and null streams took 0.37 / 1.09 /
+1.19 ms (median / p95 / maximum, 20 samples). The p95 is below the
 60 ms added startup budget. Waiting for and verifying exit happened
 outside the timer. This measures launch overhead only.
 
 The daemon uses `serve --listen` with auto-bootstrap disabled and the same
-temporary paths and cleared environment as the hooks. Every request opens
-a fresh Unix socket. After warm-up, an external SQLite connection replaces
+temporary paths and cleared environment as the hooks. Search probes open
+fresh Unix sockets directly. Each idle or busy client measurement launches
+a separate `ironmem serve --no-autospawn --connect <socket>` process
+and includes startup, the initialize request
+and reply, and clean exit. After warm-up, an external SQLite connection replaces
 one seeded drawer with a nonzero vector and verifies that the vector
 generation advanced. The first unfiltered `search` for `Benchmark context`
 (limit five) pays the rebuild cost. A second client issues `initialize`
@@ -320,29 +323,29 @@ complete. Idle measurements use the same `initialize` call before the write.
 
 | Seed rows | Samples | Idle client | Client during rebuild | First search | Next search |
 |---|---:|---:|---:|---:|---:|
-| 1k | 20 | 0.05 / 0.06 / 0.10 | 426.15 / 460.50 / 486.18 | 531.15 / 565.49 / 589.36 | 7.16 / 7.99 / 8.43 |
-| 40k | 5 | 0.06 / 0.23 | 9203.51 / 9416.71 | 9308.50 / 9521.71 | 50.25 / 51.15 |
+| 1k | 20 | 6.07 / 6.38 / 6.62 | 440.91 / 465.77 / 479.22 | 545.15 / 570.00 / 583.32 | 7.56 / 8.40 / 11.95 |
+| 40k | 5 | 6.85 / 8.09 | 9811.41 / 10262.11 | 9915.40 / 10366.13 | 51.99 / 56.62 |
 
 Times are milliseconds, median / p95 / maximum for 20 samples and
 median / maximum for five. **Allow 60 seconds between runs that write.**
-The slowest first search at 40k took 9521.71 ms, well above the 250 ms
+The slowest first search at 40k took 10366.13 ms, well above the 250 ms
 threshold for choosing a delay over zero. Spacing writes limits rebuild
 frequency. It leaves the first reader exposed to the full rebuild.
 
 The stage test uses a separate seeded store. Open includes migration and
 WAL pruning. Vector loading includes cloning for HNSW, built with
-`ef_construction=100`. The walk reads and hashes each short Markdown
-file with SHA-256. The first six stages are single observations. The last
-two show median / p95 / maximum over 20 replacements after one initial
+`ef_construction=100`. The walk collects file paths. A separate pass reads
+each short Markdown file and hashes it with SHA-256. The first seven stages
+are single observations. The last two show median / p95 / maximum over 20 replacements after one initial
 insert. Each file contributes one chunk to `embed_batch` and one SQLite
 transaction deleting by source path and inserting the new drawer.
 
-| Files / rows | Open | Checksum | Load model | Load vectors | Build HNSW | Walk/read/hash | Embed chunk | Replace file |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100 / 1k | 0.42 | 760.62 | 151.54 | 1.54 | 522.64 | 6.92 | 5.43 / 5.76 / 5.80 | 0.94 / 1.04 / 1.24 |
-| 2000 / 40k | 0.46 | 871.31 | 206.37 | 108.26 | 9353.31 | 169.17 | 5.46 / 5.57 / 5.73 | 25.77 / 26.32 / 26.72 |
+| Files / rows | Open | Checksum | Load model | Load vectors | Build HNSW | Walk | Read/hash | Embed chunk | Replace file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 / 1k | 0.49 | 780.98 | 187.55 | 1.67 | 549.44 | 5.90 | 0.87 | 5.87 / 7.19 / 7.53 | 1.06 / 1.23 / 1.44 |
+| 2000 / 40k | 0.50 | 884.05 | 178.22 | 125.51 | 9426.55 | 4.49 | 32.07 | 5.70 / 6.14 / 8.99 | 26.23 / 28.14 / 30.16 |
 
-The estimates below sum the first six stages and add the median embed
+The estimates below sum the first seven stages and add the median embed
 and replacement costs per changed file. Noop drops the model and embed
 terms. First mine uses replacement cost as a proxy for inserting each
 file into a growing store. Cells show estimated milliseconds and signed
@@ -350,13 +353,13 @@ difference from the trusted Stop measurements above.
 
 | Files / rows | Embedding | First | Unchanged | Five changed |
 |---|---|---:|---:|---:|
-| 100 / 1k | Real | 2080.68 (−8.7%) | 1443.68 (−10.1%) | 1475.53 (−8.3%) |
-| 100 / 1k | Noop | 625.52 (−4.4%) | 531.52 (−8.0%) | 536.22 (−6.6%) |
-| 2000 / 40k | Real | 73168.88 (−7.2%) | 10708.88 (+0.2%) | 10865.03 (−3.6%) |
-| 2000 / 40k | Noop | 61171.20 (+0.1%) | 9631.20 (−0.5%) | 9760.05 (−0.2%) |
+| 100 / 1k | Real | 2219.90 (−2.5%) | 1526.90 (−4.9%) | 1561.55 (−2.9%) |
+| 100 / 1k | Noop | 664.37 (+1.6%) | 558.37 (−3.4%) | 563.67 (−1.9%) |
+| 2000 / 40k | Real | 74511.39 (−5.5%) | 10651.39 (−0.4%) | 10811.04 (−4.0%) |
+| 2000 / 40k | Noop | 62049.12 (+1.5%) | 9589.12 (−0.9%) | 9720.27 (−0.6%) |
 
 All twelve estimates fall within 15%. The stage test omits process
 startup and teardown, manifest bookkeeping and previously mined vectors
-on repeat runs. At 40k, rebuilding HNSW alone takes 9.35 seconds even
+on repeat runs. At 40k, rebuilding HNSW alone takes 9.43 seconds even
 when no file has changed. The release stage command passed one test in
-178.68 seconds, with three filtered out.
+182.40 seconds, with three filtered out.
