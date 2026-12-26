@@ -1198,6 +1198,21 @@ struct ReviewBody {
     /// post every such follow-up a second time.
     #[serde(default)]
     follow_up_post_tracked: bool,
+    /// Actual votes on a held assessment, used only for later prompts and
+    /// nonblocking follow-ups. A hold never supplies an aggregate verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_votes: Vec<ReviewVerdict>,
+}
+
+impl ReviewBody {
+    fn has_context(&self) -> bool {
+        (self.process_success && self.verdict.is_some()) || !self.held_votes.is_empty()
+    }
+
+    fn has_objection(&self) -> bool {
+        self.verdict == Some(ReviewVerdict::NeedsChanges)
+            || self.held_votes.contains(&ReviewVerdict::NeedsChanges)
+    }
 }
 
 /// What [`record_review`] persisted.
@@ -1215,12 +1230,13 @@ pub struct RecordedReview {
 /// same reason: a NEEDS CHANGES review followed by a PASS review of the same
 /// PR are two facts, and keying them would destroy the first.
 pub fn record_review(db: &Database, record: &ReviewRecord) -> Result<RecordedReview, MemoryError> {
-    db.with_transaction(|tx| record_review_tx(tx, record))
+    db.with_transaction(|tx| record_review_tx(tx, record, vec![]))
 }
 
 pub(crate) fn record_review_tx(
     tx: &rusqlite::Transaction<'_>,
     record: &ReviewRecord,
+    held_votes: Vec<ReviewVerdict>,
 ) -> Result<RecordedReview, MemoryError> {
     validate_repo(&record.issue.repo)?;
 
@@ -1260,6 +1276,7 @@ pub(crate) fn record_review_tx(
         follow_up_truncated: follow_up_scrub.as_ref().is_some_and(|o| o.truncated),
         round: record.round.clone(),
         follow_up_post_tracked: true,
+        held_votes,
     };
 
     let content = serde_json::to_string(&body)?;
@@ -1501,7 +1518,7 @@ pub(crate) fn unposted_follow_ups(
             .head_sha
             .as_deref()
             .is_some_and(|sha| sha.eq_ignore_ascii_case(head_sha));
-        let judged = body.process_success && body.verdict.is_some();
+        let judged = body.has_context();
         let Some(text) = body.follow_up.filter(|t| !t.trim().is_empty()) else {
             continue;
         };
@@ -1591,6 +1608,10 @@ pub(crate) fn restamp_review_for_test(db: &Database, drawer_id: &str, at: &str) 
 /// [`HoldReason::ReviewerDidNotRun`] by [`review_pr`], so the distinction is
 /// for the operator reading the error, not for control flow.
 pub trait ReviewRunner {
+    /// Live CLI policy. Legacy injected runners have no structured provider.
+    fn settings(&self) -> Option<&super::coordinator::Settings> {
+        None
+    }
     /// Return a hosted result and its authoritative head, or None for a local harness.
     /// A hosted attempt counts against the unpriced review cap.
     fn remote_review(
@@ -1975,6 +1996,7 @@ pub enum ReviewerKind {
     Muse,
     /// `codex exec`. Still supported; requires a Codex subscription.
     Codex,
+    Claude,
     /// Hosted Codex GitHub app review.
     CodexGithub,
 }
@@ -1985,6 +2007,7 @@ impl ReviewerKind {
         match self {
             ReviewerKind::Muse => "muse",
             ReviewerKind::Codex => "codex",
+            ReviewerKind::Claude => "claude",
             ReviewerKind::CodexGithub => "codex-github",
         }
     }
@@ -1998,6 +2021,7 @@ impl ReviewerKind {
         match s.trim().to_lowercase().as_str() {
             "muse" => Some(ReviewerKind::Muse),
             "codex" => Some(ReviewerKind::Codex),
+            "claude" => Some(ReviewerKind::Claude),
             "codex-github" => Some(ReviewerKind::CodexGithub),
             _ => None,
         }
@@ -2005,7 +2029,7 @@ impl ReviewerKind {
 
     /// Every spelling [`parse`](Self::parse) accepts, for error messages and
     /// for the CLI's own help text — so the two can never drift apart.
-    pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github"];
+    pub const ALL: &'static [&'static str] = &["muse", "codex", "codex-github", "claude"];
 
     /// Validate reviewer-specific options without resolving a binary.
     pub fn validate_model(self, model: Option<&str>) -> Result<(), MemoryError> {
@@ -2022,6 +2046,11 @@ impl ReviewerKind {
     pub fn resolve(self, model: Option<String>) -> Result<Box<dyn ReviewRunner>, MemoryError> {
         self.validate_model(model.as_deref())?;
         Ok(match self {
+            ReviewerKind::Claude => {
+                return Err(MemoryError::Config(
+                    "Claude requires the structured review coordinator".into(),
+                ))
+            }
             ReviewerKind::Muse => Box::new(MuseReviewer::resolve(model)?),
             ReviewerKind::Codex => Box::new(CodexReviewer::resolve(model)?),
             ReviewerKind::CodexGithub => Box::new(GithubReviewer {
@@ -2104,6 +2133,7 @@ impl ReviewRunner for CodexReviewer {
 }
 
 /// Inputs to [`review_pr`].
+#[derive(Clone)]
 pub struct ReviewRequest<'a> {
     pub issue: &'a IssueRef,
     pub pr_number: u64,
@@ -2145,6 +2175,13 @@ pub struct ReviewRequest<'a> {
 /// The result of reviewing one PR.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PrReview {
+    /// Whether this invocation launched any reviewer. Legacy injected
+    /// runners use the pre-coordinator refusal convention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatched: Option<bool>,
+    /// Available to report builders. Never serialize raw paths or test source.
+    #[serde(skip)]
+    pub assessment: Option<super::assessment::Assessment>,
     #[serde(serialize_with = "serialize_issue")]
     pub issue: IssueRef,
     pub pr_number: u64,
@@ -2384,7 +2421,7 @@ pub enum ReviewRefusal {
 impl PrReview {
     /// Whether a reviewer process was actually launched.
     pub fn dispatched(&self) -> bool {
-        self.refusal.is_none()
+        self.dispatched.unwrap_or_else(|| self.refusal.is_none())
     }
 
     /// The plain-text report `ironmem autopilot review` prints without
@@ -2483,7 +2520,13 @@ impl PrReview {
             None if self.outcome.timed_out => format!("review: timed out / {:?}", self.decision),
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
-        if self.round.is_none() && self.refusal.is_none() && self.outcome.risk_class.is_none() {
+        if self.refusal.is_none()
+            && ((self.round.is_none() && self.outcome.risk_class.is_none())
+                || self
+                    .assessment
+                    .as_ref()
+                    .is_some_and(|a| !a.missing_or_skipped.is_empty()))
+        {
             if let Some(reason) = &self.outcome.reason {
                 lines.push(format!(
                     "review reason: {}",
@@ -2582,9 +2625,9 @@ where
 /// What the earlier judged reviews of a PR already covered (#403): the
 /// inputs of a later round's prompt.
 #[derive(Debug, Clone, PartialEq)]
-struct LaterRoundContext {
+pub(super) struct LaterRoundContext {
     /// The head the most recent judged review of this PR read.
-    last_judged_head: String,
+    pub(super) last_judged_head: String,
     /// The head now under review. `last_judged_head` is a strict ancestor
     /// of it, with no merge commit between them.
     head_sha: String,
@@ -2603,6 +2646,22 @@ struct LaterRoundContext {
 }
 
 impl LaterRoundContext {
+    pub(super) fn structured_context(&self) -> String {
+        use super::review_prompt::quote_earlier;
+        let job = if self.last_review_asked_for_changes {
+            "Verify the fix against the earlier findings."
+        } else {
+            "Check the new commits for reopened findings."
+        };
+        format!(
+            "Later round from {} to {}. {job}\n{}{}",
+            self.last_judged_head,
+            self.head_sha,
+            quote_earlier(&self.earlier_findings, "finding").unwrap_or_default(),
+            quote_earlier(&self.earlier_follow_ups, "follow-up").unwrap_or_default()
+        )
+    }
+
     fn prompt_inputs(&self) -> super::review_prompt::LaterRound<'_> {
         super::review_prompt::LaterRound {
             last_judged_head: &self.last_judged_head,
@@ -2619,7 +2678,7 @@ impl LaterRoundContext {
 /// reviewed instead.
 ///
 /// A later round needs all of: an earlier review of **this** PR that judged
-/// (#350 — a crashed or verdict-less run read nothing), a recorded head on
+/// (including individual structured votes on a hold, excluding failed runs), a recorded head on
 /// the most recent one, a recorded base on it equal to the base under review,
 /// that head being a strict ancestor of the one under review in the
 /// reviewer's checkout, and no merge commit between the two. Anything else —
@@ -2636,7 +2695,7 @@ impl LaterRoundContext {
 /// still a later round. Only the reasons of rounds that returned
 /// `needs_changes` are quoted as findings, and only reviews against the
 /// current base are quoted at all.
-fn later_round_context(
+pub(super) fn later_round_context(
     db: &Database,
     request: &ReviewRequest,
     head_sha: Option<&str>,
@@ -2651,12 +2710,14 @@ fn later_round_context(
     // `ironrace/ironmem` read each other's reviews, and an exact comparison
     // would drop a genuine earlier round and restart at round one.
     let canonical = request.issue.canonical();
-    let mut judged: Vec<RecordedReviewSummary> = reviews_for_issue(db, request.issue)?
+    let mut judged: Vec<_> = review_bodies(db, request.issue)?
         .into_iter()
+        .rev() // review_bodies is newest first
+        .map(|(_, _, body)| body)
         .filter(|r| {
             r.issue.eq_ignore_ascii_case(&canonical)
                 && r.pr_number == request.pr_number
-                && r.judged()
+                && r.has_context()
         })
         .collect();
     // The most recent judged review must have read this same base: after a
@@ -2667,7 +2728,7 @@ fn later_round_context(
     let Some(last) = judged.last() else {
         return Ok(Err(WholePrReason::NoEarlierJudgedReview));
     };
-    if last.risk_class.is_none() {
+    if last.risk_class.is_none() && last.held_votes.is_empty() {
         return Ok(Err(WholePrReason::LastJudgedClassMissing));
     }
     match last.base_branch.as_deref() {
@@ -2680,7 +2741,7 @@ fn later_round_context(
     let Some(last_judged_head) = last.head_sha.clone() else {
         return Ok(Err(WholePrReason::LastJudgedHeadUnrecorded));
     };
-    let last_review_asked_for_changes = last.verdict == Some(ReviewVerdict::NeedsChanges);
+    let last_review_asked_for_changes = last.has_objection();
     if last_judged_head.eq_ignore_ascii_case(head_sha) {
         return Ok(Err(WholePrReason::SameHeadAsLastJudged));
     }
@@ -2707,7 +2768,7 @@ fn later_round_context(
     let mut earlier_findings = Vec::new();
     let mut earlier_follow_ups = Vec::new();
     for review in judged {
-        if review.verdict == Some(ReviewVerdict::NeedsChanges) {
+        if review.has_objection() {
             earlier_findings.extend(review.reason);
         }
         earlier_follow_ups.extend(review.follow_up.filter(|text| !text.trim().is_empty()));
@@ -2780,6 +2841,8 @@ pub fn review_pr(
             outcome.judgment(),
         );
         return Ok(PrReview {
+            assessment: None,
+            dispatched: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
             outcome,
@@ -2932,6 +2995,8 @@ pub fn review_pr(
     }
 
     Ok(PrReview {
+        assessment: None,
+        dispatched: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         outcome,
@@ -4503,6 +4568,8 @@ not json at all
 
     fn reported_review(outcome: ReviewOutcome) -> PrReview {
         PrReview {
+            assessment: None,
+            dispatched: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,
             decision: decide_merge(true, "logic", outcome.judgment()),
@@ -5899,7 +5966,10 @@ not json at all
                 "ALL lists {spelling}, which parse() rejects"
             );
         }
-        assert_eq!(ReviewerKind::ALL.len(), 3);
+        assert_eq!(
+            ReviewerKind::ALL,
+            &["muse", "codex", "codex-github", "claude"]
+        );
     }
 
     // ── the Muse reviewer ───────────────────────────────────────────────

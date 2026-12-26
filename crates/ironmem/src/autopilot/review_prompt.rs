@@ -205,7 +205,7 @@ fields is read as no verdict at all, which holds the PR for a human.",
 /// lone carriage return and Unicode's line separators included) starts a
 /// new quoted line, and any other control character becomes a space. The
 /// labels count the quoted texts; they are not round numbers.
-fn quote_earlier(texts: &[String], what: &str) -> Option<String> {
+pub(super) fn quote_earlier(texts: &[String], what: &str) -> Option<String> {
     let texts: Vec<&String> = texts.iter().filter(|t| !t.trim().is_empty()).collect();
     if texts.is_empty() {
         return None;

@@ -160,11 +160,22 @@ pub fn review(
     pr: u64,
     head_sha: Option<&str>,
 ) -> (Option<String>, ReviewOutcome) {
+    review_with_timeout(bin, repo, pr, head_sha, REVIEW_TIMEOUT)
+}
+
+/// A single deadline covers the entire hosted exchange, including polls.
+pub(crate) fn review_with_timeout(
+    bin: &Path,
+    repo: &str,
+    pr: u64,
+    head_sha: Option<&str>,
+    timeout: Duration,
+) -> (Option<String>, ReviewOutcome) {
     poll_with_host(
         repo,
         pr,
         head_sha,
-        REVIEW_TIMEOUT,
+        timeout,
         std::env::var("GH_HOST").ok().as_deref(),
         |args, timeout| {
             let mut command = std::process::Command::new(bin);

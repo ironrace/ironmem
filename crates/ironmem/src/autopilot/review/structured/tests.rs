@@ -434,3 +434,11 @@ fn ambiguous_or_incomplete_terminal_meters_do_not_refund_a_launch() {
         assert_eq!(meter(line.as_bytes()), None, "{line}");
     }
 }
+
+#[test]
+fn live_prompt_and_nested_schema_are_byte_exact() {
+    assert_eq!(
+        prompt(&request(Slot::Muse)),
+        include_str!("live_prompt.txt")
+    );
+}
