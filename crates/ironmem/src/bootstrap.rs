@@ -94,7 +94,7 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
         return Ok(BootstrapReport::default());
     }
 
-    let _lock = BootstrapLock::acquire(&app.config.state_dir)?;
+    let store_lock = BootstrapLock::acquire(&app.config.state_dir)?;
 
     let mut report = BootstrapReport::default();
     let global_state_path = global_state_path(&app.config);
@@ -116,15 +116,21 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
         save_json(&global_state_path, &global_state)?;
     }
 
+    // Workspace mining takes its own per-root lock. Do not block unrelated
+    // folders while waiting for that lock or embedding files.
+    drop(store_lock);
     if let Some(workspace) = workspace {
-        let workspace_state_path = workspace_state_path(&app.config, &workspace);
-        let mut workspace_state = load_workspace_state(&workspace_state_path, &workspace)?;
-        if !workspace_state.initial_mine_completed {
-            crate::ingest::mine_directory(app, workspace.to_string_lossy().as_ref())?;
-            workspace_state.initial_mine_completed = true;
-            workspace_state.last_mined_at = Some(chrono::Utc::now().to_rfc3339());
-            save_json(&workspace_state_path, &workspace_state)?;
-            report.initial_mine_ran = true;
+        let root = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.clone());
+        let state = load_workspace_state(&workspace_state_path(&app.config, &root), &root)?;
+        if !state.initial_mine_completed {
+            // mine_directory records successful completion under the lock.
+            match crate::ingest::mine_directory(app, workspace.to_string_lossy().as_ref()) {
+                Ok(()) => report.initial_mine_ran = true,
+                Err(e @ MemoryError::MiningBusy(_)) => tracing::warn!(%e, "Skipping initial mine"),
+                Err(e) => return Err(e),
+            }
         }
         report.workspace_root = Some(workspace.display().to_string());
     }

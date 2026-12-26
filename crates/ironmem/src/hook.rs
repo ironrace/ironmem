@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Serialize;
 
-use crate::bootstrap::{
-    ensure_bootstrapped, ensure_store_bootstrapped, record_workspace_mine, resolve_workspace_root,
-};
+use crate::bootstrap::{ensure_bootstrapped, ensure_store_bootstrapped, resolve_workspace_root};
 use crate::config::Config;
 use crate::db::drawers::{generate_id, RecallScope, REVIEW_WING};
 use crate::diary;
@@ -402,11 +400,18 @@ fn run_hook_with_input(
             }
         }
         name if hook_mines_workspace(name) => {
-            bootstrap(&app)?;
+            // This hook always mines when trusted. Avoid a second five-second
+            // lock wait on first use by bootstrapping only the store here.
+            ensure_store_bootstrapped(&app)?;
             if allows_writes {
                 if let Some(root) = workspace_root.as_deref() {
-                    mine_directory(&app, root.to_string_lossy().as_ref())?;
-                    record_workspace_mine(&app.config, root)?;
+                    match mine_directory(&app, root.to_string_lossy().as_ref()) {
+                        Ok(()) => {}
+                        Err(e @ MemoryError::MiningBusy(_)) => {
+                            tracing::warn!(%e, "Skipping hook mine")
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
 
                 let stored_review = persist_transcript_review(

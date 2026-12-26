@@ -1,5 +1,6 @@
 //! Ingestion pipeline — mine files into memory with incremental updates.
 
+pub mod lock;
 pub mod permission;
 
 use std::collections::{HashMap, HashSet};
@@ -68,6 +69,18 @@ pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
         )));
     }
 
+    let _lock = match lock::RootLock::acquire_within(
+        &app.config.state_dir,
+        &root,
+        std::time::Duration::from_secs(5),
+    ) {
+        Ok(lock) => Some(lock),
+        Err(MemoryError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            tracing::warn!(%e, path = %root.display(), "File locking unsupported, mining without a lock");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let manifest_path = manifest_path_for_root(&app.config.state_dir, &root);
     let mut manifest = load_manifest(&manifest_path, &root)?;
     let current_files = collect_candidate_files(&root, include_hidden_paths())?;
@@ -415,13 +428,14 @@ fn mined_drawer_id(
     format!("{:x}", hasher.finalize())[..32].to_string()
 }
 
+fn root_key(root: &Path) -> String {
+    format!("{:x}", Sha256::digest(root.to_string_lossy().as_bytes()))[..16].to_owned()
+}
+
 fn manifest_path_for_root(state_dir: &Path, root: &Path) -> PathBuf {
-    let mut hasher = Sha256::new();
-    hasher.update(root.to_string_lossy().as_bytes());
-    let key = format!("{:x}", hasher.finalize());
     state_dir
         .join("mine_manifests")
-        .join(format!("{}.json", &key[..16]))
+        .join(format!("{}.json", root_key(root)))
 }
 
 fn load_manifest(path: &Path, root: &Path) -> Result<MineManifest, MemoryError> {
