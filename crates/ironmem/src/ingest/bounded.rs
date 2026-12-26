@@ -14,20 +14,22 @@ use crate::ingest::{
     PreparedFile,
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Complete,
-    Partial,
-    Busy,
-    Refused,
-    Failed,
-}
+use crate::ingest::status::Failure;
+pub(crate) use crate::ingest::status::{Outcome, RunResult};
 
-pub(crate) struct RunResult {
-    pub outcome: Outcome,
-    pub files: usize,
-    pub chunks: usize,
-    pub files_left: usize,
+const MAX_FAILURES: u8 = 3;
+
+impl RunResult {
+    fn failed_file(&mut self, change: scan::Change, stage: &str) {
+        let key = change.path.display().to_string();
+        self.error
+            .get_or_insert_with(|| format!("{stage} failed for {key}"));
+        let failure = self.failures.entry(key).or_insert(Failure {
+            hash: change.content_hash,
+            attempts: 0,
+        });
+        failure.attempts += 1;
+    }
 }
 
 pub(crate) fn run(
@@ -37,23 +39,94 @@ pub(crate) fn run(
     limits: &Limits,
     embed: &mut EmbedBatch<'_>,
 ) -> Result<RunResult, MemoryError> {
-    let start = Instant::now();
     let dir = root.as_path();
     let _lock = match RootLock::try_acquire(&config.state_dir, dir) {
         Ok(lock) => lock,
         Err(MemoryError::MiningBusy(_)) => {
             return Ok(RunResult {
+                root: dir.to_owned(),
                 outcome: Outcome::Busy,
-                files: 0,
-                chunks: 0,
-                files_left: 0,
+                ..RunResult::default()
             })
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+            crate::ingest::status::record(
+                config,
+                dir,
+                Outcome::Failed,
+                "could not lock workspace",
+            )?;
+            return Err(err);
+        }
     };
+    let mut result = RunResult::start(config, dir)?;
+    let run = mine(db, config, root, limits, embed, &mut result);
+    if run.is_err() {
+        result.outcome = Outcome::Failed;
+        result.error = Some("could not read or save mining state".into());
+    }
+    result.save(config)?;
+    run?;
+    Ok(result)
+}
+
+fn mine(
+    db: &Database,
+    config: &Config,
+    root: &MiningRoot,
+    limits: &Limits,
+    embed: &mut EmbedBatch<'_>,
+    result: &mut RunResult,
+) -> Result<(), MemoryError> {
+    let start = Instant::now();
+    let dir = root.as_path();
     let path = manifest_path_for_root(&config.state_dir, dir);
     let mut manifest = load_manifest(&path, dir)?;
-    let scan = scan::scan(root, &manifest, limits);
+    let mut scan = scan::scan(root, &manifest, limits);
+    result.walk_incomplete = !scan.complete;
+    result.oversized_count = scan.oversized.count;
+    result.oversized = scan.oversized.samples;
+    let empty = scan.listed.is_empty() && result.oversized_count == 0 && !manifest.files.is_empty();
+    if empty && scan.complete {
+        result.error = Some("workspace unexpectedly empty".into());
+    }
+    let mut missing: Vec<_> = manifest
+        .files
+        .keys()
+        .filter(|key| !scan.listed.contains(*key))
+        .cloned()
+        .collect();
+    missing.sort_unstable();
+    result.files_left = scan.changed.len() + missing.len();
+
+    // Retain retry history across incomplete walks for paths not visited.
+    let mut previous = std::mem::take(&mut result.failures);
+    scan.changed.retain(|change| {
+        let key = change.path.display().to_string();
+        let Some(failure) = previous
+            .remove(&key)
+            .filter(|f| f.hash == change.content_hash)
+        else {
+            return true;
+        };
+        let retry = failure.attempts < MAX_FAILURES;
+        result.failures.insert(key, failure);
+        retry
+    });
+    if !scan.complete || empty {
+        result.failures.extend(
+            previous
+                .into_iter()
+                .filter(|(key, _)| !scan.listed.contains(key)),
+        );
+    }
+    if !result.failures.is_empty() {
+        scan.changed.sort_by_cached_key(|change| {
+            result
+                .failures
+                .contains_key(&change.path.display().to_string())
+        });
+    }
     let mut dirty = false;
     for change in scan.refreshed {
         if let Some(entry) = manifest.files.get_mut(&change.path.display().to_string()) {
@@ -66,10 +139,10 @@ pub(crate) fn run(
     let root_has_git = dir.join(".git").exists();
     let mut pending = Vec::new();
     let mut chunks = 0;
-    let mut files_left = scan.changed.len();
+
     for (attempt, change) in scan.changed.into_iter().enumerate() {
         if attempt > 0
-            && (pending.len() >= limits.max_files
+            && (attempt >= limits.max_files
                 || chunks > limits.max_chunks
                 || start.elapsed() >= limits.max_time)
         {
@@ -83,17 +156,25 @@ pub(crate) fn run(
             continue;
         }
         let prepared = PreparedFile::new(dir, root_has_git, &file)?;
-        if !pending.is_empty() && chunks + prepared.chunks.len() > limits.max_chunks {
+        if attempt > 0 && chunks + prepared.chunks.len() > limits.max_chunks {
             break;
         }
-        let embeddings = prepared.embed(embed)?;
         chunks += prepared.chunks.len();
+        let Ok(embeddings) = prepared.embed(embed) else {
+            result.failed_file(change, "embed");
+            continue;
+        };
         pending.push((prepared, embeddings, change));
     }
 
-    let files = pending.len();
     for (prepared, embeddings, change) in pending {
-        prepared.write(db, &embeddings)?;
+        if prepared.write(db, &embeddings).is_err() {
+            result.failed_file(change, "write");
+            continue;
+        }
+        result.failures.remove(&prepared.source_file);
+        result.files += 1;
+        result.chunks += prepared.chunks.len();
         manifest.files.insert(
             prepared.source_file,
             MineManifestEntry {
@@ -104,24 +185,44 @@ pub(crate) fn run(
                 mtime_ns: change.mtime_ns,
             },
         );
-        files_left -= 1;
+        result.files_left -= 1;
         dirty = true;
     }
+    if scan.complete && !empty {
+        for key in missing.into_iter().take(limits.max_removals) {
+            if db
+                .with_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
+                .is_err()
+            {
+                result
+                    .error
+                    .get_or_insert_with(|| format!("removal failed for {key}"));
+                continue;
+            }
+            manifest.files.remove(&key);
+            result.removed += 1;
+            result.files_left -= 1;
+            dirty = true;
+        }
+    }
+    result.given_up = result
+        .failures
+        .iter()
+        .filter(|(_, f)| f.attempts >= MAX_FAILURES)
+        .map(|(name, _)| name.clone())
+        .collect();
     if dirty {
         save_manifest(&path, &manifest)?;
     }
-    let outcome = if scan.complete && files_left == 0 {
+    result.outcome = if result.error.is_some() {
+        Outcome::Failed
+    } else if scan.complete && result.files_left == 0 {
         record_workspace_mine(config, dir)?;
         Outcome::Complete
     } else {
         Outcome::Partial
     };
-    Ok(RunResult {
-        outcome,
-        files,
-        chunks,
-        files_left,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -173,6 +274,7 @@ mod tests {
         let lock = RootLock::try_acquire(state, root.as_path()).unwrap();
         let busy = run(&app.db, &app.config, &root, &limits, &mut |_| panic!()).unwrap();
         assert_eq!(busy.outcome, Outcome::Busy);
+        assert!(!state.join("mine_status").exists());
         assert!(!manifest_path_for_root(state, root.as_path()).exists());
         drop(lock);
         for expected in [64, 64, 64, 8] {
@@ -317,5 +419,239 @@ mod tests {
         .unwrap();
         assert_eq!((result.outcome, result.files), (Outcome::Partial, 1));
         assert_eq!(app.db.get_drawers(None, None, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn removes_only_after_nonempty_complete_walk_and_within_budget() {
+        let (_tmp, app, root) = fixture();
+        let once =
+            |limits: Limits| run(&app.db, &app.config, &root, &limits, &mut vectors).unwrap();
+        let count = || app.db.get_drawers(None, None, 10).unwrap().len();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(root.as_path().join(name), name).unwrap();
+        }
+        once(Limits::default());
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::remove_file(root.as_path().join(name)).unwrap();
+        }
+        assert_eq!(once(Limits::default()).files_left, 3);
+        assert_eq!(count(), 3);
+        fs::write(root.as_path().join("a.txt"), "a.txt").unwrap();
+        fs::write(root.as_path().join("b.txt"), "x".repeat(512 * 1024 + 1)).unwrap();
+        once(Limits {
+            max_entries: 1,
+            ..Limits::default()
+        });
+        assert_eq!(count(), 3);
+        assert_eq!(
+            once(Limits {
+                max_removals: 1,
+                ..Limits::default()
+            })
+            .files_left,
+            1
+        );
+        assert_eq!(count(), 2);
+        assert_eq!(once(Limits::default()).outcome, Outcome::Complete);
+        assert_eq!(count(), 1);
+        let row = &app.db.get_drawers(None, None, 1).unwrap()[0];
+        assert_eq!(row.content, "a.txt");
+    }
+
+    #[test]
+    fn embed_and_transaction_failures_keep_old_rows_defer_then_pause_until_new_hash() {
+        let (_tmp, app, root) = fixture();
+        let bad = root.as_path().join("bad.txt");
+        let once = |embed: &mut EmbedBatch<'_>| {
+            run(&app.db, &app.config, &root, &Limits::default(), embed).unwrap()
+        };
+        fs::write(&bad, "original").unwrap();
+        once(&mut vectors);
+        let old_hash = || {
+            load_manifest(
+                &manifest_path_for_root(&app.config.state_dir, root.as_path()),
+                root.as_path(),
+            )
+            .unwrap()
+            .files[&bad.display().to_string()]
+                .content_hash
+                .clone()
+        };
+        let before = old_hash();
+        fs::write(&bad, "private input").unwrap();
+        for i in 0..4 {
+            let good = root.as_path().join(format!("good{i}.txt"));
+            fs::write(&good, "valid").unwrap();
+            fs::File::open(&good)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(60))
+                .unwrap();
+            let mut seen = Vec::new();
+            let result = once(&mut |chunks| {
+                seen.push(chunks[0].to_owned());
+                if chunks[0] == "valid" {
+                    vectors(chunks)
+                } else if i == 1 {
+                    Ok(vec![])
+                }
+                // length mismatch after transactional delete
+                else {
+                    Err(MemoryError::Validation(chunks[0].into()))
+                }
+            });
+            assert_eq!(
+                seen,
+                match i {
+                    0 => vec!["private input", "valid"],
+                    3 => vec!["valid"],
+                    _ => vec!["valid", "private input"],
+                }
+            );
+            assert_eq!(result.files, 1);
+            assert_eq!(before, old_hash());
+            let rows = app.db.get_drawers(None, None, 10).unwrap();
+            assert_eq!(rows.len(), i + 2);
+            assert!(rows.iter().any(|r| r.content == "original"));
+        }
+        fs::write(&bad, "different").unwrap();
+        assert_eq!(once(&mut vectors).outcome, Outcome::Complete);
+        assert_ne!(before, old_hash());
+    }
+
+    #[test]
+    fn private_status_records_latest_result_per_store_and_no_input() {
+        let (_tmp, mut app, root) = fixture();
+        let big = root.as_path().join("big.md");
+        fs::write(&big, "x".repeat(512 * 1024 + 1)).unwrap();
+        fs::write(root.as_path().join("input.txt"), "private input").unwrap();
+        let once = |config: &Config, embed: &mut EmbedBatch<'_>| {
+            run(&app.db, config, &root, &Limits::default(), embed).unwrap()
+        };
+        once(&app.config, &mut vectors);
+        let status_dir = app.config.state_dir.join("mine_status");
+        let stores = || {
+            fs::read_dir(&status_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+        let first = stores().pop().unwrap();
+        let entry = || {
+            let files = fs::read_dir(&first)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(files.len(), 1);
+            files[0].path()
+        };
+        let snapshot = fs::File::open(entry()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                snapshot.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::write(root.as_path().join("input.txt"), "new private input").unwrap();
+        for _ in 0..3 {
+            once(&app.config, &mut |chunks| {
+                Err(MemoryError::Validation(chunks[0].into()))
+            });
+        }
+        let original: serde_json::Value = serde_json::from_reader(snapshot).unwrap();
+        assert_eq!(original["outcome"], "complete");
+        assert_eq!(original["oversized"][0][0], big.display().to_string());
+        let raw = fs::read_to_string(entry()).unwrap();
+        assert!(!raw.contains("private input"));
+        let last: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(last["error"].as_str().unwrap().contains("embed"));
+        assert_eq!(
+            last["given_up"][0],
+            root.as_path().join("input.txt").display().to_string()
+        );
+        app.config.db_path.set_file_name("another.db");
+        once(&app.config, &mut vectors);
+        assert_eq!(stores().len(), 2);
+        assert_eq!(fs::read_to_string(entry()).unwrap(), raw);
+    }
+
+    #[test]
+    fn failed_embeds_count_toward_chunk_limit() {
+        let (_tmp, app, root) = fixture();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(root.as_path().join(name), name).unwrap();
+        }
+        let mut calls = 0;
+        run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits {
+                max_chunks: 1,
+                ..Limits::default()
+            },
+            &mut |_| {
+                calls += 1;
+                Err(MemoryError::Validation("failure".into()))
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn replay_after_embeds_or_any_committed_prefix_is_idempotent() {
+        for committed in 0..=2 {
+            let (_tmp, app, root) = fixture();
+            let dir = root.as_path();
+            let path = manifest_path_for_root(&app.config.state_dir, dir);
+            let limits = Limits {
+                max_files: 2,
+                ..Limits::default()
+            };
+            let once = || run(&app.db, &app.config, &root, &limits, &mut vectors).unwrap();
+            for name in ["a.txt", "b.txt"] {
+                fs::write(dir.join(name), name).unwrap();
+            }
+            assert_eq!(once().files, 2);
+            let before = fs::read(&path).unwrap();
+            let mut staged = Vec::new();
+            for name in ["a.txt", "b.txt"] {
+                let file_path = dir.join(name);
+                fs::write(&file_path, format!("new {name}")).unwrap();
+                let file = scan::read_candidate(&root, &file_path).unwrap().unwrap();
+                let prepared = PreparedFile::new(dir, false, &file).unwrap();
+                let embeddings = prepared.embed(&mut vectors).unwrap();
+                staged.push((prepared, embeddings));
+            }
+            // Reproduce process death by dropping all uncommitted staging data.
+            {
+                let db = Database::open(&app.config.db_path).unwrap();
+                for (file, embeddings) in staged.into_iter().take(committed) {
+                    file.write(&db, &embeddings).unwrap();
+                }
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+            let rows = app.db.get_drawers(None, None, 10).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r.content.starts_with("new "))
+                    .count(),
+                committed
+            );
+            assert_eq!(once().files, 2);
+            assert_eq!(once().files, 0);
+            let mut contents: Vec<_> = app
+                .db
+                .get_drawers(None, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.content)
+                .collect();
+            contents.sort();
+            assert_eq!(contents, ["new a.txt", "new b.txt"]);
+        }
     }
 }

@@ -6,6 +6,8 @@ pub mod lock;
 pub mod permission;
 #[allow(dead_code)] // The removal budget is consumed in Task 7.
 mod scan;
+#[allow(dead_code)] // Used by the worker and doctor.
+pub(crate) mod status;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
