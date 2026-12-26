@@ -1,8 +1,10 @@
 //! Ingestion pipeline — mine files into memory with incremental updates.
 
+#[allow(dead_code)] // Called by the background worker once wired.
+pub(crate) mod bounded;
 pub mod lock;
 pub mod permission;
-#[allow(dead_code)] // Used by the bounded runner in Task 6.
+#[allow(dead_code)] // The removal budget is consumed in Task 7.
 mod scan;
 
 use std::collections::{HashMap, HashSet};
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bootstrap::record_workspace_mine;
+use crate::db::schema::Database;
 use crate::error::MemoryError;
 use crate::mcp::app::App;
 
@@ -132,89 +135,98 @@ pub(crate) fn mine_directory_if(
             continue;
         }
 
-        let (wing, room) = derive_location(&root, &file.absolute_path, root_has_git)?;
-
-        if file_contains_secrets(&file.content) {
-            tracing::debug!(
-                path = %file.absolute_path.display(),
-                "skipping file: possible secrets detected"
-            );
-            // Evict any previously-indexed drawers so stale sensitive content
-            // does not remain searchable after a file gains credentials.
-            app.db.delete_drawers_by_source_file(&source_file)?;
-            // Record in the manifest with chunk_count=0 so subsequent mine
-            // runs see the current hash and skip without retrying.
-            manifest.files.insert(
-                source_file,
-                MineManifestEntry {
-                    content_hash: file.content_hash,
-                    chunk_count: 0,
-                    size: None,
-                    mtime_ns: None,
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                },
-            );
-            continue;
-        }
-
-        let chunks = chunk_text(&file.content);
-
-        let embeddings = if chunks.is_empty() {
-            Vec::new()
-        } else {
-            let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        let prepared = PreparedFile::new(&root, root_has_git, &file)?;
+        let embeddings = prepared.embed(&mut |chunks| {
             let mut embedder = app
                 .embedder
                 .write()
                 .map_err(|e| MemoryError::Lock(format!("Embedder lock poisoned: {e}")))?;
-            embedder
-                .embed_batch(&chunk_refs)
-                .map_err(MemoryError::Embed)?
-        };
-
-        app.db.with_transaction(|tx| {
-            crate::db::schema::Database::delete_drawers_by_source_file_tx(tx, &source_file)?;
-            for (chunk_index, chunk) in chunks.iter().enumerate() {
-                let start = chunk_index * ironrace_embed::embedder::EMBED_DIM;
-                let end = start + ironrace_embed::embedder::EMBED_DIM;
-                let embedding = embeddings.get(start..end).ok_or_else(|| {
-                    MemoryError::Validation("Embedding batch length mismatch during mining".into())
-                })?;
-                let id = mined_drawer_id(chunk, &wing, &room, &source_file, chunk_index);
-                crate::db::schema::Database::insert_drawer_tx(
-                    tx,
-                    &id,
-                    chunk,
-                    embedding,
-                    &wing,
-                    &room,
-                    &source_file,
-                    crate::db::drawers::MINED_ADDED_BY,
-                )?;
-            }
-            Ok(())
+            embedder.embed_batch(chunks).map_err(MemoryError::Embed)
         })?;
-
-        if chunks.is_empty() {
-            manifest.files.remove(&source_file);
-        } else {
-            manifest.files.insert(
-                source_file,
-                MineManifestEntry {
-                    content_hash: file.content_hash,
-                    chunk_count: chunks.len(),
-                    size: None,
-                    mtime_ns: None,
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                },
-            );
-        }
+        prepared.write(&app.db, &embeddings)?;
+        manifest.files.insert(
+            source_file,
+            MineManifestEntry {
+                content_hash: file.content_hash,
+                chunk_count: prepared.chunks.len(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                size: None,
+                mtime_ns: None,
+            },
+        );
         app.mark_dirty();
     }
 
     save_manifest(&manifest_path, &manifest)?;
     record_workspace_mine(&app.config, &root)?;
     Ok(true)
+}
+
+type EmbedBatch<'a> = dyn FnMut(&[&str]) -> Result<Vec<f32>, MemoryError> + 'a;
+
+struct PreparedFile {
+    source_file: String,
+    wing: String,
+    room: String,
+    chunks: Vec<String>,
+}
+
+impl PreparedFile {
+    fn new(root: &Path, root_has_git: bool, file: &CandidateFile) -> Result<Self, MemoryError> {
+        let (wing, room) = derive_location(root, &file.absolute_path, root_has_git)?;
+        // Empty chunks evict prior rows when a file gains credentials.
+        let chunks = if file_contains_secrets(&file.content) {
+            tracing::debug!(path = %file.absolute_path.display(), "skipping file: possible secrets detected");
+            Vec::new()
+        } else {
+            chunk_text(&file.content)
+        };
+        Ok(Self {
+            source_file: file.absolute_path.display().to_string(),
+            wing,
+            room,
+            chunks,
+        })
+    }
+
+    fn embed(&self, embed: &mut EmbedBatch<'_>) -> Result<Vec<f32>, MemoryError> {
+        if self.chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<_> = self.chunks.iter().map(String::as_str).collect();
+        embed(&refs)
+    }
+
+    fn write(&self, db: &Database, embeddings: &[f32]) -> Result<(), MemoryError> {
+        let Self {
+            source_file,
+            wing,
+            room,
+            chunks,
+        } = self;
+        db.with_transaction(|tx| {
+            Database::delete_drawers_by_source_file_tx(tx, source_file)?;
+            for (chunk_index, chunk) in chunks.iter().enumerate() {
+                let start = chunk_index * ironrace_embed::embedder::EMBED_DIM;
+                let end = start + ironrace_embed::embedder::EMBED_DIM;
+                let embedding = embeddings.get(start..end).ok_or_else(|| {
+                    MemoryError::Validation("Embedding batch length mismatch during mining".into())
+                })?;
+                let id = mined_drawer_id(chunk, wing, room, source_file, chunk_index);
+                Database::insert_drawer_tx(
+                    tx,
+                    &id,
+                    chunk,
+                    embedding,
+                    wing,
+                    room,
+                    source_file,
+                    crate::db::drawers::MINED_ADDED_BY,
+                )?;
+            }
+            Ok(())
+        })
+    }
 }
 
 fn include_hidden_paths() -> bool {
