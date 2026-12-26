@@ -339,59 +339,83 @@ fn competing_worker_cannot_claim_a_pending_stop() {
 
 // Keep the second transaction open long enough to observe a committed
 // prefix even on a fast filesystem. No content or write results are changed.
-fn slow_second_insert(f: &Install) -> Connection {
+fn slow_second_insert(f: &Install, steps: usize) -> Connection {
     notes(&f.repo, 3);
     let db = Connection::open(&f.db).unwrap();
-    db.execute_batch(
+    db.execute_batch(&format!(
         "CREATE TRIGGER slow_insert BEFORE INSERT ON drawers
         WHEN NEW.added_by='mine' AND (SELECT count(*) FROM drawers WHERE added_by='mine')=1
         BEGIN
           SELECT sum(n) FROM (WITH RECURSIVE delay(n) AS (
-            VALUES(0) UNION ALL SELECT n+1 FROM delay WHERE n<500000
+            VALUES(0) UNION ALL SELECT n+1 FROM delay WHERE n<{steps}
           ) SELECT n FROM delay);
         END;",
-    )
+    ))
     .unwrap();
     db
 }
 
+// A loaded runner can deschedule the test through the entire second
+// insert. Retry only missed interleavings, always against a fresh store.
+// A timeout, failed command, or wrong recovery result fails immediately.
+const INSERT_DELAYS: [usize; 3] = [500_000, 1_000_000, 2_000_000];
+
 #[test]
 fn stop_recovers_after_kill_between_file_commits() {
-    let f = Install::new(OPT_IN);
-    let db = slow_second_insert(&f);
-    // Let Stop publish the real request but take ownership of its worker
-    // ourselves so only a child of this test can ever be killed.
-    fs::create_dir_all(&f.queue).unwrap();
-    let lock = File::create(f.queue.join("worker.lock")).unwrap();
-    lock.lock().unwrap();
-    success(f.hook("Stop", &f.repo));
-    drop(lock);
-    let mut child = f.worker();
-    until("first committed file", || f.rows().len() == 1);
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
-    db.execute_batch("DROP TRIGGER slow_insert").unwrap();
-    let rows = f.rows();
-    assert_eq!(rows.len(), 1);
-    assert!(f.snapshot().unwrap()["unconfirmed"].is_array());
-    fs::remove_file(&rows[0].0).unwrap();
-    assert_eq!(f.run("Stop")["removed"], 1);
-    f.assert_tree();
+    use std::os::unix::process::ExitStatusExt;
+
+    for steps in INSERT_DELAYS {
+        let f = Install::new(OPT_IN);
+        let db = slow_second_insert(&f, steps);
+        // Let Stop publish the real request but take ownership of its worker
+        // ourselves so only a child of this test can ever be killed.
+        fs::create_dir_all(&f.queue).unwrap();
+        let lock = File::create(f.queue.join("worker.lock")).unwrap();
+        lock.lock().unwrap();
+        success(f.hook("Stop", &f.repo));
+        drop(lock);
+        let mut child = f.worker();
+        until("first committed file", || !f.rows().is_empty());
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        db.execute_batch("DROP TRIGGER slow_insert").unwrap();
+        let rows = f.rows();
+        if rows.len() > 1 {
+            assert!(status.success() || status.signal() == Some(libc::SIGKILL));
+            continue;
+        }
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert_eq!(rows.len(), 1);
+        assert!(f.snapshot().unwrap()["unconfirmed"].is_array());
+        fs::remove_file(&rows[0].0).unwrap();
+        assert_eq!(f.run("Stop")["removed"], 1);
+        f.assert_tree();
+        return;
+    }
+    panic!("worker always committed the second file before the kill");
 }
 
 #[test]
 fn stop_after_overlapping_manual_mine_matches_disk() {
-    let f = Install::new(OPT_IN);
-    let db = slow_second_insert(&f);
-    success(f.hook("Stop", &f.repo));
-    until("first committed file", || f.rows().len() == 1);
-    let first = f.rows()[0].0.clone();
-    fs::write(first, "changed during worker").unwrap();
-    let manual = f.command(BIN).arg("mine").arg(&f.repo).spawn().unwrap();
-    assert!(f.worker_busy());
-    success(manual);
-    until("worker exit", || !f.worker_busy());
-    db.execute_batch("DROP TRIGGER slow_insert").unwrap();
-    f.run("Stop");
-    f.assert_tree();
+    for steps in INSERT_DELAYS {
+        let f = Install::new(OPT_IN);
+        let db = slow_second_insert(&f, steps);
+        success(f.hook("Stop", &f.repo));
+        until("first committed file", || !f.rows().is_empty());
+        let first = f.rows()[0].0.clone();
+        fs::write(first, "changed during worker").unwrap();
+        let manual = f.command(BIN).arg("mine").arg(&f.repo).spawn().unwrap();
+        let overlapped = f.worker_busy();
+        success(manual);
+        until("worker exit", || !f.worker_busy());
+        db.execute_batch("DROP TRIGGER slow_insert").unwrap();
+        assert_eq!(f.snapshot().unwrap()["outcome"], "complete");
+        if !overlapped {
+            continue;
+        }
+        f.run("Stop");
+        f.assert_tree();
+        return;
+    }
+    panic!("worker always exited before manual mine launched");
 }
