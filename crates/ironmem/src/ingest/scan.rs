@@ -165,11 +165,14 @@ impl Rules {
         let git = dir.join(".git");
         let repo = git.exists() || dir.join(".jj").exists();
         let exclude_path = if git.is_file() {
-            let path = worktree_exclude(root, &git);
-            if path.is_none() {
-                *clean = false;
+            match git_layout(root, &git) {
+                Some(GitLayout::Worktree(exclude)) => Some(exclude),
+                Some(GitLayout::Submodule) => None,
+                None => {
+                    *clean = false;
+                    None
+                }
             }
-            path
         } else {
             Some(git.join("info/exclude"))
         };
@@ -218,10 +221,15 @@ fn rule_file(root: &MiningRoot, path: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+enum GitLayout {
+    Worktree(PathBuf),
+    Submodule,
+}
+
 // A linked worktree's .git text alone cannot authorize an arbitrary path.
 // Require the conventional layout, a reciprocal gitdir pointer and a
 // commondir pointing at the same repository before using info/exclude.
-fn worktree_exclude(root: &MiningRoot, git: &Path) -> Option<PathBuf> {
+fn git_layout(root: &MiningRoot, git: &Path) -> Option<GitLayout> {
     let line = |path: &Path| -> Option<String> {
         let mut text = String::new();
         File::open(rule_file(root, path)?)
@@ -232,12 +240,23 @@ fn worktree_exclude(root: &MiningRoot, git: &Path) -> Option<PathBuf> {
         Some(text.lines().next()?.to_owned())
     };
     let git_dir = git.parent()?.join(line(git)?.strip_prefix("gitdir: ")?);
+    // A normal submodule has its own Git directory without a shared
+    // commondir. Like the manual walker, do not load a linked exclude.
+    let resolved = git_dir.canonicalize().ok()?;
+    if resolved
+        .ancestors()
+        .skip(1)
+        .any(|parent| parent.ends_with(".git/modules"))
+        && resolved
+            .join("commondir")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Some(GitLayout::Submodule);
+    }
     let worktrees = git_dir.parent()?;
     let common = worktrees.parent()?;
-    if !worktrees.ends_with("worktrees")
-        || !common.ends_with(".git")
-        || git_dir.canonicalize().ok()? != git_dir
-    {
+    if !worktrees.ends_with("worktrees") || !common.ends_with(".git") || resolved != git_dir {
         return None;
     }
     let backlink = line(&git_dir.join("gitdir"))?;
@@ -248,7 +267,7 @@ fn worktree_exclude(root: &MiningRoot, git: &Path) -> Option<PathBuf> {
     if pointer != "../.." && Path::new(&pointer) != common {
         return None;
     }
-    Some(common.join("info/exclude"))
+    Some(GitLayout::Worktree(common.join("info/exclude")))
 }
 
 fn ignored(rules: &[Rules], global: &Gitignore, path: &Path, dir: bool, hidden: bool) -> bool {
@@ -502,6 +521,33 @@ mod tests {
         fs::write(&git, format!("gitdir: {}\n", tmp.path().display())).unwrap();
         fs::write(tmp.path().join("commondir"), common.display().to_string()).unwrap();
         blocked();
+    }
+
+    #[test]
+    fn submodule_without_commondir_keeps_parent_scan_complete() {
+        let (_tmp, root) = fixture();
+        let dir = root.as_path();
+        fs::create_dir_all(dir.join(".git/modules/libs/child")).unwrap();
+        let child = dir.join("libs/child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            child.join(".git"),
+            "gitdir: ../../.git/modules/libs/child\n",
+        )
+        .unwrap();
+        fs::write(child.join("lib.rs"), "source").unwrap();
+        fs::write(child.join(".gitignore"), "skip.rs\n").unwrap();
+        fs::write(child.join("skip.rs"), "ignored").unwrap();
+        fs::write(dir.join("README"), "read me").unwrap();
+        let result = scan_with_hidden(&root, &MineManifest::default(), &Limits::default(), false);
+        assert!(result.complete);
+        assert_eq!(
+            result.listed,
+            HashSet::from([
+                child.join("lib.rs").display().to_string(),
+                dir.join("README").display().to_string()
+            ])
+        );
     }
 
     #[test]
