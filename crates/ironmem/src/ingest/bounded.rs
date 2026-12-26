@@ -62,9 +62,12 @@ pub(crate) fn run(
     };
     let mut result = RunResult::start(config, dir)?;
     let run = mine(db, config, root, limits, embed, &mut result);
-    if run.is_err() {
+    if let Err(error) = &run {
         result.outcome = Outcome::Failed;
-        result.error = Some("could not read or save mining state".into());
+        result.error = Some(match error {
+            MemoryError::NotReady(_) => "could not load embedding model".into(),
+            _ => "could not read or save mining state".into(),
+        });
     }
     result.save(config)?;
     run?;
@@ -179,9 +182,14 @@ fn mine(
             break;
         }
         chunks += prepared.chunks.len();
-        let Ok(embeddings) = prepared.embed(embed) else {
-            result.failed_file(change, "embed");
-            continue;
+        let embeddings = match prepared.embed(embed) {
+            Ok(embeddings) => embeddings,
+            // A missing model says nothing about the file's contents.
+            Err(error @ MemoryError::NotReady(_)) => return Err(error),
+            Err(_) => {
+                result.failed_file(change, "embed");
+                continue;
+            }
         };
         pending.push((prepared, embeddings, change));
     }

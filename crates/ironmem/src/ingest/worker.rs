@@ -129,7 +129,9 @@ fn mine(
     let before = db.with_connection(|conn| Ok(conn.total_changes()))?;
     let run = bounded::run(&db, config, &root, &Limits::default(), &mut |chunks| {
         if embedder.is_none() {
-            *embedder = Some(load_embedder(config)?);
+            let model = load_embedder(config)
+                .map_err(|_| MemoryError::NotReady("could not load embedding model".into()))?;
+            *embedder = Some(model);
         }
         embedder
             .as_mut()

@@ -77,5 +77,23 @@ fn hidden_worker_requires_permission_and_checks_each_request() {
     );
     assert_eq!(result(&root)["files"], 0);
     assert_eq!(result(&root)["outcome"], "complete");
+    // A missing model affects the whole workspace. It must not consume
+    // three per-file attempts and leave this content permanently skipped.
+    cli.env("IRONMEM_HOOK_MINING_INTERVAL_SECS", "0");
+    fs::write(root.join("note.md"), "changed once").unwrap();
+    for _ in 0..3 {
+        enqueue(&root);
+        assert!(cli.status().unwrap().success());
+        assert_eq!(result(&root)["outcome"], "failed");
+    }
+    let failure = result(&root);
+    enqueue(&root);
+    cli.env("IRONMEM_EMBED_MODE", "noop");
+    assert!(cli.status().unwrap().success());
+    assert_eq!(result(&root)["files"], 1);
+    assert_eq!(result(&root)["outcome"], "complete");
+    assert!(failure["error"].as_str().unwrap().contains("model"));
+    assert_eq!(failure["failures"], serde_json::json!({}));
+    assert_eq!(failure["given_up"], serde_json::json!([]));
     assert_eq!(cli.arg(&root).output().unwrap().status.code(), Some(2));
 }
