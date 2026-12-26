@@ -123,11 +123,15 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
         let root = workspace
             .canonicalize()
             .unwrap_or_else(|_| workspace.clone());
-        let state = load_workspace_state(&workspace_state_path(&app.config, &root), &root)?;
-        if !state.initial_mine_completed {
-            // mine_directory records successful completion under the lock.
-            match crate::ingest::mine_directory(app, workspace.to_string_lossy().as_ref()) {
-                Ok(()) => report.initial_mine_ran = true,
+        let needs_mine = |root: &Path| {
+            let state = load_workspace_state(&workspace_state_path(&app.config, root), root)?;
+            Ok::<_, MemoryError>(!state.initial_mine_completed)
+        };
+        // Already-initialized workspaces need not wait for an ongoing refresh.
+        // A first-use caller must check again after acquiring the root lock.
+        if needs_mine(&root)? {
+            match crate::ingest::mine_directory_if(app, &workspace.to_string_lossy(), needs_mine) {
+                Ok(ran) => report.initial_mine_ran = ran,
                 Err(e @ MemoryError::MiningBusy(_)) => tracing::warn!(%e, "Skipping initial mine"),
                 Err(e) => return Err(e),
             }

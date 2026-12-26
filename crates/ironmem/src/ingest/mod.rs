@@ -46,6 +46,16 @@ const BLOCKED_SYSTEM_PREFIXES: &[&str] = &[
 ];
 
 pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
+    mine_directory_if(app, path, |_| Ok(true)).map(|_| ())
+}
+
+/// Evaluate the bootstrap predicate under the same lock as the manifest
+/// and workspace state writes. False means another caller already mined.
+pub(crate) fn mine_directory_if(
+    app: &App,
+    path: &str,
+    should_mine: impl FnOnce(&Path) -> Result<bool, MemoryError>,
+) -> Result<bool, MemoryError> {
     // Fail closed on a DB-only `App` (`App::new_server_ready` before warm-up,
     // as read-only hooks open it): its noop embedder would store all-zero
     // vectors no search can match, and the manifest would mark the files done.
@@ -81,6 +91,9 @@ pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
         }
         Err(e) => return Err(e),
     };
+    if !should_mine(&root)? {
+        return Ok(false);
+    }
     let manifest_path = manifest_path_for_root(&app.config.state_dir, &root);
     let mut manifest = load_manifest(&manifest_path, &root)?;
     let current_files = collect_candidate_files(&root, include_hidden_paths())?;
@@ -191,7 +204,7 @@ pub fn mine_directory(app: &App, path: &str) -> Result<(), MemoryError> {
 
     save_manifest(&manifest_path, &manifest)?;
     record_workspace_mine(&app.config, &root)?;
-    Ok(())
+    Ok(true)
 }
 
 fn include_hidden_paths() -> bool {

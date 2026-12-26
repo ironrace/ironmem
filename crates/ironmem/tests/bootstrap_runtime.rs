@@ -3,6 +3,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use ironmem::bootstrap::ensure_bootstrapped;
 use ironmem::config::{Config, EmbedMode, McpAccessMode};
+use ironmem::ingest::lock::RootLock;
 use ironmem::mcp::app::App;
 use sha2::{Digest, Sha256};
 
@@ -78,7 +79,8 @@ fn concurrent_bootstrap_on_same_workspace_completes_without_duplication() {
     std::fs::write(workspace.join("README.md"), "# Workspace\n\nBootstrap me.").unwrap();
 
     let cfg = test_config(root);
-    let barrier = Arc::new(Barrier::new(2));
+    let held = RootLock::try_acquire(&cfg.state_dir, &workspace.canonicalize().unwrap()).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
     let handles: Vec<_> = (0..2)
         .map(|_| {
             let cfg = cfg.clone();
@@ -92,9 +94,17 @@ fn concurrent_bootstrap_on_same_workspace_completes_without_duplication() {
         })
         .collect();
 
-    for handle in handles {
-        handle.join().unwrap().unwrap();
-    }
+    // Give both callers time to finish store bootstrap and queue on the
+    // folder lock while the initial mine is still outstanding.
+    barrier.wait();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    drop(held);
+    let runs = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .filter(|report| report.initial_mine_ran)
+        .count();
+    assert_eq!(runs, 1, "only one caller should run the initial mine");
 
     let verifier = App::new(cfg).unwrap();
     assert_eq!(
