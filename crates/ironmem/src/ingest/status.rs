@@ -1,6 +1,6 @@
 //! Private, per-store snapshots. Never persist raw embedder or database errors:
 //! they can include the text of the document being indexed.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,9 @@ pub(crate) struct RunResult {
     pub error: Option<String>,
     #[serde(default)]
     pub(super) failures: BTreeMap<String, Failure>,
+    /// Sources whose database transaction might be newer than the manifest.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) unconfirmed: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,11 +75,11 @@ pub(crate) fn load(config: &Config, root: &Path) -> Result<Option<RunResult>, Me
 
 impl RunResult {
     pub(super) fn start(config: &Config, root: &Path) -> Result<Self, MemoryError> {
+        let last = load(config, root)?.unwrap_or_default();
         Ok(Self {
             root: root.to_owned(),
-            failures: load(config, root)?
-                .map(|last| last.failures)
-                .unwrap_or_default(),
+            failures: last.failures,
+            unconfirmed: last.unconfirmed,
             ..Self::default()
         })
     }

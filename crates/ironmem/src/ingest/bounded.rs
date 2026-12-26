@@ -82,17 +82,35 @@ fn mine(
     let dir = root.as_path();
     let path = manifest_path_for_root(&config.state_dir, dir);
     let mut manifest = load_manifest(&path, dir)?;
+    // A previous run may have committed only a prefix. Force rehash and
+    // replacement even if the file has reverted to its pre-run contents.
+    // Keep the original entries intact if this attempt also fails.
+    let uncertain: Vec<_> = result
+        .unconfirmed
+        .iter()
+        .filter_map(|key| manifest.files.remove_entry(key))
+        .collect();
     let mut scan = scan::scan(root, &manifest, limits);
+    manifest.files.extend(uncertain);
     result.walk_incomplete = !scan.complete;
     result.oversized_count = scan.oversized.count;
     result.oversized = scan.oversized.samples;
-    let empty = scan.listed.is_empty() && result.oversized_count == 0 && !manifest.files.is_empty();
+    let empty = scan.listed.is_empty()
+        && result.oversized_count == 0
+        && (!manifest.files.is_empty() || !result.unconfirmed.is_empty());
     if empty && scan.complete {
         result.error = Some("workspace unexpectedly empty".into());
     }
     let mut missing: Vec<_> = manifest
         .files
         .keys()
+        // Include first inserts which disappeared before any manifest save.
+        .chain(
+            result
+                .unconfirmed
+                .iter()
+                .filter(|key| !manifest.files.contains_key(*key)),
+        )
         .filter(|key| !scan.listed.contains(*key))
         .cloned()
         .collect();
@@ -167,11 +185,28 @@ fn mine(
         pending.push((prepared, embeddings, change));
     }
 
+    missing.truncate(if scan.complete && !empty {
+        limits.max_removals
+    } else {
+        0
+    });
+    // Publish intent before the first transaction. Only clear it after
+    // save_manifest succeeds. Failed transactions roll back, so only older
+    // uncertainty survives a normal failure.
+    let mut unresolved = result.unconfirmed.clone();
+    if !pending.is_empty() || !missing.is_empty() {
+        result
+            .unconfirmed
+            .extend(pending.iter().map(|(file, _, _)| file.source_file.clone()));
+        result.unconfirmed.extend(missing.iter().cloned());
+        result.save(config)?;
+    }
     for (prepared, embeddings, change) in pending {
         if prepared.write(db, &embeddings).is_err() {
             result.failed_file(change, "write");
             continue;
         }
+        unresolved.remove(&prepared.source_file);
         result.failures.remove(&prepared.source_file);
         result.files += 1;
         result.chunks += prepared.chunks.len();
@@ -188,22 +223,21 @@ fn mine(
         result.files_left -= 1;
         dirty = true;
     }
-    if scan.complete && !empty {
-        for key in missing.into_iter().take(limits.max_removals) {
-            if db
-                .with_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
-                .is_err()
-            {
-                result
-                    .error
-                    .get_or_insert_with(|| format!("removal failed for {key}"));
-                continue;
-            }
-            manifest.files.remove(&key);
-            result.removed += 1;
-            result.files_left -= 1;
-            dirty = true;
+    for key in missing {
+        if db
+            .with_transaction(|tx| Database::delete_drawers_by_source_file_tx(tx, &key))
+            .is_err()
+        {
+            result
+                .error
+                .get_or_insert_with(|| format!("removal failed for {key}"));
+            continue;
         }
+        unresolved.remove(&key);
+        manifest.files.remove(&key);
+        result.removed += 1;
+        result.files_left -= 1;
+        dirty = true;
     }
     result.given_up = result
         .failures
@@ -214,6 +248,7 @@ fn mine(
     if dirty {
         save_manifest(&path, &manifest)?;
     }
+    result.unconfirmed = unresolved;
     result.outcome = if result.error.is_some() {
         Outcome::Failed
     } else if scan.complete && result.files_left == 0 {
@@ -653,5 +688,72 @@ mod tests {
             contents.sort();
             assert_eq!(contents, ["new a.txt", "new b.txt"]);
         }
+    }
+
+    #[test]
+    fn reconcile_revert_restore_and_disappeared_insert_after_failed_manifest_save() {
+        let (tmp, app, root) = fixture();
+        let dir = root.as_path();
+        let once = |limits: Limits| run(&app.db, &app.config, &root, &limits, &mut vectors);
+        let contents = || {
+            let mut rows: Vec<_> = app
+                .db
+                .get_drawers(None, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.content)
+                .collect();
+            rows.sort();
+            rows
+        };
+        for name in ["edit.txt", "remove.txt", "stable.txt"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        once(Limits::default()).unwrap();
+        fs::write(dir.join("edit.txt"), "replacement").unwrap();
+        fs::remove_file(dir.join("remove.txt")).unwrap();
+        fs::write(dir.join("new.txt"), "new").unwrap();
+
+        // Block the final manifest rename after inventory, preserving the old snapshot.
+        let parent = manifest_path_for_root(&app.config.state_dir, dir)
+            .parent()
+            .unwrap()
+            .to_owned();
+        let saved = tmp.path().join("saved");
+        assert!(run(
+            &app.db,
+            &app.config,
+            &root,
+            &Limits::default(),
+            &mut |chunks| {
+                if !saved.exists() {
+                    fs::rename(&parent, &saved).unwrap();
+                    fs::write(&parent, "blocked").unwrap();
+                }
+                vectors(chunks)
+            }
+        )
+        .is_err());
+        assert_eq!(contents(), ["new", "replacement", "stable.txt"]);
+        fs::remove_file(&parent).unwrap();
+        fs::rename(saved, parent).unwrap();
+        for name in ["new.txt", "edit.txt", "stable.txt"] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        once(Limits::default()).unwrap();
+        assert_eq!(contents(), ["new", "replacement", "stable.txt"]);
+        for name in ["edit.txt", "remove.txt", "stable.txt"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        once(Limits {
+            max_entries: 1,
+            ..Limits::default()
+        })
+        .unwrap();
+        assert_eq!(contents(), ["new", "replacement", "stable.txt"]);
+        let recovered = once(Limits::default()).unwrap();
+        assert_eq!(contents(), ["edit.txt", "remove.txt", "stable.txt"]);
+        assert_eq!((recovered.files, recovered.removed), (2, 1));
+        assert_eq!(once(Limits::default()).unwrap().files, 0);
     }
 }
