@@ -242,3 +242,53 @@ The engine latency/recall benchmark is reproduced separately; see the README
   harness, corpus format, runner commands, and cost-approval rule.
 - [`README.md` `## Benchmarking`](../README.md#benchmarking) — the engine
   latency/recall harness.
+
+---
+
+## Stop and PreCompact latency before deferred mining (#418)
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost -- --ignored --nocapture --test-threads=1
+```
+
+Measured on 2026-12-26 at `5d06d42d` (0.8.0), Apple M5, 32 GiB, macOS
+27.2.1, rustc 1.97.1. The [harness](../crates/ironmem/tests/hook_mining_cost.rs)
+uses the installed BGE base English v1.5 model (435,811,539-byte ONNX file)
+in `~/.ironrace/models/bge-base-en-v1.5`. Missing model or tokenizer files
+skip real rows with a diagnostic. No downloads. Noop omits model work but
+still indexes the seeded vectors.
+
+Each sample times a fresh Claude Code hook process from spawn through exit.
+Children start with a cleared environment, temporary home, database, socket
+path and workspace, metrics and migration disabled, and no transcript.
+Each Markdown file fits one chunk. Starting stores contain 1,000 or 40,000
+nonzero 768-dimensional vectors (seed 418). Setup and database checks fall
+outside the timer. First means the workspace has never been mined. Later
+runs reuse the mined store and either leave all files intact or rewrite
+five before each Stop. OS caches were left warm between runs.
+
+**Stop wall time in milliseconds.** Cells show median / p95 / maximum for
+20 samples when the first took under one second, median / maximum for five
+otherwise. First runs at 2,000 files are single observations.
+
+| Files / seed rows | Embedding | Access | First | Unchanged | Five changed |
+|---|---|---|---:|---:|---:|
+| 100 / 1k | Real | Trusted | 2277.87 / 2341.22 | 1605.95 / 1736.85 | 1609.01 / 1705.82 |
+| 100 / 1k | Real | Read-only | 11.58 / 18.23 / 397.80 | 11.51 / 12.61 / 15.88 | 11.47 / 12.37 / 12.39 |
+| 100 / 1k | Noop | Trusted | 653.98 / 772.42 / 1035.92 | 577.77 / 698.34 / 846.76 | 574.38 / 719.05 / 774.12 |
+| 100 / 1k | Noop | Read-only | 10.93 / 12.60 / 12.83 | 11.40 / 12.11 / 361.67 | 13.37 / 21.76 / 32.76 |
+| 2000 / 40k | Real | Trusted | 78877.91 | 10692.83 / 11116.17 | 11266.03 / 11971.51 |
+| 2000 / 40k | Real | Read-only | 39.17 | 11.67 / 12.44 / 17.20 | 12.00 / 12.47 / 13.89 |
+| 2000 / 40k | Noop | Trusted | 61139.05 | 9677.40 / 9856.11 | 9774.86 / 10249.27 |
+| 2000 / 40k | Noop | Read-only | 35.14 | 11.49 / 13.03 / 14.23 | 11.95 / 12.90 / 13.85 |
+
+PreCompact spot checks on 100 unchanged files (one each, trusted versus
+read-only) took 1676.66 versus 11.73 ms with real embeddings and 663.81
+versus 10.67 ms with noop.
+
+An earlier 0.8.0 observation on 100 files recorded 8803 ms for the first
+real trusted Stop, 1647 ms warm and 19 ms read-only. This run reproduced
+the warm delay but had a much shorter first mine. The earlier inputs and
+cache state were uncontrolled across runs. At 40k seeded rows even noop
+took 9.68 seconds on unchanged files. These end-to-end timings alone
+cannot separate index construction, scanning, and database work.
