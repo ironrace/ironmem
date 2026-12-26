@@ -1016,8 +1016,13 @@ source, documentation and configuration files. It skips ignored files,
 hidden paths by default, build and dependency directories, empty or binary
 files, targets outside the workspace and files over 512 KiB. It refuses the
 home directory and its ancestors, protected system paths and the memory
-data directory. Edits preserving both size and modification time can be
-missed. Run `ironmem mine <dir>` to recheck or to seed a large checkout.
+data directory. If the worker cannot read an ignore file, it skips
+the affected directory and its contents and reports an incomplete scan.
+
+Edits preserving both size and modification time can be missed. Run
+`ironmem mine <dir>` to recheck or to seed a large checkout. Review file
+symlinks first. Manual mining follows them even when they point outside
+the workspace.
 
 The hook waits up to 250 ms to queue work. One worker per store exits
 when idle or after 10 minutes. After writes it normally waits 60 seconds

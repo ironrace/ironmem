@@ -473,22 +473,28 @@ Explicit `read-only` and `restricted` disable mining, while `trusted`
 keeps synchronous mining. This opt-in grants no other hook writes.
 
 The plugin defaults to `trusted`. On populated stores the background route
-leaves model and index loading out of the hook. Empty stores may still need
-bootstrap. The worker mines changed UTF-8 code, docs and configuration under
-the hook's `cwd`. It skips ignored, binary, empty and oversized (>512 KiB)
-files, hidden paths by default, common build and dependency directories
-and links outside the workspace. It rejects home, its ancestors, protected
-system folders and ironmem's data directory. Each hook waits up to 250 ms
-to request work. One worker per store exits when idle or after 10 minutes,
-with a default 60-second pause after writes. Each folder gets 50,000 walk
-entries, a budget of 64 files, 128 chunks or 20 seconds (the first file can
-finish), and up to 256 removals on complete, nonempty scans.
+leaves model and index loading out of the hook. Empty stores may still
+need bootstrap. The worker mines changed UTF-8 code, docs and
+configuration under the hook's `cwd`. It skips ignored, binary, empty and
+oversized (>512 KiB) files, hidden paths by default, common build and
+dependency directories and links outside the workspace. It rejects home,
+its ancestors, protected system folders and ironmem's data directory. If
+the worker cannot read an ignore file, it skips the affected directory and
+its contents and reports an incomplete scan.
+
+Each hook waits up to 250 ms to request work. One worker per store exits
+when idle or after 10 minutes, with a default 60-second pause after
+writes. Each folder gets 50,000 walk entries, a budget of 64 files, 128
+chunks or 20 seconds (the first file can finish), and up to 256 removals
+on complete, nonempty scans.
 
 Later hooks continue partial runs. Check `ironmem doctor` for the last
 successful run and remaining files under `hook_mining`, and the newest
 mined row under `mined_rows`. Follow the indicated worker log on failures.
 Use `ironmem mine <dir>` to seed a large tree or catch edits that kept the
 same size and modification time.
+Review file symlinks first. Manual mining follows them even when they
+point outside the workspace.
 
 ### UserPromptSubmit recall (Claude Code only)
 
