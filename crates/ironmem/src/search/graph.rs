@@ -5,6 +5,7 @@
 //! Results are cached at the App level and invalidated on writes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 
@@ -58,20 +59,22 @@ fn build_graph_from_db(app: &App) -> Result<MemoryGraph, MemoryError> {
 }
 
 fn get_graph(app: &App) -> Result<MemoryGraph, MemoryError> {
-    {
-        let cache = app
-            .graph_cache
-            .read()
-            .map_err(|e| MemoryError::Lock(format!("graph_cache lock poisoned: {e}")))?;
-        if let Some(ref graph) = *cache {
-            return Ok(graph.clone());
-        }
+    // Capture before the read: a peer commit during construction will cause
+    // another rebuild on the next graph access.
+    let version = app.db.data_version()?;
+    let mut cache = app
+        .graph_cache
+        .write()
+        .map_err(|e| MemoryError::Lock(format!("graph_cache lock poisoned: {e}")))?;
+    if app.graph_data_version.load(Ordering::Acquire) != version {
+        *cache = None;
+        app.graph_data_version.store(version, Ordering::Release);
     }
-
+    if let Some(graph) = cache.as_ref() {
+        return Ok(graph.clone());
+    }
     let graph = build_graph_from_db(app)?;
-    if let Ok(mut cache) = app.graph_cache.write() {
-        *cache = Some(graph.clone());
-    }
+    *cache = Some(graph.clone());
     Ok(graph)
 }
 

@@ -1,7 +1,7 @@
 //! Application state — initialized once, shared across MCP tool handlers.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use ironrace_core::VectorIndex;
@@ -24,6 +24,8 @@ pub struct IndexState {
     pub index: VectorIndex,
     /// Maps HNSW index position → drawer_id.
     pub id_map: Vec<String>,
+    generation: i64,
+    data_version: i64,
 }
 
 /// Top-level application state.
@@ -49,6 +51,7 @@ pub struct App {
     dirty: AtomicBool,
     /// Cached memory graph (wing/room adjacency). Invalidated on writes.
     pub graph_cache: RwLock<Option<MemoryGraph>>,
+    pub(crate) graph_data_version: AtomicI64,
     /// Resolves once background memory init (model load + bootstrap) completes
     /// (or fails). Pending during warm-up.
     ///
@@ -134,6 +137,9 @@ impl App {
         };
 
         // Load vectors and build HNSW index
+        // Capture before the snapshot, so a racing commit remains detectable.
+        let data_version = db.data_version()?;
+        let generation = db.vector_generation()?;
         let vectors_with_ids = db.load_all_vectors()?;
         let indexed_count = vectors_with_ids.len();
         let vectors_for_index: Vec<Vec<f32>> =
@@ -160,9 +166,15 @@ impl App {
             pref_extractor_override: RwLock::new(None),
             force_rerank: false,
             force_prf: false,
-            index_state: RwLock::new(IndexState { index, id_map }),
+            index_state: RwLock::new(IndexState {
+                index,
+                id_map,
+                generation,
+                data_version,
+            }),
             dirty: AtomicBool::new(false),
             graph_cache: RwLock::new(None),
+            graph_data_version: AtomicI64::new(-1),
             memory_ready: Arc::new(ReadinessGate::new_ready()),
             memory_ready_rebuilt: AtomicBool::new(true),
             active_collab_sessions: RwLock::new(HashMap::new()),
@@ -196,9 +208,12 @@ impl App {
             index_state: RwLock::new(IndexState {
                 index: VectorIndex::build(&[], 100),
                 id_map: Vec::new(),
+                generation: -1,
+                data_version: -1,
             }),
             dirty: AtomicBool::new(false),
             graph_cache: RwLock::new(None),
+            graph_data_version: AtomicI64::new(-1),
             memory_ready: Arc::new(ReadinessGate::new_pending()),
             memory_ready_rebuilt: AtomicBool::new(false),
             active_collab_sessions: RwLock::new(HashMap::new()),
@@ -462,9 +477,12 @@ impl App {
             index_state: RwLock::new(IndexState {
                 index: VectorIndex::build(&[], 100),
                 id_map: Vec::new(),
+                generation: -1,
+                data_version: -1,
             }),
             dirty: AtomicBool::new(false),
             graph_cache: RwLock::new(None),
+            graph_data_version: AtomicI64::new(-1),
             memory_ready: Arc::new(ReadinessGate::new_ready()),
             memory_ready_rebuilt: AtomicBool::new(true),
             active_collab_sessions: RwLock::new(HashMap::new()),
@@ -548,6 +566,9 @@ impl App {
             return Ok(());
         }
 
+        let data_version = self.db.data_version()?;
+        let generation = self.db.vector_generation()?;
+
         let usable = match crate::db::drawers::embedding_norm(embedding) {
             crate::db::drawers::EmbeddingNorm::Usable(_) => true,
             crate::db::drawers::EmbeddingNorm::Zero => {
@@ -573,6 +594,26 @@ impl App {
             return Ok(());
         }
 
+        // A single generation change can be acknowledged if our inserted
+        // vector accounts for it. If a peer committed, verify the stored row;
+        // otherwise an unrelated peer vector change could be hidden.
+        let one_change = state.generation.checked_add(1) == Some(generation);
+        let can_acknowledge = if one_change && data_version != state.data_version {
+            let bytes: Vec<u8> = embedding
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            self.db.with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM drawers WHERE id = ?1 AND embedding = ?2)",
+                    rusqlite::params![drawer_id, bytes],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })?
+        } else {
+            one_change
+        };
+
         let pos = state.index.insert_one(embedding);
         if pos == usize::MAX {
             drop(state);
@@ -590,11 +631,63 @@ impl App {
             state.id_map.len()
         );
         state.id_map.push(drawer_id.to_string());
+        if can_acknowledge {
+            state.generation = generation;
+            state.data_version = data_version;
+        }
 
         if let Ok(mut cache) = self.graph_cache.write() {
             *cache = None;
         }
 
+        Ok(())
+    }
+
+    /// Capture a clean index before a two-row transaction. A peer commit or a
+    /// stale index disables the batch shortcut; ordinary lazy refresh remains.
+    pub fn index_pair_checkpoint(&self, ids: [&str; 2]) -> Result<Option<(i64, i64)>, MemoryError> {
+        let data_version = self.db.data_version()?;
+        let generation = self.db.vector_generation()?;
+        let state = self
+            .index_state
+            .read()
+            .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?;
+        if ids[0] == ids[1]
+            || self.dirty.load(Ordering::Acquire)
+            || state.generation != generation
+            || ids
+                .iter()
+                .any(|id| state.id_map.iter().any(|existing| existing == id))
+        {
+            return Ok(None);
+        }
+        Ok(Some((generation, data_version)))
+    }
+
+    /// Acknowledge both inserts only if no other connection committed and the
+    /// transaction caused exactly two vector changes. Failures leave it stale.
+    pub fn acknowledge_index_pair(
+        &self,
+        checkpoint: (i64, i64),
+        ids: [&str; 2],
+    ) -> Result<(), MemoryError> {
+        let data_version = self.db.data_version()?;
+        let generation = self.db.vector_generation()?;
+        let mut state = self
+            .index_state
+            .write()
+            .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?;
+        if data_version == checkpoint.1
+            && checkpoint.0.checked_add(2) == Some(generation)
+            && state.generation == checkpoint.0
+            && !self.dirty.load(Ordering::Acquire)
+            && ids
+                .iter()
+                .all(|id| state.id_map.iter().any(|existing| existing == id))
+        {
+            state.generation = generation;
+            state.data_version = data_version;
+        }
         Ok(())
     }
 
@@ -666,7 +759,13 @@ impl App {
     /// Rebuild the HNSW index if dirty. Called before search.
     pub fn ensure_index_fresh(&self) -> Result<(), MemoryError> {
         self.ensure_embedder_ready()?;
-        if self.dirty.load(Ordering::Acquire) {
+        let generation = self.db.vector_generation()?;
+        let indexed = self
+            .index_state
+            .read()
+            .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?
+            .generation;
+        if self.dirty.load(Ordering::Acquire) || generation != indexed {
             self.rebuild_index_from_db()?;
         }
         Ok(())
@@ -784,37 +883,35 @@ impl App {
         Ok(())
     }
 
-    /// Rebuild the HNSW index from DB. Swaps index + id_map atomically.
-    /// Dirty flag is cleared inside the write lock so a concurrent
-    /// `mark_dirty()` that fires after our DB read is not lost.
+    /// Capture a conservative generation before loading vectors so commits
+    /// racing the snapshot or build remain visible to the next search.
     fn rebuild_index_from_db(&self) -> Result<(), MemoryError> {
-        let vectors_with_ids = self.db.load_all_vectors()?;
-        let vectors: Vec<Vec<f32>> = vectors_with_ids.iter().map(|(_, v)| v.clone()).collect();
-        let id_map: Vec<String> = vectors_with_ids.into_iter().map(|(id, _)| id).collect();
-
-        let new_index = if vectors.is_empty() {
-            VectorIndex::build(&[], 100)
-        } else {
-            VectorIndex::build(&vectors, 100)
-        };
-
-        // Acquire write lock, swap state, then clear dirty.
-        // mark_dirty() only sets the AtomicBool (no lock needed), so if a
-        // writer calls mark_dirty() *after* our load_all_vectors snapshot,
-        // the next ensure_index_fresh will see dirty=true and rebuild again.
         let mut state = self
             .index_state
             .write()
             .map_err(|e| MemoryError::Lock(format!("IndexState lock poisoned: {e}")))?;
-        state.index = new_index;
-        state.id_map = id_map;
-        self.dirty.store(false, Ordering::Release);
-        // Safety note: the MCP server dispatches one request at a time
-        // (block_in_place on a single stdin line loop), so concurrent
-        // write+search cannot interleave. If the architecture changes to
-        // allow concurrency, this should be replaced with a generation
-        // counter to avoid clearing a dirty flag set after our DB snapshot.
-        Ok(())
+        // Clear before loading; marks arriving during the build survive it.
+        let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+        let result = (|| {
+            let data_version = self.db.data_version()?;
+            let generation = self.db.vector_generation()?;
+            // Another caller may have refreshed while we waited for the lock.
+            if !was_dirty && generation == state.generation {
+                return Ok(());
+            }
+            let vectors_with_ids = self.db.load_all_vectors()?;
+            let vectors: Vec<Vec<f32>> = vectors_with_ids.iter().map(|(_, v)| v.clone()).collect();
+            let id_map = vectors_with_ids.into_iter().map(|(id, _)| id).collect();
+            state.index = VectorIndex::build(&vectors, 100);
+            state.id_map = id_map;
+            state.generation = generation;
+            state.data_version = data_version;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.dirty.store(true, Ordering::Release);
+        }
+        result
     }
 }
 
@@ -1172,11 +1269,9 @@ mod tests {
         app.ensure_index_fresh().unwrap();
         assert_eq!(indexed_ids(&app), ["n1", "n2"]);
 
-        // Freshness is the dirty flag, not a count of rows against index
-        // entries, so an index smaller than the table is not stale: a search
-        // leaves the flag clear and does not rebuild. `n3` is stored without
-        // marking the index dirty, so only a rebuild would put it in.
-        store(&app, "n3", &unit_axis(3));
+        // Zero vectors make the index smaller than the table but do not make
+        // it stale. An unchanged search must retain the existing index.
+        let before = app.index_state.read().unwrap().id_map.as_ptr();
         let filters = crate::db::SearchFilters {
             wing: None,
             room: None,
@@ -1185,7 +1280,13 @@ mod tests {
         };
         crate::search::pipeline::search(&app, "content", &filters).unwrap();
         assert!(!app.dirty.load(Ordering::Acquire));
+        assert_eq!(before, app.index_state.read().unwrap().id_map.as_ptr());
         assert_eq!(indexed_ids(&app), ["n1", "n2"]);
+
+        // Even a write without a local dirty mark must be observed.
+        store(&app, "n3", &unit_axis(3));
+        crate::search::pipeline::search(&app, "content", &filters).unwrap();
+        assert_eq!(indexed_ids(&app), ["n1", "n2", "n3"]);
     }
 
     /// A damaged embedding is a warning naming the drawer; a deliberate zero
