@@ -1,4 +1,4 @@
-//! Evidence policy for the future review coordinator. This does not authorize merges.
+//! Review and replay policy. Merge separately checks the live snapshot and all execution guards.
 use super::assessment::{Assessment, CheckEvidence, ReviewEvidence};
 use super::focused::{Artifact, Check, Outcome};
 use super::review::structured::{Slot, OPUS_MODEL};
@@ -384,6 +384,48 @@ pub fn settle_and_project(
     settle_round(db, supplied, selected, dispatch_class, None, false).map(|r| r.0)
 }
 
+/// Avoid quoting an approval as an earlier objection. When several
+/// reviewers object, leave room for each in the next prompt's excerpt.
+pub(super) fn review_reasons<'a>(
+    votes: impl Iterator<Item = (Slot, ReviewVerdict, &'a str)>,
+) -> String {
+    let mut votes = votes.collect::<Vec<_>>();
+    if votes.len() <= 1 {
+        return votes.first().map(|v| v.2.to_owned()).unwrap_or_default();
+    }
+    let objections = votes.iter().any(|v| v.1 == ReviewVerdict::NeedsChanges);
+    if objections {
+        votes.retain(|v| v.1 == ReviewVerdict::NeedsChanges);
+    }
+    let allowance = if votes.len() > 1 && objections {
+        super::remediate::MAX_FINDINGS_CHARS / 2
+    } else {
+        super::lineage::MAX_LINEAGE_FIELD_CHARS
+    } / votes.len();
+    votes
+        .into_iter()
+        .map(|(slot, _, text)| {
+            let label = format!("{slot:?}: ");
+            let bounded = reason_excerpt(text, allowance.saturating_sub(label.len() + 1));
+            format!("{label}{bounded}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn reason_excerpt(reason: &str, limit: usize) -> String {
+    const MARKER: &str = " [review reason truncated]";
+    if reason.chars().count() <= limit {
+        return reason.to_owned();
+    }
+    let mut excerpt = reason
+        .chars()
+        .take(limit.saturating_sub(MARKER.len()))
+        .collect::<String>();
+    excerpt.push_str(MARKER);
+    excerpt
+}
+
 pub(super) fn aggregate(
     reviews: &[ReviewEvidence],
     decision: Decision,
@@ -404,11 +446,13 @@ pub(super) fn aggregate(
         .map(|f| f.observed.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let reason = reviews
-        .iter()
-        .map(|r| r.result.judgment.reason.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let reason = review_reasons(reviews.iter().map(|r| {
+        (
+            r.result.slot,
+            r.result.judgment.verdict,
+            r.result.judgment.reason.as_str(),
+        )
+    }));
     super::review::ReviewOutcome {
         verdict,
         risk_class,
@@ -442,6 +486,17 @@ pub(super) fn settle_round(
     if let Some(hosted) = &supplied.hosted {
         outcome.reason = Some(hosted.reason.clone());
     }
+    let report_key = super::evidence_report::storage_key(supplied);
+    let mut report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
+    report.drawer_id = Some(super::logical_drawer_id(&report_key));
+    if decision == Decision::Remediate
+        || (decision == Decision::Hold
+            && reviews
+                .iter()
+                .any(|r| r.result.judgment.verdict == ReviewVerdict::NeedsChanges))
+    {
+        outcome.reason = report.review_context(outcome.reason.as_deref());
+    }
     let judgment = outcome.judgment();
     let held_votes: Vec<_> = reviews
         .iter()
@@ -473,6 +528,7 @@ pub(super) fn settle_round(
         State::Held
     };
     let drawer = db.with_immediate_transaction(|tx| {
+        super::write_current_tx(tx, &report_key, &serde_json::to_string(&report)?)?;
         assessment::settle_project_tx(
             db,
             tx,
@@ -743,6 +799,7 @@ mod tests {
             },
         };
         let verification = Verification {
+            command: None,
             key,
             check_digest: Some(check.fingerprint()),
             outcome: Outcome::NotReproduced,

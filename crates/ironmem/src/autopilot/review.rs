@@ -2179,6 +2179,8 @@ pub struct PrReview {
     /// runners use the pre-coordinator refusal convention.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatched: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<super::evidence_report::Report>,
     /// Available to report builders. Never serialize raw paths or test source.
     #[serde(skip)]
     pub assessment: Option<super::assessment::Assessment>,
@@ -2489,6 +2491,9 @@ impl PrReview {
         let _ = writeln!(out, "  decision: {:?}", self.decision);
         if let Some(id) = &self.record_drawer_id {
             let _ = writeln!(out, "  recorded: {id}");
+        }
+        if let Some(report) = &self.evidence {
+            let _ = writeln!(out, "{}", report.text());
         }
         out
     }
@@ -2843,6 +2848,7 @@ pub fn review_pr(
         return Ok(PrReview {
             assessment: None,
             dispatched: None,
+            evidence: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
             outcome,
@@ -2997,6 +3003,7 @@ pub fn review_pr(
     Ok(PrReview {
         assessment: None,
         dispatched: None,
+        evidence: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
         outcome,
@@ -4570,6 +4577,7 @@ not json at all
         PrReview {
             assessment: None,
             dispatched: None,
+            evidence: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,
             decision: decide_merge(true, "logic", outcome.judgment()),

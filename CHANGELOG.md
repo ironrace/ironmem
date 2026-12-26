@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Autopilot selects Standard, Thorough or Deep review from the full PR and issue requirements. Review and advance share independent reviewer sessions, focused checks and durable evidence. Standalone merge rechecks the same policy and live PR. Legacy verdicts alone cannot authorize a merge. Deep requires a human merge on GitHub. See [configuration and recovery](docs/AUTOPILOT.md#review-policy-and-evidence) (#455, #463).
+
 ## [0.8.0] - 2026-12-21
 
 Autopilot can now report project status, use hosted Codex reviews and

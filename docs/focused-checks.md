@@ -1,7 +1,6 @@
 # Focused verification (Autopilot #459)
 
-This is a library for the future review coordinator. The live review, advance
-and merge paths are unchanged. Once wired in, a required skipped or
+The [review coordinator](AUTOPILOT.md#review-policy-and-evidence) runs these checks during review and advance. A required skipped or
 inconclusive check holds the PR for human review. That includes dependency
 and test-only changes that might previously have merged automatically.
 A reproduced finding needs remediation even if a reviewer voted pass.

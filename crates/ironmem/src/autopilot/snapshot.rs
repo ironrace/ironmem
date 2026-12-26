@@ -1,4 +1,4 @@
-//! Shared preflight for the future review coordinator. No reviewer dispatch here.
+//! Shared preflight for live review and merge. No reviewer dispatch here.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

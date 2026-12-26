@@ -458,7 +458,7 @@ enum AutopilotCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Review an issue's open PR at the required depth (rung 5)
+    /// Assess the full PR. Thorough requires Opus, Deep also requires an independent review and a human merge.
     Review {
         /// Path to the database
         #[arg(long)]
@@ -487,6 +487,7 @@ enum AutopilotCmd {
         #[arg(long)]
         model: Option<String>,
         /// Primary reviewer (muse, codex, claude, codex-github). Policy may require Opus.
+        /// Local providers use MUSE_API_KEY, CODEX_API_KEY or ANTHROPIC_API_KEY.
         /// Hosted codex-github may post @codex review, reads the trusted bot review,
         /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
@@ -520,7 +521,7 @@ enum AutopilotCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Execute the merge decision for a reviewed PR (build-ladder rung 6)
+    /// Recheck live PR evidence and merge guards. Deep requires a human merge on GitHub.
     Merge {
         /// Path to the database
         #[arg(long)]
@@ -532,8 +533,15 @@ enum AutopilotCmd {
         /// Pull request number to merge
         #[arg(long)]
         pr: u64,
-        /// Directory `gh` runs in. Only affects `gh`'s own configuration
-        /// resolution — every command names --repo explicitly.
+        /// Reviewer used by review or advance. Repeat the same policy options.
+        #[arg(long, default_value = "muse")]
+        reviewer: String,
+        /// Selected reviewer model used during review.
+        #[arg(long)]
+        model: Option<String>,
+        #[command(flatten)]
+        settings: ironmem::autopilot::coordinator::Settings,
+        /// Checkout containing the live PR base and head commits for evidence validation.
         #[arg(long, default_value = ".")]
         path: String,
         /// Assert the repo's gate is green **right now**.
@@ -891,7 +899,7 @@ enum AutopilotCmd {
         /// Execute merges instead of rehearsing them. **Irreversible.**
         #[arg(long)]
         merge: bool,
-        /// Arm a re-dispatch when a review returns NEEDS CHANGES (rung 11),
+        /// Arm a fix for reproduced defects (even after PASS) or a confirmed NEEDS CHANGES,
         /// instead of holding the PR for a human straight away. This pass
         /// arms it; `autopilot lead` (or `autopilot run`) is what actually
         /// dispatches, so run them in that order. Each attempt costs a
@@ -929,6 +937,7 @@ enum AutopilotCmd {
         #[arg(long)]
         model: Option<String>,
         /// Primary reviewer (muse, codex, claude, codex-github). Policy may require Opus.
+        /// Local providers use MUSE_API_KEY, CODEX_API_KEY or ANTHROPIC_API_KEY.
         /// Hosted codex-github may post @codex review, reads the trusted bot review,
         /// and cannot classify risk;
         /// a clean result holds for a human. It accepts no model override.
@@ -1386,6 +1395,14 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
             for line in review.advance_lines() {
                 println!("    {line}");
             }
+        }
+        if let Some(report) = step
+            .merge
+            .as_ref()
+            .and_then(|m| m.evidence.as_ref())
+            .or_else(|| step.review.as_ref().and_then(|r| r.evidence.as_ref()))
+        {
+            println!("{}", report.text());
         }
         match &step.remediation {
             None => {}
@@ -2515,6 +2532,9 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 Ok(())
             }
             AutopilotCmd::Merge {
+                reviewer,
+                model,
+                mut settings,
                 db,
                 repo,
                 issue,
@@ -2535,7 +2555,10 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 let issue_ref = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_migrated_db(db)?;
                 let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
-                let exec = ironmem::autopilot::merge::execute_merge(
+                settings.reviewer = parse_reviewer(&reviewer)?;
+                settings.model = model;
+                settings.validate()?;
+                let exec = ironmem::autopilot::merge::standalone(
                     &database,
                     &mut gh,
                     &ironmem::autopilot::merge::MergeRequest {
@@ -2547,12 +2570,17 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                         dry_run,
                         round_limit: None,
                     },
+                    std::path::Path::new(&path),
+                    &settings,
                 )?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&exec)?);
                 } else {
                     println!("Issue {} PR #{}", exec.issue.canonical(), exec.pr_number);
+                    if let Some(report) = &exec.evidence {
+                        println!("{}", report.text());
+                    }
                     match &exec.outcome {
                         ironmem::autopilot::merge::MergeOutcome::Merged { strategy, head_sha } => {
                             println!("  MERGED ({} of {head_sha})", strategy.as_str());
@@ -4027,6 +4055,7 @@ mod tests {
         blocked: bool,
     ) -> ironmem::autopilot::merge::MergeExecution {
         ironmem::autopilot::merge::MergeExecution {
+            evidence: None,
             issue: ironmem::autopilot::IssueRef::new("owner/repo", 7),
             pr_number: 9,
             outcome,

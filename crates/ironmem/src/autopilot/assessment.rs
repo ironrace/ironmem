@@ -1,5 +1,4 @@
-//! Durable evidence for the future review coordinator. This module is not
-//! consulted by the existing review or merge paths.
+//! Durable review rounds and checked evidence shared by review, advance and merge.
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -161,10 +160,49 @@ fn clean(text: &str) -> String {
     super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
 }
 
+pub(super) fn hosted_notice(pr: u64) -> String {
+    format!("[Hosted evidence truncated. See PR #{pr} review comments for the complete findings.]")
+}
+
+// Hosted comments are flattened individually at collection. Preserve whole
+// comments that fit, even when an earlier one exceeds the entire allowance.
+pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
+    let (text, _) = super::scrub::scrub_secrets(reason);
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let notice = hosted_notice(pr);
+    let mut remaining = limit.saturating_sub(notice.chars().count());
+    let mut out = String::new();
+    for line in text.lines().filter(|s| *s != notice) {
+        let size = line.chars().count() + 1;
+        if size <= remaining {
+            out.push_str(line);
+            out.push('\n');
+            remaining -= size;
+        }
+    }
+    out.push_str(&notice);
+    out
+}
+
 fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
     let mut e = e.clone();
     e.result.actual_model = clean(&e.result.actual_model);
-    e.result.judgment.reason = clean(&e.result.judgment.reason);
+    let mut reason = super::scrub::scrub_and_bound(
+        &e.result.judgment.reason,
+        super::lineage::MAX_LINEAGE_FIELD_CHARS,
+    );
+    if reason.truncated {
+        let marker = " [review reason truncated]";
+        reason.text = reason
+            .text
+            .chars()
+            .take(super::lineage::MAX_LINEAGE_FIELD_CHARS - marker.len())
+            .collect();
+        reason.text.push_str(marker);
+    }
+    e.result.judgment.reason = reason.text;
     for finding in &mut e.result.judgment.findings {
         finding.location = clean(&finding.location);
         finding.expected = clean(&finding.expected);
@@ -549,6 +587,7 @@ pub fn record_check(
         }
         let mut stored = e.clone();
         stored.verification.reason = clean(&stored.verification.reason);
+        stored.verification.command = stored.verification.command.as_deref().map(clean);
         put(tx, &evidence, &stored)?;
         if previous.is_none() {
             a.checks.push(evidence);
@@ -691,7 +730,11 @@ pub(super) fn record_hosted(
         a.hosted = Some(HostedReview {
             head: key.head.clone(),
             verdict,
-            reason: clean(result.reason.as_deref().unwrap_or("Hosted Codex review")),
+            reason: hosted_reason(
+                result.reason.as_deref().unwrap_or("Hosted Codex review"),
+                key.pr,
+                super::lineage::MAX_LINEAGE_FIELD_CHARS,
+            ),
         });
         a.missing_or_skipped = vec!["hosted Codex lacks independent risk classification".into()];
         save(tx, &rk, &mut a)
