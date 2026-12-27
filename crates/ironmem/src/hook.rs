@@ -8,9 +8,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Serialize;
 
-use crate::bootstrap::{
-    ensure_bootstrapped, ensure_store_bootstrapped, record_workspace_mine, resolve_workspace_root,
-};
+use crate::bootstrap::{ensure_bootstrapped, ensure_store_bootstrapped, resolve_workspace_root};
 use crate::config::Config;
 use crate::db::drawers::{generate_id, RecallScope, REVIEW_WING};
 use crate::diary;
@@ -314,6 +312,22 @@ fn run_hook_with_input(
     config: Config,
     input: serde_json::Value,
 ) -> Result<HookResponse, MemoryError> {
+    // A unit test executable must never be invoked as a mining worker.
+    let program = (!cfg!(test)).then_some(std::env::current_exe as WorkerProgram);
+    run_hook_with_program(hook_name, harness, config, input, program)
+}
+
+type WorkerProgram = fn() -> std::io::Result<PathBuf>;
+
+fn run_hook_with_program(
+    hook_name: &str,
+    harness: &str,
+    config: Config,
+    input: serde_json::Value,
+    program: Option<WorkerProgram>,
+) -> Result<HookResponse, MemoryError> {
+    #[cfg(not(unix))]
+    let _ = program;
     let payload = HookPayload::parse(&input);
     let workspace_root = payload.workspace_root.clone();
     let transcript_path = payload.transcript_path.clone();
@@ -402,11 +416,18 @@ fn run_hook_with_input(
             }
         }
         name if hook_mines_workspace(name) => {
-            bootstrap(&app)?;
+            // This hook always mines when trusted. Avoid a second five-second
+            // lock wait on first use by bootstrapping only the store here.
+            ensure_store_bootstrapped(&app)?;
             if allows_writes {
                 if let Some(root) = workspace_root.as_deref() {
-                    mine_directory(&app, root.to_string_lossy().as_ref())?;
-                    record_workspace_mine(&app.config, root)?;
+                    match mine_directory(&app, root.to_string_lossy().as_ref()) {
+                        Ok(()) => {}
+                        Err(e @ MemoryError::MiningBusy(_)) => {
+                            tracing::warn!(%e, "Skipping hook mine")
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
 
                 let stored_review = persist_transcript_review(
@@ -435,7 +456,45 @@ fn run_hook_with_input(
         }
     }
 
+    #[cfg(unix)]
+    if !allows_writes && hook_mines_workspace(hook_name) {
+        use crate::ingest::permission::{hook_mining_from_env, HookMining};
+
+        if let (Some(program), Some(root), Ok(HookMining::Background)) =
+            (program, workspace_root, hook_mining_from_env())
+        {
+            let config = app.config.clone();
+            drop(app);
+            background_request(move || {
+                if let Err(error) = crate::ingest::worker::request(&config, &root, program) {
+                    tracing::warn!(%error, "Could not request background mining");
+                }
+            });
+        }
+    }
+
     Ok(response)
+}
+
+/// Give `request` 250 ms, then let the hook exit. A request cut off by that
+/// exit is lost, and the next hook in the workspace makes a new one.
+#[cfg(unix)]
+fn background_request(request: impl FnOnce() + Send + 'static) {
+    const LIMIT: Duration = Duration::from_millis(250);
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Drop the handle: slow filesystem operations must never delay hook exit.
+    let spawned = std::thread::Builder::new().spawn(move || {
+        request();
+        let _ = tx.send(());
+    });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "Could not start the background mining request");
+    } else if rx.recv_timeout(LIMIT.saturating_sub(start.elapsed()))
+        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    {
+        tracing::warn!("Background mining request took over 250 ms and may be lost");
+    }
 }
 
 /// True for the hooks whose run, with write access, mines the workspace's
@@ -444,8 +503,9 @@ pub(crate) fn hook_mines_workspace(hook_name: &str) -> bool {
     matches!(hook_name, "precompact" | "stop")
 }
 
-/// Open `App` for a lifecycle hook. Without write access a hook never mines,
-/// writes a diary or searches, so nothing it does needs the embedder or the
+/// Open `App` for a lifecycle hook. Without write access a hook never mines in
+/// this process (it may queue a worker that does), writes a diary or searches,
+/// so nothing it does needs the embedder or the
 /// HNSW index: it opens the DB only, skipping a load that takes seconds on a
 /// large store and would otherwise run on every Stop. An empty store still gets
 /// the full `App`, because bootstrap may migrate a legacy store into it and
@@ -613,7 +673,7 @@ fn repository_name(workspace_root: &Path) -> Option<String> {
 fn repository_wing(repository_dir: &Path) -> Option<String> {
     let name = repository_dir.file_name()?.to_str()?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    Some(crate::ingest::sanitize_segment(name, "workspace"))
+    Some(crate::ingest::location_name(name, "workspace"))
 }
 
 /// The main worktree's directory; outside git, the workspace itself.
@@ -681,9 +741,13 @@ fn main_worktree_dir(
 /// handoffs and decisions rank with its files rather than behind them. A checkout
 /// nested in a scope's directory and mined on its own, as `state_dir` records, is left
 /// out of that scope: its files are its own memory.
-fn workspace_recall_scopes(workspace_root: &Path, state_dir: &Path) -> Option<Vec<RecallScope>> {
+fn workspace_recall_scopes(
+    workspace_root: &Path,
+    state_dir: &Path,
+    db_path: &Path,
+) -> Option<Vec<RecallScope>> {
     let ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES");
-    let mined_roots = crate::bootstrap::mined_workspace_roots(state_dir);
+    let mined_roots = crate::bootstrap::mined_workspace_roots(state_dir, db_path);
     workspace_recall_scopes_with(workspace_root, ceiling.as_deref(), &mined_roots)
 }
 
@@ -1534,7 +1598,7 @@ fn search_prompt_context(
         // Spawns git, so it runs here: the `recv_timeout` below bounds a slow one.
         let scopes = match workspace_root
             .as_deref()
-            .map(|root| workspace_recall_scopes(root, &state_dir))
+            .map(|root| workspace_recall_scopes(root, &state_dir, &db_path))
         {
             Some(Some(scopes)) => scopes,
             // Git failed inside a checkout: no recall rather than an unscoped one.
@@ -4364,6 +4428,163 @@ mod tests {
             mcp_access_mode: mode,
             embed_mode: EmbedMode::Noop,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_hook_does_not_join_a_stalled_helper() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        background_request(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        assert!(start.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn check_background_failures(config: &Config, project: &Path) {
+        use crate::ingest::queue::{Queue, WorkerLock};
+        use crate::ingest::status::{self, Outcome};
+        use std::fs;
+
+        let run = |path: &Path, program| {
+            let payload = serde_json::json!({"cwd": path});
+            let response = run_hook_with_program(
+                "precompact",
+                "claude-code",
+                config.clone(),
+                payload,
+                program,
+            )
+            .unwrap();
+            format_hook_output(&response).unwrap()
+        };
+        let missing: Option<WorkerProgram> = Some(|| Ok(dirs::home_dir().unwrap().join("absent")));
+        let baseline = run(project, None);
+        let queue = Queue::for_store(&config.state_dir, &config.db_path);
+        assert!(!queue.dir().exists());
+
+        let home = dirs::home_dir().unwrap();
+        let file = project.join("README.md");
+        fs::write(&file, "test").unwrap();
+        for (refused, reason) in [
+            (Path::new("relative"), "absolute path"),
+            (&home, "home directory"),
+            (config.state_dir.parent().unwrap(), "data directory"),
+            (&file, "not a directory"),
+        ] {
+            assert_eq!(run(refused, missing), run(refused, None));
+            let status = status::load(config, refused).unwrap().unwrap();
+            assert_eq!(status.outcome, Outcome::Refused);
+            let error = status.error.unwrap();
+            assert!(error.contains(reason), "{refused:?}: {error}");
+            assert!(!queue.dir().exists());
+        }
+
+        let blocked = config.state_dir.join("mine_queue");
+        fs::write(&blocked, "").unwrap();
+        assert_eq!(run(project, missing), baseline);
+        fs::remove_file(blocked).unwrap();
+
+        let owner = WorkerLock::try_acquire(&queue).unwrap().unwrap();
+        assert_eq!(run(project, missing), baseline);
+        assert_eq!(queue.take_next().unwrap().as_deref(), Some(project));
+        assert!(!config.state_dir.join("mine-worker.log").exists());
+        drop(owner);
+
+        assert_eq!(run(project, missing), baseline);
+        assert_eq!(queue.take_next().unwrap().as_deref(), Some(project));
+        assert!(config.state_dir.join("mine-worker.log").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_hook_returns_while_worker_is_alive() {
+        use crate::ingest::queue::Queue;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Isolate HOME, the opt-in and cwd. Capturing both pipes waits for
+        // EOF on both, even if the hook process itself exited earlier.
+        if std::env::var_os("IRONMEM_TEST_BACKGROUND_CHILD").is_some() {
+            let config = Config::load(None).unwrap();
+            let project = std::env::current_dir().unwrap();
+            check_background_failures(&config, &project);
+            std::fs::write(config.state_dir.join("mine-worker.log"), vec![0; 1_048_577]).unwrap();
+            let payload = serde_json::json!({"cwd": project});
+            let result = run_hook_with_program(
+                "stop",
+                "codex",
+                config,
+                payload,
+                Some(|| Ok(dirs::home_dir().unwrap().join("worker"))),
+            )
+            .unwrap();
+            println!("{}", format_hook_output(&result).unwrap());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let project = home.join("project");
+        let state = home.join(".ironrace-memory/hook_state");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir(&project).unwrap();
+        let log = state.join("mine-worker.log");
+
+        let program = home.join("worker");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+test -f store.sqlite || exit 1
+echo "$1" >&2
+echo output-must-be-discarded
+touch "$HOME/started"
+i=0
+while [ ! -f "$HOME/release" ] && [ "$i" -lt 200 ]; do
+    sleep 0.02
+    i=$((i+1))
+done
+touch "$HOME/finished"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hook::tests::background_hook_returns_while_worker_is_alive",
+                "--nocapture",
+            ])
+            .current_dir(&project)
+            .env("HOME", &home)
+            .env("IRONMEM_TEST_BACKGROUND_CHILD", "1")
+            .env("IRONMEM_AUTO_BOOTSTRAP", "0")
+            .env("IRONMEM_EMBED_MODE", "noop")
+            .env("IRONMEM_DB_PATH", "store.sqlite")
+            .env("IRONMEM_MODEL_DIR", "model")
+            .env_remove("IRONMEM_MCP_MODE")
+            .env("IRONMEM_HOOK_MINING", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let queue = Queue::for_store(&state, &project.join("store.sqlite"));
+        assert_eq!(queue.take_next().unwrap(), Some(project));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !home.join("started").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(home.join("started").exists());
+        assert!(!home.join("finished").exists());
+        fs::write(home.join("release"), "").unwrap();
+        assert_eq!(fs::read_to_string(log).unwrap(), "mine-worker\n");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("output-must-be-discarded"));
+        while !home.join("finished").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(home.join("finished").exists());
     }
 
     /// A Claude Code transcript whose only tool call is a `git push`.
@@ -7735,6 +7956,8 @@ mod tests {
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // The developer's own shell may have turned the notice off.
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         std::env::set_var("IRONMEM_CONTEXT_WINDOW", "200000");
@@ -7781,6 +8004,8 @@ mod tests {
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // The developer's own shell may have turned the notice off.
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         std::env::set_var("IRONMEM_CONTEXT_WINDOW", "200000");
@@ -7905,6 +8130,7 @@ mod tests {
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         std::env::set_var("IRONMEM_METRICS", "0");
         std::env::set_var("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         std::env::set_var("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
@@ -9022,7 +9248,11 @@ mod tests {
     fn workspace_that_cannot_be_resolved_skips_recall() {
         let temp = tempfile::tempdir().unwrap();
         assert_eq!(
-            workspace_recall_scopes(&temp.path().join("deleted"), temp.path()),
+            workspace_recall_scopes(
+                &temp.path().join("deleted"),
+                temp.path(),
+                &temp.path().join("db")
+            ),
             None
         );
     }
@@ -10246,6 +10476,7 @@ mod tests {
         let _prompt = crate::search::tunables::PROMPT_HOOK_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _notice = ScopedEnvVar::set("IRONMEM_CONTEXT_NOTICE", "1");
         let _warn = ScopedEnvVar::set("IRONMEM_CONTEXT_WARN_PCT", "0.60");
         let _handoff = ScopedEnvVar::set("IRONMEM_CONTEXT_HANDOFF_PCT", "0.80");
         let _window = ScopedEnvVar::set("IRONMEM_CONTEXT_WINDOW", "200000");

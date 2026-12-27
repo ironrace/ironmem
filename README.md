@@ -739,13 +739,10 @@ the first `[FAIL]`:
   the copied plugin command. With
   the plugin enabled it wires nothing and warns when `settings.json` also
   hand-wires any of the four. The hooks it adds bring back session
-  context and prompt recall. They set no `IRONMEM_MCP_MODE`, so they mine only
-  once `IRONMEM_MCP_MODE=trusted` reaches them: from their commands, from
-  `settings.json`'s `env`, or from the environment Claude Code is launched
-  with (see `hook_mining`). After wiring it prints whether the Stop and
-  PreCompact hooks it added mine, judged from that file's `env`; when that
-  sets no `IRONMEM_MCP_MODE`, the line says the environment Claude Code is
-  launched with decides. When a
+  context and prompt recall. They leave `IRONMEM_MCP_MODE` unset. Mining is
+  off by default. Use [background mining](#background-workspace-mining) for
+  Stop and PreCompact or set `trusted` for synchronous mining. Check the
+  environment Claude Code inherits as well as `settings.json`'s `env`. When a
   hook it leaves alone names a program by a full path (or `~/...`) that is not
   the same file as the one it installed, and no command of that hook names
   the installed program, it prints a WARN naming the event and that program
@@ -759,8 +756,16 @@ the first `[FAIL]`:
   beside the file a symlink chain ends at, renamed onto it, so a symlink
   stays a symlink and a failed write leaves the old file; a hard link to the
   file is not kept.
-- **`hook_mining` not mining** (a `[WARN]`) → a Stop or PreCompact hook does not
-  mine, or neither is wired. A wired hook does not mine when its
+- **`hook_mining`** checks Stop and PreCompact. For background mining,
+  `[INFO]` means no complete or partial run yet. After a successful run,
+  `[OK]` shows its age for this store and any files left. Oversized files
+  are a note. `[WARN]` identifies failed runs, incomplete scans, files
+  abandoned after three failures or all folders refused. Fix the reported
+  problem, edit any abandoned file and retry. A request older than 15 minutes
+  with no worker or newer result also warns. Check the indicated
+  `mine-worker.log` and retry Stop or PreCompact. Unsupported platforms,
+  bare hooks without the opt-in and missing hooks also warn.
+  A wired hook does not mine when its
   `IRONMEM_MCP_MODE` is `read-only` or `restricted`, or is invalid (the hook
   fails to start), or when its program is a full path that does not exist or
   is not an executable file (`Stop: wired to <path>, which does not exist ->
@@ -769,8 +774,8 @@ the first `[FAIL]`:
   a non-trusted mode by `settings.json` `env` or the shell also warns. The line
   also says where each hook's mode came from; a mode doctor finds only in its
   own environment applies to a Claude Code launched from that same shell.
-  Read-only is the expected state for a script install: MCP writes and prompt
-  recall still work. Prefixing the Stop and PreCompact commands with
+  For non-plugin background mining use `scripts/install-ironmem.sh --hook-mining`
+  with the hook mode unset. Prefixing the Stop and PreCompact commands with
   `IRONMEM_MCP_MODE=trusted` turns mining on when ironmem runs in the
   command's first simple command; a prefix reaches only that one, so for
   `cd /x && ironmem hook stop` put `export IRONMEM_MCP_MODE=trusted;` at the
@@ -780,7 +785,7 @@ the first `[FAIL]`:
   `env` the command and put `IRONMEM_MCP_MODE=trusted`, then the program,
   first in `args`; for a run inside an exec-form entry's `bash -c` string, put
   it before the ironmem command inside that string), at the cost of loading the embedding model and rebuilding
-  the vector index on each run; a cheaper path is tracked in #418. A
+  the vector index on each run. A
   `settings.json` `env.IRONMEM_MCP_MODE` that is not a string reads as unset,
   with a hint to make it one. On the plugin path the OK lines end `(if the
   plugin's wrapper starts; doctor does not check the plugin's own files)`:
@@ -797,7 +802,7 @@ the first `[FAIL]`:
   workspace you haven't edited looks the same as mining that stopped; MCP writes
   don't count. Check the `hook_mining` line. A newest row dated in the future
   warns about the system clock. With no mined row at all the line
-  is an `[INFO]`, and its hint lists what mines: trusted Stop and PreCompact
+  is an `[INFO]`. Sources include background mining, trusted Stop and PreCompact
   hooks on every run, `ironmem mine <dir>`, the `ironmem claude` and `ironmem
   codex` launchers, and, the first time for a workspace, a trusted SessionStart
   hook or a trusted MCP server start with `IRONMEM_WORKSPACE_ROOT` set.
@@ -990,11 +995,49 @@ Codex and Claude Code read from and write to the **same database by default** (`
 
 The DB is updated automatically as you work:
 
-- **Session start** — bootstrap runs if this is the first time; the workspace is mined if it hasn't been indexed yet. In Claude Code the injected status block also tells the session to say "ironmem tools failed to load" when no ironmem tools reached it, so a rejected tool list or dead server is loud instead of a session silently working without memory
+- **Session start** — bootstrap runs on first use. Trusted hooks mine an unindexed workspace. In Claude Code the injected status block also tells the session to say "ironmem tools failed to load" when no ironmem tools reached it, so a rejected tool list or dead server is loud instead of a session silently working without memory
 - **UserPromptSubmit** (Claude Code only) — every prompt with at least two content words triggers bounded local BM25/KG/diary recall, with drawers scoped to the current workspace (with opt-in ready-daemon hybrid vector recall; embedder never loaded by the hook) that injects sanitized untrusted-memory excerpts as `additionalContext`; see [docs/CODEX.md](docs/CODEX.md) for all prompt-recall tunables and daemon cost caveats, and [UserPromptSubmit recall](#userpromptsubmit-recall-claude-code-only) for what is and isn't recalled
-- **Stop / PreCompact** — changed files are detected via SHA-256 manifest and re-mined incrementally; a session summary is appended to the diary. A hook without write access (`ironmem hook` run with `IRONMEM_MCP_MODE` unset or `read-only`, the default for hand-registered hook commands) never mines and only records metrics, from the database alone: the embedder and vector index are never loaded, so a Stop costs milliseconds instead of seconds on a large store. The plugin's hooks run `trusted` and still load them to mine. `scripts/install-ironmem.sh` wires these hooks with no `IRONMEM_MCP_MODE`, so they run read-only unless `IRONMEM_MCP_MODE=trusted` reaches them from `settings.json`'s `env` or the environment Claude Code is launched with, and `ironmem doctor`'s `hook_mining` line shows whether they can mine and its `mined_rows` line when a file was last mined.
+- **Stop / PreCompact** — trusted hooks (the plugin default) mine changed files synchronously and can save a diary summary. Other hooks can collect metrics without loading the embedding model or index on a populated store. On an empty store, bootstrap may still load both.
 - **Stop handoff nudge** (Claude Code only) — after a commit, push or PR, or 5+ file edits since the session last saved to ironmem, the Stop is blocked once with a request to save a handoff drawer (wing = the workspace's repository wing, the one prompt recall reads it from, room `handoffs`, logical_key `<branch>-handoff`), so the next session in any harness resumes from memory. At most once per 30 minutes per session, never on a stop that is already retrying; `IRONMEM_HANDOFF_NUDGE=0` (or `false`/`no`/`off`) turns it off
-- **Later sessions** — only files whose content hash changed since the last hook run are re-embedded, so updates are fast
+- **Later sessions** — the manifest lets mining reuse unchanged embeddings. A trusted hook still loads the model and builds the index on every run.
+
+### Background workspace mining
+
+On Unix, run `scripts/install-ironmem.sh --hook-mining` for a non-plugin
+Claude Code install. It adds or upgrades standard Stop and PreCompact
+commands. For custom commands, prefix the program with
+`IRONMEM_HOOK_MINING=1` (`true` and `yes` also work). Remove the prefix
+and any inherited opt-in to turn it off. Leave `IRONMEM_MCP_MODE` unset.
+Explicit `read-only` and `restricted` disable mining, while `trusted`
+keeps synchronous mining. This opt-in grants no other hook writes.
+
+The worker scans the hook's `cwd`, even a subfolder, for changed UTF-8
+source, documentation and configuration files. It skips ignored files,
+hidden paths by default, build and dependency directories, empty or binary
+files, targets outside the workspace and files over 512 KiB. Set
+`IRONMEM_MINE_HIDDEN=1` on the hook to include hidden paths. It refuses the
+home directory and its ancestors, protected system paths and the memory
+data directory. It also refuses hidden folders in the home directory, such
+as `~/.ssh`, `~/.config` and `~/.claude`, except a Git repository inside
+one (`~/.codex/worktrees/<name>`). If the worker cannot read an ignore
+file, or one is over 1 MiB, it skips the affected directory and its
+contents and reports an incomplete scan.
+
+Edits preserving both size and modification time can be missed. Run
+`ironmem mine <dir>` to recheck or to seed a large checkout. Review file
+symlinks first. Manual mining follows them even when they point outside
+the workspace.
+
+The hook waits up to 250 ms to queue work. One worker per store exits
+when idle or after 10 minutes. After writes it normally waits 60 seconds
+before another batch (`IRONMEM_HOOK_MINING_INTERVAL_SECS`, at most 300). Per folder
+it walks up to 50,000 entries and budgets 64 files, 128 chunks or 20 seconds
+for mining, always allowing the first file. It removes up to 256 missing
+sources after a complete, nonempty scan. Later hooks continue the backlog
+or retry interrupted work. A 2,000-file checkout takes at least 32 runs.
+Check `ironmem doctor` for `hook_mining` and `mined_rows`. The next
+unfiltered search after writes may rebuild the index
+([measurements](docs/BENCHMARKS.md#background-mining-cost)).
 
 SQLite WAL mode handles concurrent access safely when both harnesses are running at the same time.
 

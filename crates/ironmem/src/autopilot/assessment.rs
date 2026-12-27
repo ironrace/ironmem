@@ -1,5 +1,4 @@
-//! Durable evidence for the future review coordinator. This module is not
-//! consulted by the existing review or merge paths.
+//! Durable review rounds and checked evidence shared by review, advance and merge.
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -77,6 +76,31 @@ pub struct CheckEvidence {
     pub verification: Verification,
 }
 
+/// Persisted before admission so recovery can release the exact batch
+/// even after UTC rollover. Started debits must remain charged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBatch {
+    pub date: String,
+    pub id: String,
+}
+
+/// Only launched failures retain a debit. No raw provider output is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFailure {
+    pub slot: Slot,
+    pub launched: bool,
+    pub timed_out: bool,
+}
+
+/// Hosted feedback can object to a change but has no independent risk
+/// classification and can never fill a local structured reviewer slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedReview {
+    pub verdict: super::review::ReviewVerdict,
+    pub head: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Assessment {
     pub version: u32,
@@ -91,6 +115,12 @@ pub struct Assessment {
     pub state: State,
     pub decision: Option<String>,
     pub missing_or_skipped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_batch: Option<ReviewBatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<ReviewFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<HostedReview>,
     /// Keys point to separately committed records, not copied judgments.
     pub reviews: Vec<String>,
     pub checks: Vec<String>,
@@ -117,6 +147,9 @@ impl Assessment {
             state: State::Incomplete,
             decision: None,
             missing_or_skipped: vec![],
+            active_batch: None,
+            failures: vec![],
+            hosted: None,
             reviews: vec![],
             checks: vec![],
         }
@@ -127,10 +160,49 @@ fn clean(text: &str) -> String {
     super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
 }
 
+pub(super) fn hosted_notice(pr: u64) -> String {
+    format!("[Hosted evidence truncated. See PR #{pr} review comments for the complete findings.]")
+}
+
+// Hosted comments are flattened individually at collection. Preserve whole
+// comments that fit, even when an earlier one exceeds the entire allowance.
+pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
+    let (text, _) = super::scrub::scrub_secrets(reason);
+    if text.chars().count() <= limit {
+        return text;
+    }
+    let notice = hosted_notice(pr);
+    let mut remaining = limit.saturating_sub(notice.chars().count());
+    let mut out = String::new();
+    for line in text.lines().filter(|s| *s != notice) {
+        let size = line.chars().count() + 1;
+        if size <= remaining {
+            out.push_str(line);
+            out.push('\n');
+            remaining -= size;
+        }
+    }
+    out.push_str(&notice);
+    out
+}
+
 fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
     let mut e = e.clone();
     e.result.actual_model = clean(&e.result.actual_model);
-    e.result.judgment.reason = clean(&e.result.judgment.reason);
+    let mut reason = super::scrub::scrub_and_bound(
+        &e.result.judgment.reason,
+        super::lineage::MAX_LINEAGE_FIELD_CHARS,
+    );
+    if reason.truncated {
+        let marker = " [review reason truncated]";
+        reason.text = reason
+            .text
+            .chars()
+            .take(super::lineage::MAX_LINEAGE_FIELD_CHARS - marker.len())
+            .collect();
+        reason.text.push_str(marker);
+    }
+    e.result.judgment.reason = reason.text;
     for finding in &mut e.result.judgment.findings {
         finding.location = clean(&finding.location);
         finding.expected = clean(&finding.expected);
@@ -201,7 +273,7 @@ fn put(
     super::write_current_tx(tx, key, &serde_json::to_string(value)?)?;
     Ok(())
 }
-fn safe_check(check: &Check) -> bool {
+pub(super) fn safe_check(check: &Check) -> bool {
     !super::scrub::scrub_secrets(&check.name).1
         && check.file.as_ref().is_none_or(|file| {
             !super::scrub::scrub_secrets(&file.path).1
@@ -229,6 +301,9 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.round == 0
         || a.state != State::Incomplete
         || a.decision.is_some()
+        || a.hosted.is_some()
+        || a.active_batch.is_some()
+        || !a.failures.is_empty()
         || !a.missing_or_skipped.is_empty()
         || !a.reviews.is_empty()
         || !a.checks.is_empty()
@@ -512,6 +587,7 @@ pub fn record_check(
         }
         let mut stored = e.clone();
         stored.verification.reason = clean(&stored.verification.reason);
+        stored.verification.command = stored.verification.command.as_deref().map(clean);
         put(tx, &evidence, &stored)?;
         if previous.is_none() {
             a.checks.push(evidence);
@@ -607,8 +683,11 @@ pub(crate) fn settle_project_tx(
     supplied: &Assessment,
     state: State,
     decision: String,
-    record: Option<&super::review::ReviewRecord>,
-) -> Result<(), MemoryError> {
+    record: Option<(
+        &super::review::ReviewRecord,
+        Vec<super::review::ReviewVerdict>,
+    )>,
+) -> Result<Option<String>, MemoryError> {
     reject_legacy_stream(db, &supplied.key.repo, supplied.key.issue, supplied.key.pr)?;
     if get::<u64>(
         db,
@@ -618,10 +697,80 @@ pub(crate) fn settle_project_tx(
         return Err(invalid("assessment is no longer latest"));
     }
     settle_tx(db, tx, supplied, state, decision)?;
-    if let Some(record) = record {
-        super::review::record_review_tx(tx, record)?;
-    }
-    Ok(())
+    record
+        .map(|(r, votes)| super::review::record_review_tx(tx, r, votes).map(|r| r.drawer_id))
+        .transpose()
+}
+
+pub(super) fn record_hosted(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    result: &super::review::ReviewOutcome,
+) -> Result<(), MemoryError> {
+    let verdict = result
+        .verdict
+        .filter(|_| result.judged())
+        .ok_or_else(|| invalid("unjudged hosted review"))?;
+    let rk = round_key(key, round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, key, round)?;
+        if !mutable(&a)
+            || a.active_batch.is_none()
+            || a.hosted.is_some()
+            || a.tier != Tier::Standard
+            || !matches!(
+                &a.required_roles[..],
+                [role] if role.slot == Slot::Codex && role.model == "codex-github"
+            )
+        {
+            return Err(invalid("unexpected hosted assessment"));
+        }
+        a.active_batch = None;
+        a.hosted = Some(HostedReview {
+            head: key.head.clone(),
+            verdict,
+            reason: hosted_reason(
+                result.reason.as_deref().unwrap_or("Hosted Codex review"),
+                key.pr,
+                super::lineage::MAX_LINEAGE_FIELD_CHARS,
+            ),
+        });
+        a.missing_or_skipped = vec!["hosted Codex lacks independent risk classification".into()];
+        save(tx, &rk, &mut a)
+    })
+}
+
+pub(super) fn claim_batch(
+    db: &Database,
+    observed: &Assessment,
+    batch: &ReviewBatch,
+) -> Result<(), MemoryError> {
+    let rk = round_key(&observed.key, observed.round)?;
+    db.with_immediate_transaction(|tx| {
+        let mut a = load(db, &observed.key, observed.round)?;
+        if !mutable(&a)
+            || a.active_batch.is_some()
+            || a.revision != observed.revision
+            || get::<u64>(db, &latest_key(&a.key.repo, a.key.issue, a.key.pr)?)? != Some(a.round)
+        {
+            return Err(invalid("review assessment changed before dispatch"));
+        }
+        a.active_batch = Some(batch.clone());
+        a.state = State::Incomplete;
+        a.missing_or_skipped = vec!["review interrupted".into()];
+        save(tx, &rk, &mut a)
+    })
+}
+
+pub(super) fn failed_review(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    missing: Vec<String>,
+    failure: ReviewFailure,
+) -> Result<(), MemoryError> {
+    set_pending(db, key, round, State::Incomplete, missing, Some(failure))
 }
 
 /// Record why work remains or is deferred without treating the round as judged.
@@ -631,7 +780,7 @@ pub fn mark_incomplete(
     round: u64,
     missing: Vec<String>,
 ) -> Result<(), MemoryError> {
-    set_pending(db, key, round, State::Incomplete, missing)
+    set_pending(db, key, round, State::Incomplete, missing, None)
 }
 
 pub fn defer(
@@ -643,7 +792,7 @@ pub fn defer(
     if missing.is_empty() {
         return Err(invalid("budget deferral requires a reason"));
     }
-    set_pending(db, key, round, State::DeferredBudget, missing)
+    set_pending(db, key, round, State::DeferredBudget, missing, None)
 }
 
 fn set_pending(
@@ -652,6 +801,7 @@ fn set_pending(
     round: u64,
     state: State,
     missing: Vec<String>,
+    failure: Option<ReviewFailure>,
 ) -> Result<(), MemoryError> {
     let rk = round_key(key, round)?;
     db.with_immediate_transaction(|tx| {
@@ -660,6 +810,8 @@ fn set_pending(
             return Err(invalid("assessment already settled"));
         }
         a.state = state;
+        a.active_batch = None;
+        a.failures.extend(failure);
         a.missing_or_skipped = missing.iter().map(|s| clean(s)).collect();
         save(tx, &rk, &mut a)
     })

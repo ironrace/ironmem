@@ -242,3 +242,195 @@ The engine latency/recall benchmark is reproduced separately; see the README
   harness, corpus format, runner commands, and cost-approval rule.
 - [`README.md` `## Benchmarking`](../README.md#benchmarking) — the engine
   latency/recall harness.
+
+---
+
+## Stop and PreCompact latency before deferred mining (#418)
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost hook_mining_cost -- --ignored --nocapture --test-threads=1
+```
+
+Measured on 2026-12-26 at `5d06d42d` (0.8.0), Apple M5, 32 GiB, macOS
+27.2.1, rustc 1.97.1. The [harness](../crates/ironmem/tests/hook_mining_cost.rs)
+uses the installed BGE base English v1.5 model (435,811,539-byte ONNX file)
+in `~/.ironrace/models/bge-base-en-v1.5`. Missing model or tokenizer files
+skip real rows with a diagnostic. No downloads. Noop omits model work but
+still indexes the seeded vectors.
+
+Each sample times a fresh Claude Code hook process from spawn through exit.
+Children start with a cleared environment, temporary home, database, socket
+path and workspace, metrics and migration disabled, and no transcript.
+Each Markdown file fits one chunk. Starting stores contain 1,000 or 40,000
+nonzero 768-dimensional vectors (seed 418). Setup and database checks fall
+outside the timer. First means the workspace has never been mined. Later
+runs reuse the mined store and either leave all files intact or rewrite
+five before each Stop. OS caches were left warm between runs.
+
+**Stop wall time in milliseconds.** Cells show median / p95 / maximum for
+20 samples when the first took under one second, median / maximum for five
+otherwise. First runs at 2,000 files are single observations.
+
+| Files / seed rows | Embedding | Access | First | Unchanged | Five changed |
+|---|---|---|---:|---:|---:|
+| 100 / 1k | Real | Trusted | 2277.87 / 2341.22 | 1605.95 / 1736.85 | 1609.01 / 1705.82 |
+| 100 / 1k | Real | Read-only | 11.58 / 18.23 / 397.80 | 11.51 / 12.61 / 15.88 | 11.47 / 12.37 / 12.39 |
+| 100 / 1k | Noop | Trusted | 653.98 / 772.42 / 1035.92 | 577.77 / 698.34 / 846.76 | 574.38 / 719.05 / 774.12 |
+| 100 / 1k | Noop | Read-only | 10.93 / 12.60 / 12.83 | 11.40 / 12.11 / 361.67 | 13.37 / 21.76 / 32.76 |
+| 2000 / 40k | Real | Trusted | 78877.91 | 10692.83 / 11116.17 | 11266.03 / 11971.51 |
+| 2000 / 40k | Real | Read-only | 39.17 | 11.67 / 12.44 / 17.20 | 12.00 / 12.47 / 13.89 |
+| 2000 / 40k | Noop | Trusted | 61139.05 | 9677.40 / 9856.11 | 9774.86 / 10249.27 |
+| 2000 / 40k | Noop | Read-only | 35.14 | 11.49 / 13.03 / 14.23 | 11.95 / 12.90 / 13.85 |
+
+PreCompact spot checks on 100 unchanged files (one each, trusted versus
+read-only) took 1676.66 versus 11.73 ms with real embeddings and 663.81
+versus 10.67 ms with noop.
+
+An earlier 0.8.0 observation on 100 files recorded 8803 ms for the first
+real trusted Stop, 1647 ms warm and 19 ms read-only. This run reproduced
+the warm delay but had a much shorter first mine. The earlier inputs and
+cache state were uncontrolled across runs. At 40k seeded rows even noop
+took 9.68 seconds on unchanged files. These end-to-end timings alone
+cannot separate index construction, scanning, and database work.
+
+### Stage timings and dispatch choice (#418)
+
+On the same host and model, using the release binary at `e7e79228` with
+the new Unix-only test, run the stage measurements separately.
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost hook_stage_cost -- --ignored --nocapture --test-threads=1
+```
+
+**Choose a detached worker.** From a small parent before loading any
+model or index, constructing and spawning the real `ironmem --version`
+command with its own process group and null streams took 0.37 / 1.09 /
+1.19 ms (median / p95 / maximum, 20 samples). The p95 is below the
+60 ms added startup budget. Waiting for and verifying exit happened
+outside the timer. This measures launch overhead only.
+
+The daemon uses `serve --listen` with auto-bootstrap disabled and the same
+temporary paths and cleared environment as the hooks. Search probes open
+fresh Unix sockets directly. Each idle or busy client measurement launches
+a separate `ironmem serve --no-autospawn --connect <socket>` process
+and includes startup, the initialize request
+and reply, and clean exit. After warm-up, an external SQLite connection replaces
+one seeded drawer with a nonzero vector and verifies that the vector
+generation advanced. The first unfiltered `search` for `Benchmark context`
+(limit five) pays the rebuild cost. A second client issues `initialize`
+100 ms into that outstanding search. The next search runs after both
+complete. Idle measurements use the same `initialize` call before the write.
+
+| Seed rows | Samples | Idle client | Client during rebuild | First search | Next search |
+|---|---:|---:|---:|---:|---:|
+| 1k | 20 | 6.07 / 6.38 / 6.62 | 440.91 / 465.77 / 479.22 | 545.15 / 570.00 / 583.32 | 7.56 / 8.40 / 11.95 |
+| 40k | 5 | 6.85 / 8.09 | 9811.41 / 10262.11 | 9915.40 / 10366.13 | 51.99 / 56.62 |
+
+Times are milliseconds, median / p95 / maximum for 20 samples and
+median / maximum for five. **Allow 60 seconds between runs that write.**
+The slowest first search at 40k took 10366.13 ms, well above the 250 ms
+threshold for choosing a delay over zero. Spacing writes limits rebuild
+frequency. It leaves the first reader exposed to the full rebuild.
+
+The stage test uses a separate seeded store. Open includes migration and
+WAL pruning. Vector loading includes cloning for HNSW, built with
+`ef_construction=100`. The walk collects file paths. A separate pass reads
+each short Markdown file and hashes it with SHA-256. The first seven stages
+are single observations. The last two show median / p95 / maximum over 20 replacements after one initial
+insert. Each file contributes one chunk to `embed_batch` and one SQLite
+transaction deleting by source path and inserting the new drawer.
+
+| Files / rows | Open | Checksum | Load model | Load vectors | Build HNSW | Walk | Read/hash | Embed chunk | Replace file |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100 / 1k | 0.49 | 780.98 | 187.55 | 1.67 | 549.44 | 5.90 | 0.87 | 5.87 / 7.19 / 7.53 | 1.06 / 1.23 / 1.44 |
+| 2000 / 40k | 0.50 | 884.05 | 178.22 | 125.51 | 9426.55 | 4.49 | 32.07 | 5.70 / 6.14 / 8.99 | 26.23 / 28.14 / 30.16 |
+
+The estimates below sum the first seven stages and add the median embed
+and replacement costs per changed file. Noop drops the model and embed
+terms. First mine uses replacement cost as a proxy for inserting each
+file into a growing store. Cells show estimated milliseconds and signed
+difference from the trusted Stop measurements above.
+
+| Files / rows | Embedding | First | Unchanged | Five changed |
+|---|---|---:|---:|---:|
+| 100 / 1k | Real | 2219.90 (−2.5%) | 1526.90 (−4.9%) | 1561.55 (−2.9%) |
+| 100 / 1k | Noop | 664.37 (+1.6%) | 558.37 (−3.4%) | 563.67 (−1.9%) |
+| 2000 / 40k | Real | 74511.39 (−5.5%) | 10651.39 (−0.4%) | 10811.04 (−4.0%) |
+| 2000 / 40k | Noop | 62049.12 (+1.5%) | 9589.12 (−0.9%) | 9720.27 (−0.6%) |
+
+All twelve estimates fall within 15%. The stage test omits process
+startup and teardown, manifest bookkeeping and previously mined vectors
+on repeat runs. At 40k, rebuilding HNSW alone takes 9.43 seconds even
+when no file has changed. The release stage command passed one test in
+182.40 seconds, with three filtered out.
+
+## Background mining cost
+
+```sh
+cargo test --release -p ironmem --test hook_mining_cost background_cost -- --ignored --nocapture --test-threads=1
+```
+
+Measured 2026-12-26 on the same Apple M5, 32 GiB, macOS 27.2.1,
+rustc 1.97.1 and installed BGE model as the [baseline](#stop-and-precompact-latency-before-deferred-mining-418).
+The release binary was built from `23950dfd` with the new harness. Each
+fixture has its own temporary home, workspace, store and socket. The hook
+receives no transcript. Real background Stops populate each workspace
+in batches before the repeated measurements. The benchmark alone sets
+`IRONMEM_HOOK_MINING_INTERVAL_SECS=0` to measure work without the default
+60-second cooldown. In normal use that wait can delay rows, even if the
+hook has already returned.
+
+**Stop wall time in milliseconds.** For each of 20 repetitions the
+read-only control runs first on the same fixture. Added time is background
+p95 minus control p95. Negative values can reflect ordering and noise.
+The trusted medians come from the earlier baseline.
+
+| Files / seed rows | Edits | Trusted median | Read-only p95 | Background median / p95 / max | Added p95 |
+|---|---|---:|---:|---:|---:|
+| 100 / 1k | None | 1605.95 | 11.98 | 10.47 / 11.28 / 11.29 | −0.70 |
+| 100 / 1k | Five | 1609.01 | 15.16 | 10.86 / 11.98 / 12.10 | −3.18 |
+| 2000 / 40k | None | 10692.83 | 14.40 | 11.27 / 12.17 / 13.79 | −2.23 |
+| 2000 / 40k | Five | 11266.03 | 19.15 | 11.26 / 14.31 / 15.57 | −4.84 |
+
+All four added p95 values fit the 60 ms budget. On unchanged files,
+PreCompact took 10.38 versus 11.13 ms at 100 files and 11.06 versus
+12.05 ms at 2,000 files (background versus read-only, one sample each).
+
+**Worker completion and search wall time in milliseconds.** Completion
+runs from the start of the background Stop through a final status snapshot
+and worker lock release, polled every 3 ms. This gives an upper bound for
+arrival of all five changes. The harness checks mined row counts and five
+contents after each trial. Search is the next unfiltered query to a warm
+daemon on that store. Cells show median / p95 / max for 20 runs, except
+the 40k searches, which show median / max for the first five trials.
+
+| Files / seed rows | Edits | Completion | Search |
+|---|---|---:|---:|
+| 100 / 1k | None | 19.50 / 20.39 / 20.42 | 7.20 / 11.29 / 12.29 |
+| 100 / 1k | Five | 1009.87 / 1115.55 / 1293.73 | 644.82 / 708.15 / 774.64 |
+| 2000 / 40k | None | 38.14 / 39.28 / 45.46 | 56.06 / 68.71 |
+| 2000 / 40k | Five | 1184.16 / 1312.26 / 1662.88 | 16129.63 / 17205.18 |
+
+The slowest first search after changes at 40k exceeded the 250 ms threshold
+for dropping the cooldown. Keep the 60-second default. A warm daemon still
+rebuilds its index after writes.
+
+**Worker resources on macOS.** For one additional sample per case, the
+harness holds the worker lock while Stop queues the request, releases it,
+then launches the same `mine-worker` under `/usr/bin/time -l`. Times are
+CPU seconds. The zero readings were below the tool's display resolution.
+RSS is the maximum resident set in bytes. These samples exclude the daemon
+and hook.
+
+| Files / seed rows | Edits | User | System | Peak RSS |
+|---|---|---:|---:|---:|
+| 100 / 1k | None | 0.00 | 0.00 | 14,286,848 |
+| 100 / 1k | Five | 0.91 | 0.11 | 1,080,164,352 |
+| 2000 / 40k | None | 0.00 | 0.01 | 16,433,152 |
+| 2000 / 40k | Five | 1.05 | 0.21 | 1,081,114,624 |
+
+The first background Stop took 648.90 ms for 100 files and 46.76 ms
+for 2,000 files. The first 64 rows were confirmed by 10,812.97 ms and
+4,381.05 ms respectively (one sample each). The 648.90 ms wall time exceeds
+250 ms. That timeout covers only the request inside the hook, so these
+measurements cannot isolate the cause of the outlier.

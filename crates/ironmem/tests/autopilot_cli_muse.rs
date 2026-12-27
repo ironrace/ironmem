@@ -897,14 +897,36 @@ fn an_unresumable_muse_session_is_replaced_at_the_cli() {
     assert!(second.contains("fresh session"), "{report}");
 }
 
-/// A stub `muse` reviewer. It logs its call and prints one terminal event
-/// carrying `$MUSE_VERDICT`, the shape `parse_muse_terminal` reads off a
-/// real stream. `$MUSE_VERDICT` is the verdict JSON, escaped to sit inside
-/// the event's `text` string.
+// The live reviewer has a private environment. Read only fixture files
+// beside the executable, never inherited controller variables.
 const MUSE_REVIEW_STUB: &str = r#"#!/bin/bash
-printf '%s\n' "$PWD|$*" >> "$MUSE_CALLS"
-printf '{"record_type":"event","payload_type":"run.terminal.completed","payload":{"kind":"run_terminal","terminal":"completed","text":"%s","reason":null}}\n' "$MUSE_VERDICT"
+dir=$(dirname "$0")
+printf '%s\n' "$PWD|$*" >> "$dir/../muse.calls"
+cat "$dir/result"
 "#;
+
+fn structured_result(stubs: &std::path::Path, reason: &str, follow: &str) {
+    let text=serde_json::json!({"verdict":"pass","risk_class":"documentation","reason":reason,
+        "findings":[{"category":"other","location":"foo.rs","expected":"clear name","observed":follow,"reproduction_steps":["read foo.rs"],"proposed_checks":[]}]}).to_string();
+    std::fs::write(
+        stubs.join("result"),
+        serde_json::json!({"payload":{"kind":"run_terminal","terminal":"completed","text":text}})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+fn live_pr(path: &std::path::Path, fixtures: &std::path::Path) -> String {
+    let base = worktree::resolve_commit(path, "HEAD").unwrap();
+    std::fs::write(path.join("README.md"), "edit\n").unwrap();
+    git(path, &["commit", "-qam", "edit"]);
+    let head = worktree::resolve_commit(path, "HEAD").unwrap();
+    std::fs::write(fixtures.join("snapshot"),serde_json::json!({"data":{"repository":{
+        "pullRequest":{"baseRefName":"main","baseRef":{"target":{"oid":base}},"headRefOid":head},
+        "issue":{"title":"edit","body":"text"}
+    }}}).to_string()).unwrap();
+    head
+}
 
 /// `ironmem autopilot review` prints the reviewer's reason and follow-up
 /// (#403) in its text output and under `--json`, both scrubbed on the way
@@ -924,17 +946,18 @@ fn review_prints_a_scrubbed_reason_and_follow_up_as_text_and_as_json() {
     let issue = NEXT_ISSUE.fetch_add(1, Ordering::Relaxed).to_string();
 
     let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
-    let verdict = serde_json::json!({
-        "verdict": "pass",
-        "risk_class": "logic",
-        "reason": format!("fine; token {token}"),
-        "follow_up": format!("rename x in foo.rs; token {token}"),
-    })
-    .to_string();
-    // Escaped once more, without the outer quotes: the stub pastes it into
-    // a JSON string.
-    let escaped = serde_json::to_string(&verdict).unwrap();
-    let escaped = &escaped[1..escaped.len() - 1];
+    live_pr(&checkout, &stubs);
+    executable(
+        &stubs.join("gh"),
+        r#"#!/bin/bash
+cat "$(dirname "$0")/snapshot"
+"#,
+    );
+    structured_result(
+        &stubs,
+        &format!("fine; token {token}"),
+        &format!("rename x in foo.rs; token {token}"),
+    );
 
     let review = |extra: &[&str]| -> String {
         let output = ironmem()
@@ -945,7 +968,7 @@ fn review_prints_a_scrubbed_reason_and_follow_up_as_text_and_as_json() {
             .args(extra)
             .env("PATH", isolated_path(&stubs))
             .env("MUSE_CALLS", &calls)
-            .env("MUSE_VERDICT", escaped)
+            .env("MUSE_API_KEY", "dummy")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -975,6 +998,12 @@ fn review_prints_a_scrubbed_reason_and_follow_up_as_text_and_as_json() {
     );
     assert!(!text.contains(&token), "text output is unscrubbed: {text}");
 
+    // A new requirements digest warrants a second paid review.
+    let snapshot = stubs.join("snapshot");
+    let changed = std::fs::read_to_string(&snapshot)
+        .unwrap()
+        .replace("text", "clarified");
+    std::fs::write(snapshot, changed).unwrap();
     let json = review(&["--json"]);
     let report: serde_json::Value =
         serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
@@ -1001,6 +1030,7 @@ fn review_prints_a_scrubbed_reason_and_follow_up_as_text_and_as_json() {
 const GH_ADVANCE_STUB: &str = r#"#!/bin/bash
 printf '%s\n' "$1 $2" >> "$GH_CALLS"
 case "$1 $2" in
+  "api graphql") cat "$GH_FIXTURES/snapshot"; exit 0 ;;
   "issue list") cat "$GH_FIXTURES/issue_list.json"; exit 0 ;;
   "pr list")    cat "$GH_FIXTURES/pr_list.json"; exit 0 ;;
   "pr view")    cat "$GH_FIXTURES/pr_view.json"; exit 0 ;;
@@ -1048,7 +1078,7 @@ fn advance_prints_a_failed_follow_up_post_on_one_line_naming_the_drawer() {
     let number = NEXT_ISSUE.fetch_add(1, Ordering::Relaxed);
     let issue = IssueRef::new(REPO, number);
     let worktree = worktree::ensure_worktree(&checkout, &worktrees, &issue, "HEAD").unwrap();
-    let head = worktree::resolve_commit(&worktree.path, "HEAD").expect("a real commit");
+    let head = live_pr(&worktree.path, &fixtures);
     let branch = worktree::branch_name(&issue);
     {
         let db = Database::open(&db_path).unwrap();
@@ -1085,15 +1115,7 @@ fn advance_prints_a_failed_follow_up_post_on_one_line_naming_the_drawer() {
     )
     .unwrap();
 
-    let verdict = serde_json::json!({
-        "verdict": "pass",
-        "risk_class": "documentation",
-        "reason": "fine",
-        "follow_up": "rename x in foo.rs",
-    })
-    .to_string();
-    let escaped = serde_json::to_string(&verdict).unwrap();
-    let escaped = &escaped[1..escaped.len() - 1];
+    structured_result(&stubs, "fine", "rename x in foo.rs");
 
     let output = ironmem()
         .args(["autopilot", "advance"])
@@ -1102,7 +1124,7 @@ fn advance_prints_a_failed_follow_up_post_on_one_line_naming_the_drawer() {
         .args(["--db", db_path.to_str().unwrap()])
         .env("PATH", isolated_path(&stubs))
         .env("MUSE_CALLS", &muse_calls)
-        .env("MUSE_VERDICT", escaped)
+        .env("MUSE_API_KEY", "dummy")
         .env("GH_CALLS", &gh_calls)
         .env("GH_FIXTURES", &fixtures)
         .output()
@@ -1258,16 +1280,19 @@ fn github_reviewer_cli_uses_hosted_review_and_holds_without_class() {
     let db_path = root.path().join("memory.sqlite3");
     std::fs::create_dir_all(&stubs).unwrap();
     approve(&db_path);
+    make_repo(root.path());
+    let head = live_pr(root.path(), &stubs);
     executable(
         &stubs.join("gh"),
-        r##"#!/bin/bash
+        &r##"#!/bin/bash
 case "$*" in
+  "api graphql "*) cat "$(dirname "$0")/snapshot" ;;
   *" -X POST "*) exit 7 ;;
   *issues*comments*) printf '%s\n' '[[{"user":{"login":"chatgpt-codex-connector[bot]","type":"Bot"},"body":"<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"status\":\"completed\",\"has_any_findings\":false,\"has_unresolved_findings\":false},\"security_review\":{}} -->"}]]' ;;
   "api repos/"*/pulls/42) printf '%s\n' '{"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' ;;
   *) exit 8 ;;
 esac
-"##,
+"##.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",&head),
     );
     let output = ironmem()
         .args([

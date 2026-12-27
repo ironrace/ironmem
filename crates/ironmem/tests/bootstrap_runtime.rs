@@ -3,6 +3,7 @@ use std::sync::{Arc, Barrier, Mutex};
 
 use ironmem::bootstrap::ensure_bootstrapped;
 use ironmem::config::{Config, EmbedMode, McpAccessMode};
+use ironmem::ingest::lock::RootLock;
 use ironmem::mcp::app::App;
 use sha2::{Digest, Sha256};
 
@@ -78,7 +79,8 @@ fn concurrent_bootstrap_on_same_workspace_completes_without_duplication() {
     std::fs::write(workspace.join("README.md"), "# Workspace\n\nBootstrap me.").unwrap();
 
     let cfg = test_config(root);
-    let barrier = Arc::new(Barrier::new(2));
+    let held = RootLock::try_acquire(&cfg.state_dir, &workspace.canonicalize().unwrap()).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
     let handles: Vec<_> = (0..2)
         .map(|_| {
             let cfg = cfg.clone();
@@ -92,9 +94,17 @@ fn concurrent_bootstrap_on_same_workspace_completes_without_duplication() {
         })
         .collect();
 
-    for handle in handles {
-        handle.join().unwrap().unwrap();
-    }
+    // Give both callers time to finish store bootstrap and queue on the
+    // folder lock while the initial mine is still outstanding.
+    barrier.wait();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    drop(held);
+    let runs = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .filter(|report| report.initial_mine_ran)
+        .count();
+    assert_eq!(runs, 1, "only one caller should run the initial mine");
 
     let verifier = App::new(cfg).unwrap();
     assert_eq!(
@@ -140,5 +150,73 @@ fn malformed_workspace_state_is_ignored_and_recovery_remains_idempotent() {
     assert_eq!(
         count_after, count_before,
         "recovering from malformed state must not duplicate indexed data"
+    );
+}
+
+#[test]
+fn bootstrap_mines_each_store_with_shared_home_independently() {
+    let _env = ENV_MUTEX.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let _home = EnvGuard::set("HOME", root);
+    let _disable = EnvGuard::set("IRONMEM_DISABLE_MIGRATION", "1");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("note.md"), "content").unwrap();
+    let mut config = test_config(root);
+    for name in ["memory.sqlite3", "second.sqlite3"] {
+        config.db_path = root.join(name);
+        let app = App::new(config.clone()).unwrap();
+        let report = ensure_bootstrapped(&app, Some(&workspace)).unwrap();
+        assert!(report.initial_mine_ran);
+        assert_eq!(app.db.count_drawers(None).unwrap(), 1);
+        assert!(
+            !ensure_bootstrapped(&app, Some(&workspace))
+                .unwrap()
+                .initial_mine_ran
+        );
+    }
+}
+
+#[test]
+fn legacy_bootstrap_verifies_rows_before_accepting_unscoped_completion() {
+    let _env = ENV_MUTEX.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let _home = EnvGuard::set("HOME", &root);
+    let _disable = EnvGuard::set("IRONMEM_DISABLE_MIGRATION", "1");
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let note = workspace.join("note.md");
+    std::fs::write(&note, "present in custom store only").unwrap();
+    let config = test_config(&root);
+    let app = App::new(config.clone()).unwrap();
+    let state = workspace_state_path(&config.state_dir, &workspace);
+    let manifest = config
+        .state_dir
+        .join("mine_manifests")
+        .join(state.file_name().unwrap());
+    for (path, value) in [
+        (
+            &state,
+            serde_json::json!({"initial_mine_completed": true, "workspace_root": workspace, "last_mined_at": null}),
+        ),
+        (
+            &manifest,
+            serde_json::json!({"version": 1, "root": workspace, "files": {
+                (note.to_str().unwrap()): {"content_hash": format!("{:x}", Sha256::digest(std::fs::read(&note).unwrap())), "chunk_count": 1, "updated_at": ""}
+            }}),
+        ),
+    ] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+    let report = ensure_bootstrapped(&app, Some(&workspace)).unwrap();
+    assert!(report.initial_mine_ran);
+    assert_eq!(app.db.count_drawers(None).unwrap(), 1);
+    assert!(
+        !ensure_bootstrapped(&app, Some(&workspace))
+            .unwrap()
+            .initial_mine_ran
     );
 }

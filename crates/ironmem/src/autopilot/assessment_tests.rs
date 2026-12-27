@@ -15,6 +15,7 @@ fn key(head: &str) -> SnapshotKey {
         merge_base: "base".into(),
         requirements_sha256: "requirements".into(),
         policy_version: 1,
+        policy_sha256: String::new(),
         minimum: Tier::Standard,
     }
 }
@@ -236,6 +237,7 @@ fn skipped_check_cannot_be_settled_as_complete() {
     let mut ev = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             check_digest: Some(check.fingerprint()),
             key: bad_key,
             outcome: Outcome::Skipped,
@@ -370,6 +372,7 @@ fn empty_round_and_mismatched_check_artifact_are_rejected() {
     let e = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::NotReproduced,
@@ -511,6 +514,7 @@ fn unfinished_round_can_retry_skipped_check() {
     let mut e = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::Skipped,
@@ -637,6 +641,7 @@ fn secret_bearing_checks_and_artifacts_are_rejected_before_storage() {
     let ev = assessment::CheckEvidence {
         check: safe.clone(),
         verification: Verification {
+            command: None,
             check_digest: Some(safe.fingerprint()),
             key: k.clone(),
             outcome: Outcome::NotReproduced,
@@ -811,6 +816,7 @@ fn every_mutation_advances_revision_including_check_retry() {
     let mut e = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             check_digest: Some(check.fingerprint()),
             key: k.clone(),
             outcome: Outcome::Skipped,
@@ -918,6 +924,7 @@ fn previous_round_and_check_are_readable_after_restart_and_new_head() {
     let e = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             key: k.clone(),
             check_digest: Some(check.fingerprint()),
             outcome: Outcome::NotReproduced,
@@ -978,6 +985,7 @@ fn named_check_result_cannot_be_assigned_to_a_different_check() {
     let ev = assessment::CheckEvidence {
         check: second,
         verification: Verification {
+            command: None,
             key: k.clone(),
             check_digest: Some(first.fingerprint()),
             outcome: Outcome::NotReproduced,
@@ -1011,6 +1019,7 @@ fn substituted_check_result_cannot_be_read_or_settled() {
     let mut e = assessment::CheckEvidence {
         check: check.clone(),
         verification: Verification {
+            command: None,
             key: k.clone(),
             check_digest: Some(check.fingerprint()),
             outcome: Outcome::NotReproduced,

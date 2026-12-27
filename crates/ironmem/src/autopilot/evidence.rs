@@ -1,4 +1,4 @@
-//! Evidence policy for the future review coordinator. This does not authorize merges.
+//! Review and replay policy. Merge separately checks the live snapshot and all execution guards.
 use super::assessment::{Assessment, CheckEvidence, ReviewEvidence};
 use super::focused::{Artifact, Check, Outcome};
 use super::review::structured::{Slot, OPUS_MODEL};
@@ -346,6 +346,22 @@ fn derive_stored(
                 .is_none_or(|a| a.check == e.check)
             && e.verification.outcome == Outcome::Reproduced
     });
+    if let Some(hosted) = &current.hosted {
+        // A pinned objection is sufficient to request remediation. A clean
+        // hosted receipt can never establish risk or authorize a merge.
+        return Ok(
+            if hosted.head == key.head
+                && selected == Slot::Codex
+                && current.tier == Tier::Standard
+                && matches!(&current.required_roles[..],[r] if r.slot==Slot::Codex && r.model=="codex-github")
+                && hosted.verdict == ReviewVerdict::NeedsChanges
+            {
+                Decision::Remediate
+            } else {
+                Decision::Hold
+            },
+        );
+    }
     if current_reproduced {
         return Ok(Decision::Remediate);
     }
@@ -365,11 +381,55 @@ pub fn settle_and_project(
     selected: Slot,
     dispatch_class: &str,
 ) -> Result<Decision, crate::error::MemoryError> {
-    use super::assessment::{self, State};
-    use super::review::{self, ReviewJudgment, ReviewOutcome, ReviewRecord};
-    let decision = derive_stored(db, &supplied.key, selected, false)?;
-    let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
-    let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
+    settle_round(db, supplied, selected, dispatch_class, None, false).map(|r| r.0)
+}
+
+/// Avoid quoting an approval as an earlier objection. When several
+/// reviewers object, leave room for each in the next prompt's excerpt.
+pub(super) fn review_reasons<'a>(
+    votes: impl Iterator<Item = (Slot, ReviewVerdict, &'a str)>,
+) -> String {
+    let mut votes = votes.collect::<Vec<_>>();
+    if votes.len() <= 1 {
+        return votes.first().map(|v| v.2.to_owned()).unwrap_or_default();
+    }
+    let objections = votes.iter().any(|v| v.1 == ReviewVerdict::NeedsChanges);
+    if objections {
+        votes.retain(|v| v.1 == ReviewVerdict::NeedsChanges);
+    }
+    let allowance = if votes.len() > 1 && objections {
+        super::remediate::MAX_FINDINGS_CHARS / 2
+    } else {
+        super::lineage::MAX_LINEAGE_FIELD_CHARS
+    } / votes.len();
+    votes
+        .into_iter()
+        .map(|(slot, _, text)| {
+            let label = format!("{slot:?}: ");
+            let bounded = reason_excerpt(text, allowance.saturating_sub(label.len() + 1));
+            format!("{label}{bounded}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn reason_excerpt(reason: &str, limit: usize) -> String {
+    const MARKER: &str = " [review reason truncated]";
+    if reason.chars().count() <= limit {
+        return reason.to_owned();
+    }
+    let mut excerpt = reason
+        .chars()
+        .take(limit.saturating_sub(MARKER.len()))
+        .collect::<String>();
+    excerpt.push_str(MARKER);
+    excerpt
+}
+
+pub(super) fn aggregate(
+    reviews: &[ReviewEvidence],
+    decision: Decision,
+) -> super::review::ReviewOutcome {
     let risk_class = reviews
         .first()
         .map(|r| r.result.judgment.risk_class)
@@ -379,29 +439,79 @@ pub fn settle_and_project(
                 .all(|r| r.result.judgment.risk_class == *risk)
         });
     let verdict = recorded_verdict(decision);
-    let judgment = ReviewJudgment {
-        process_success: verdict.is_some(),
+    let follow_up = reviews
+        .iter()
+        .flat_map(|r| &r.result.judgment.findings)
+        .filter(|f| f.category == super::review::structured::Category::Other)
+        .map(|f| f.observed.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reason = review_reasons(reviews.iter().map(|r| {
+        (
+            r.result.slot,
+            r.result.judgment.verdict,
+            r.result.judgment.reason.as_str(),
+        )
+    }));
+    super::review::ReviewOutcome {
         verdict,
         risk_class,
-    };
-    let record = verdict.map(|_| ReviewRecord {
+        reason: (!reason.is_empty()).then_some(reason),
+        follow_up: (!follow_up.is_empty()).then_some(follow_up),
+        total_cost_usd: if reviews.is_empty() {
+            None
+        } else {
+            reviews.iter().map(|r| r.result.total_cost_usd).sum()
+        },
+        token_usage: None,
+        timed_out: false,
+        process_success: verdict.is_some(),
+    }
+}
+
+pub(super) fn settle_round(
+    db: &crate::db::schema::Database,
+    supplied: &Assessment,
+    selected: Slot,
+    dispatch_class: &str,
+    round: Option<super::review::ReviewRound>,
+    gate_green: bool,
+) -> Result<(Decision, Option<String>), crate::error::MemoryError> {
+    use crate::autopilot::assessment::{self, State};
+    use crate::autopilot::review::{self, ReviewRecord};
+    let decision = derive_stored(db, &supplied.key, selected, false)?;
+    let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
+    let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
+    let mut outcome = aggregate(&reviews, decision);
+    if let Some(hosted) = &supplied.hosted {
+        outcome.reason = Some(hosted.reason.clone());
+    }
+    let report_key = super::evidence_report::storage_key(supplied);
+    let mut report = super::evidence_report::Report::load(db, supplied, selected, decision)?.0;
+    report.drawer_id = Some(super::logical_drawer_id(&report_key));
+    if decision == Decision::Remediate
+        || (decision == Decision::Hold
+            && reviews
+                .iter()
+                .any(|r| r.result.judgment.verdict == ReviewVerdict::NeedsChanges))
+    {
+        outcome.reason = report.review_context(outcome.reason.as_deref());
+    }
+    let judgment = outcome.judgment();
+    let held_votes: Vec<_> = reviews
+        .iter()
+        .filter(|_| outcome.verdict.is_none())
+        .map(|r| r.result.judgment.verdict)
+        .collect();
+    let record = (outcome.verdict.is_some() || !held_votes.is_empty()).then(|| ReviewRecord {
         issue: super::IssueRef::new(&supplied.key.repo, supplied.key.issue),
         pr_number: supplied.key.pr,
         dispatch_class: dispatch_class.to_owned(),
         head_sha: Some(supplied.key.head.clone()),
         base_branch: Some(supplied.key.base_branch.clone()),
-        outcome: ReviewOutcome {
-            verdict,
-            risk_class,
-            reason: Some("aggregate evidence assessment".into()),
-            follow_up: None,
-            total_cost_usd: None,
-            token_usage: None,
-            timed_out: false,
-            process_success: true,
-        },
-        decision: review::decide_merge(false, dispatch_class, judgment),
-        round: None,
+        outcome,
+        decision: review::decide_merge(gate_green, dispatch_class, judgment),
+        round,
     });
     let complete = supplied.reviews.len() == supplied.required_roles.len()
         && supplied.checks.len() == supplied.required_checks.len()
@@ -417,17 +527,18 @@ pub fn settle_and_project(
     } else {
         State::Held
     };
-    db.with_immediate_transaction(|tx| {
+    let drawer = db.with_immediate_transaction(|tx| {
+        super::write_current_tx(tx, &report_key, &serde_json::to_string(&report)?)?;
         assessment::settle_project_tx(
             db,
             tx,
             supplied,
             state,
             format!("{:?}", decision),
-            record.as_ref(),
+            record.as_ref().map(|r| (r, held_votes)),
         )
     })?;
-    Ok(decision)
+    Ok((decision, drawer))
 }
 
 /// Machine-readable hold categories for coordinator reports. These are
@@ -637,6 +748,7 @@ mod tests {
             merge_base: "b".into(),
             requirements_sha256: "x".into(),
             policy_version: 1,
+            policy_sha256: String::new(),
             minimum: Tier::Standard,
         };
         let request = ReviewRequest::new("one", Slot::Codex, "prompt", "model", "config");
@@ -687,6 +799,7 @@ mod tests {
             },
         };
         let verification = Verification {
+            command: None,
             key,
             check_digest: Some(check.fingerprint()),
             outcome: Outcome::NotReproduced,

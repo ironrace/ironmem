@@ -1,4 +1,4 @@
-//! Focused verification for the future review coordinator. See docs/focused-checks.md.
+//! Focused verification for tiered reviews. See docs/focused-checks.md.
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -45,6 +45,9 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verification {
+    /// Display only. Named checks can have a command without a replayable artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
     pub key: SnapshotKey,
     /// Identity of the exact check passed to verify. Absent on legacy evidence.
     #[serde(default)]
@@ -76,7 +79,7 @@ impl Check {
         format!("{:x}", Sha256::digest(bytes))
     }
 
-    fn target(&self) -> Result<Option<&str>, ()> {
+    pub(super) fn target(&self) -> Result<Option<&str>, ()> {
         if self.name.len() > 256 || !self.name.split("::").all(ident) {
             return Err(());
         }
@@ -114,7 +117,22 @@ impl TestFile {
 
 /// bin is the operator's absolute Rust toolchain bin directory, never reviewer input.
 pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path) -> Verification {
+    verify_replay(snapshot, gate, check, bin, None, Duration::from_secs(1200))
+}
+
+/// Rebuild argv from the current approved gate. Reject command drift before
+/// creating files or launching Cargo, including a workspace scope change.
+pub(super) fn verify_replay(
+    snapshot: &Snapshot,
+    gate: &GateConfig,
+    check: &Check,
+    bin: &Path,
+    expected: Option<&Artifact>,
+    remaining: Duration,
+) -> Verification {
+    let started = Instant::now();
     let mut result = Verification {
+        command: None,
         key: snapshot.key().clone(),
         check_digest: Some(check.fingerprint()),
         outcome: Outcome::Skipped,
@@ -147,6 +165,12 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         args.extend(["--test", target, "--message-format=json"])
     }
     args.extend(["--no-fail-fast", &check.name, "--", "--exact"]);
+    let cargo = "cargo";
+    let prepared = artifact(check, std::iter::once(cargo).chain(args.iter().copied()));
+    if expected.is_some() && expected != prepared.as_ref() {
+        result.reason = "replay command changed".into();
+        return result;
+    }
     result.outcome = Outcome::Inconclusive;
     let Ok(checkout) = snapshot.checkout() else {
         result.reason = "checkout failed".into();
@@ -166,7 +190,6 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         result.reason = "provisioning failed".into();
         return result;
     }
-    let cargo = "cargo";
     let mut cmd = Command::new(cargo);
     cmd.args(&args)
         .current_dir(root)
@@ -178,9 +201,16 @@ pub fn verify(snapshot: &Snapshot, gate: &GateConfig, check: &Check, bin: &Path)
         .env("CARGO_TARGET_DIR", home.join("target"))
         .env("RUSTC", bin.join("rustc"))
         .env("RUSTDOC", bin.join("rustdoc"));
-    result.artifact = artifact(check, std::iter::once(cargo).chain(args));
+    result.command =
+        Some(scrub::scrub_and_bound(&format!("{cargo} {}", args.join(" ")), 1024).text);
+    result.artifact = prepared;
     let timeout = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
-    match run(&mut cmd, timeout) {
+    let remaining = remaining.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        result.reason = "verification deadline exhausted".into();
+        return result;
+    }
+    match run(&mut cmd, timeout.min(remaining)) {
         Err(reason) => result.reason = reason.into(),
         Ok((code, stdout, stderr)) => {
             result.exit_code = code;

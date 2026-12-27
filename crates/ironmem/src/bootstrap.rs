@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::error::MemoryError;
+use crate::ingest::status::{store_dir, store_key};
 use crate::mcp::app::App;
 use crate::mcp::readiness::ReadinessGate;
 
@@ -20,6 +21,9 @@ pub struct GlobalBootstrapState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceBootstrapState {
+    /// Missing on records written before database-specific mining state.
+    #[serde(default)]
+    pub store_key: Option<String>,
     pub workspace_root: String,
     pub initial_mine_completed: bool,
     pub last_mined_at: Option<String>,
@@ -94,7 +98,7 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
         return Ok(BootstrapReport::default());
     }
 
-    let _lock = BootstrapLock::acquire(&app.config.state_dir)?;
+    let store_lock = BootstrapLock::acquire(&app.config.state_dir)?;
 
     let mut report = BootstrapReport::default();
     let global_state_path = global_state_path(&app.config);
@@ -116,15 +120,28 @@ fn bootstrap(app: &App, workspace: Option<PathBuf>) -> Result<BootstrapReport, M
         save_json(&global_state_path, &global_state)?;
     }
 
+    // Workspace mining takes its own per-root lock. Do not block unrelated
+    // folders while waiting for that lock or embedding files.
+    drop(store_lock);
     if let Some(workspace) = workspace {
-        let workspace_state_path = workspace_state_path(&app.config, &workspace);
-        let mut workspace_state = load_workspace_state(&workspace_state_path, &workspace)?;
-        if !workspace_state.initial_mine_completed {
-            crate::ingest::mine_directory(app, workspace.to_string_lossy().as_ref())?;
-            workspace_state.initial_mine_completed = true;
-            workspace_state.last_mined_at = Some(chrono::Utc::now().to_rfc3339());
-            save_json(&workspace_state_path, &workspace_state)?;
-            report.initial_mine_ran = true;
+        let root = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.clone());
+        let needs_mine = |root: &Path| {
+            let state = load_workspace_state(&workspace_state_path(&app.config, root), root)?;
+            Ok::<_, MemoryError>(
+                !state.initial_mine_completed
+                    || state.store_key != Some(store_key(&app.config.db_path)),
+            )
+        };
+        // Already-initialized workspaces need not wait for an ongoing refresh.
+        // A first-use caller must check again after acquiring the root lock.
+        if needs_mine(&root)? {
+            match crate::ingest::mine_directory_if(app, &workspace.to_string_lossy(), needs_mine) {
+                Ok(ran) => report.initial_mine_ran = ran,
+                Err(e @ MemoryError::MiningBusy(_)) => tracing::warn!(%e, "Skipping initial mine"),
+                Err(e) => return Err(e),
+            }
         }
         report.workspace_root = Some(workspace.display().to_string());
     }
@@ -369,29 +386,39 @@ fn init_thread_body(config: Config, memory_ready: Arc<ReadinessGate>) {
 
 /// The canonical roots of every workspace whose mining has completed, as recorded in
 /// `state_dir`. A root that no longer resolves is gone, and left out, as is any entry
-/// that can't be read: recall uses these only to narrow a parent's scope.
-pub(crate) fn mined_workspace_roots(state_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(state_dir.join("workspaces")) else {
-        return Vec::new();
-    };
-    let mut roots: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| {
-            let raw = std::fs::read_to_string(&path).ok()?;
-            match serde_json::from_str::<WorkspaceBootstrapState>(&raw) {
-                Ok(state) if state.initial_mine_completed && !state.workspace_root.is_empty() => {
-                    Path::new(&state.workspace_root).canonicalize().ok()
-                }
-                Ok(_) => None,
-                Err(e) => {
-                    tracing::debug!("skipping workspace state {}: {e}", path.display());
-                    None
-                }
+/// that can't be read: recall uses these only to narrow a parent's scope. Records
+/// from before per-store state name no store, so they count for every store until
+/// the root is mined again, as they always did.
+pub(crate) fn mined_workspace_roots(state_dir: &Path, db_path: &Path) -> Vec<PathBuf> {
+    let key = store_key(db_path);
+    let mut roots: Vec<PathBuf> = [
+        store_dir(state_dir, db_path, "workspaces"),
+        state_dir.join("workspaces"),
+    ]
+    .into_iter()
+    .filter_map(|dir| std::fs::read_dir(dir).ok())
+    .flatten()
+    .filter_map(Result::ok)
+    .map(|entry| entry.path())
+    .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+    .filter_map(|path| {
+        let raw = std::fs::read_to_string(&path).ok()?;
+        match serde_json::from_str::<WorkspaceBootstrapState>(&raw) {
+            Ok(state)
+                if state.initial_mine_completed
+                    && state.store_key.as_ref().is_none_or(|store| *store == key)
+                    && !state.workspace_root.is_empty() =>
+            {
+                Path::new(&state.workspace_root).canonicalize().ok()
             }
-        })
-        .collect();
+            Ok(_) => None,
+            Err(e) => {
+                tracing::debug!("skipping workspace state {}: {e}", path.display());
+                None
+            }
+        }
+    })
+    .collect();
     roots.sort();
     roots.dedup();
     roots
@@ -401,6 +428,7 @@ pub fn record_workspace_mine(config: &Config, workspace_root: &Path) -> Result<(
     let workspace_state_path = workspace_state_path(config, workspace_root);
     let mut workspace_state = load_workspace_state(&workspace_state_path, workspace_root)?;
     workspace_state.initial_mine_completed = true;
+    workspace_state.store_key = Some(store_key(&config.db_path));
     workspace_state.last_mined_at = Some(chrono::Utc::now().to_rfc3339());
     save_json(&workspace_state_path, &workspace_state)
 }
@@ -462,17 +490,14 @@ pub fn detect_mempalace_store() -> Option<PathBuf> {
 }
 
 fn global_state_path(config: &Config) -> PathBuf {
-    config.state_dir.join("bootstrap.json")
+    store_dir(&config.state_dir, &config.db_path, "").join("bootstrap.json")
 }
 
 fn workspace_state_path(config: &Config, workspace_root: &Path) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(workspace_root.to_string_lossy().as_bytes());
     let key = format!("{:x}", hasher.finalize());
-    config
-        .state_dir
-        .join("workspaces")
-        .join(format!("{}.json", &key[..16]))
+    store_dir(&config.state_dir, &config.db_path, "workspaces").join(format!("{}.json", &key[..16]))
 }
 
 fn load_global_state(path: &Path) -> Result<GlobalBootstrapState, MemoryError> {
@@ -630,6 +655,30 @@ mod tests {
             gate.is_ready(),
             "the drop guard must not downgrade an already-Ready gate"
         );
+    }
+
+    #[test]
+    fn records_without_a_store_still_narrow_recall_in_every_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("hook_state");
+        let root = temp.path().canonicalize().unwrap().join("nested");
+        std::fs::create_dir_all(state.join("workspaces")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let record = state.join("workspaces/record.json");
+        let mut raw = serde_json::json!({
+            "workspace_root": root, "initial_mine_completed": true, "last_mined_at": null
+        });
+        let default = temp.path().join("memory.sqlite3");
+        let custom = temp.path().join("custom.db");
+        std::fs::write(&record, raw.to_string()).unwrap();
+        for db in [&default, &custom] {
+            assert_eq!(mined_workspace_roots(&state, db), [root.as_path()]);
+        }
+        // A record which names a store counts for that store alone.
+        raw["store_key"] = store_key(&default).into();
+        std::fs::write(&record, raw.to_string()).unwrap();
+        assert_eq!(mined_workspace_roots(&state, &default), [root]);
+        assert!(mined_workspace_roots(&state, &custom).is_empty());
     }
 
     #[test]
