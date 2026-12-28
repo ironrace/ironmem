@@ -1630,7 +1630,10 @@ the gate. Each currently approved command runs in order in a separate
 `/bin/bash -eo pipefail` process with output on stderr. The repo wall-clock
 timeout applies per command, defaulting to one hour when unset. A failure,
 timeout, changed gate, dirty checkout or moved head leaves the recorded SHA
-unchanged. After another push, run `regate` again for the new head.
+unchanged. The command also refuses to reactivate an old remediation by
+returning to its original commit. On Unix, Ctrl-C stops the running gate
+process group before the issue lock is released. After another push, run
+`regate` again for the new head.
 
 ## Human recovery paths
 

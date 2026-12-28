@@ -2332,12 +2332,33 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     Some(root) => std::path::PathBuf::from(root),
                     None => default_worktree_root()?,
                 };
+                // Install handlers before spawning a separate gate process
+                // group. Keep the issue lock until the runner has reaped it.
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let interrupted = std::sync::Arc::new(AtomicBool::new(false));
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut interrupt = signal(SignalKind::interrupt())?;
+                    let mut terminate = signal(SignalKind::terminate())?;
+                    let mut hangup = signal(SignalKind::hangup())?;
+                    let flag = interrupted.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = interrupt.recv() => (),
+                            _ = terminate.recv() => (),
+                            _ = hangup.recv() => (),
+                        }
+                        flag.store(true, Ordering::Release);
+                    });
+                }
                 let sha = ironmem::autopilot::regate::regate(
                     &database,
                     &mut gh,
                     &issue,
                     std::path::Path::new(&path),
                     &root,
+                    &|| interrupted.load(Ordering::Acquire),
                 )?;
                 if json {
                     println!(

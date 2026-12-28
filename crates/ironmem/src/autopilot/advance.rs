@@ -3525,7 +3525,7 @@ mod tests {
         };
         let run = |last: &str| {
             let mut gh = ScriptedGh::new(vec![ok(&pr), ok(last)]);
-            regate::regate(&db, &mut gh, &issue(), repo.path(), roots.path())
+            regate::regate(&db, &mut gh, &issue(), repo.path(), roots.path(), &|| false)
         };
         let approve = |commands| {
             gate_config::propose_gate_config(&db, REPO, commands, vec![]).unwrap();
@@ -3555,6 +3555,60 @@ mod tests {
     }
 
     #[test]
+    fn regate_cannot_reopen_a_superseded_remediation() {
+        let db = Database::open_in_memory().unwrap();
+        let (repo, roots) = checkout_with_worktree();
+        let path = worktree::worktree_path(roots.path(), &issue());
+        let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+        gate_config::propose_gate_config(&db, REPO, vec!["true".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, REPO).unwrap();
+        record_success(&db, &issue(), Some(&head));
+        reviewed_at_needing_changes(&db, &issue(), 322, &head);
+        remediate::arm_remediation(
+            &db,
+            &ArmRequest {
+                issue: &issue(),
+                pr_number: 322,
+                head_sha: &head,
+                findings: Some("missing validation"),
+                attempt_cap: DEFAULT_ATTEMPT_CAP,
+                max_review_rounds: remediate::DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        )
+        .unwrap();
+        assert!(remediate::active_remediation(&db, &issue())
+            .unwrap()
+            .is_some());
+        record_success(&db, &issue(), Some(MOVED));
+        assert!(remediate::active_remediation(&db, &issue())
+            .unwrap()
+            .is_none());
+        let pr = pr_list_json(322, &head);
+        let mut gh = ScriptedGh::new(vec![ok(&pr), ok(&pr)]);
+        let err = crate::autopilot::regate::regate(
+            &db,
+            &mut gh,
+            &issue(),
+            repo.path(),
+            roots.path(),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reactivate"));
+        assert!(remediate::active_remediation(&db, &issue())
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            lineage::get_issue_status(&db, &issue())
+                .unwrap()
+                .unwrap()
+                .best_commit_sha
+                .as_deref(),
+            Some(MOVED)
+        );
+    }
+
+    #[test]
     fn regate_rejects_wrong_or_mutated_checkout_and_busy_issue() {
         use crate::autopilot::{issue_lock, regate};
         let db = Database::open_in_memory().unwrap();
@@ -3564,7 +3618,7 @@ mod tests {
         let pr = pr_list_json(322, &head);
         let run = |repo: &std::path::Path| {
             let mut gh = ScriptedGh::new(vec![ok(&pr), ok(&pr)]);
-            regate::regate(&db, &mut gh, &issue(), repo, roots.path())
+            regate::regate(&db, &mut gh, &issue(), repo, roots.path(), &|| false)
         };
         gate_config::propose_gate_config(&db, REPO, vec!["echo dirty > generated".into()], vec![])
             .unwrap();

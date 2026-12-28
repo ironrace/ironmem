@@ -84,6 +84,7 @@ pub fn regate(
     issue: &IssueRef,
     repo: &Path,
     root: &Path,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<String, MemoryError> {
     RepoName::parse(&issue.repo)?;
     let repo = worktree::resolve_repo_root(repo)?;
@@ -93,6 +94,9 @@ pub fn regate(
     let prior = db.with_transaction(|_| inputs(db, issue))?;
     let (mut status, config) = prior.clone();
     let unchanged = || {
+        if cancelled() {
+            return Err(refused("interrupted"));
+        }
         if inputs(db, issue)? != prior {
             return Err(refused("gate config or issue state changed during regate"));
         }
@@ -103,7 +107,7 @@ pub fn regate(
     let limit = Duration::from_secs(config.wall_clock_timeout_secs.unwrap_or(3600));
     for (index, command) in config.gate_commands().iter().enumerate() {
         db.with_transaction(|_| unchanged())?;
-        run_command(&path, command, index + 1, limit)?;
+        run_command(&path, command, index + 1, limit, cancelled)?;
         worktree::check_gate_checkout(&repo, &path, &branch, &head.head_ref_oid)?;
     }
     if open_head(gh, issue, &branch)? != head {
@@ -113,7 +117,13 @@ pub fn regate(
     status.best_commit_sha = Some(head.head_ref_oid.clone());
     db.with_immediate_transaction(|tx| {
         unchanged()?;
-        lineage::upsert_issue_status_tx(tx, &status)
+        lineage::upsert_issue_status_tx(tx, &status)?;
+        // A -> B -> A can resurrect a dormant remediation armed against A.
+        // Read our own write and roll it back before Lead can see that state.
+        if remediate::active_remediation(db, issue)?.is_some() {
+            return Err(refused("this head would reactivate a past remediation"));
+        }
+        Ok(())
     })?;
     Ok(head.head_ref_oid)
 }
@@ -139,6 +149,7 @@ fn run_command(
     script: &str,
     index: usize,
     limit: Duration,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), MemoryError> {
     let mut cmd = gate_shell(std::env::vars_os());
     cmd.current_dir(path)
@@ -153,6 +164,9 @@ fn run_command(
     let mut child = cmd.spawn()?;
     let start = Instant::now();
     let result = loop {
+        if cancelled() {
+            break Err(refused("interrupted"));
+        }
         if start.elapsed() >= limit {
             break Err(refused(&format!("gate command {index} timed out")));
         }
@@ -195,10 +209,40 @@ mod tests {
     }
 
     #[test]
+    fn regate_interrupt_kills_the_gate_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run_command(
+            dir.path(),
+            "(sleep 0.3; touch escaped) & touch ready; wait",
+            1,
+            Duration::from_secs(5),
+            &|| dir.path().join("ready").exists(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("interrupted"));
+        std::thread::sleep(Duration::from_millis(450));
+        assert!(!dir.path().join("escaped").exists());
+    }
+
+    #[test]
     fn regate_timeout_and_pipeline_fail_closed() {
         let path = tempfile::tempdir().unwrap();
-        let err = run_command(path.path(), "sleep 15", 1, Duration::from_millis(100)).unwrap_err();
+        let err = run_command(
+            path.path(),
+            "sleep 15",
+            1,
+            Duration::from_millis(100),
+            &|| false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("timed out"));
-        assert!(run_command(path.path(), "false | true", 2, Duration::from_secs(5)).is_err());
+        assert!(run_command(
+            path.path(),
+            "false | true",
+            2,
+            Duration::from_secs(5),
+            &|| false
+        )
+        .is_err());
     }
 }
