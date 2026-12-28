@@ -892,7 +892,7 @@ impl CliDispatcher {
             // The socket derives from the state directory and
             // `IRONMEM_DAEMON_SOCKET`, never from a `--db` override.
             shared_daemon: super::process_tree::SharedDaemon::for_current_exe(
-                shared_daemon_socket(crate::config::Config::load(None))?,
+                shared_daemon_socket(crate::config::Config::shared_daemon_socket())?,
             ),
         })
     }
@@ -932,19 +932,16 @@ pub(crate) fn planted_relative_path_entry(name: &str) -> (tempfile::TempDir, std
     (planted, relative)
 }
 
-/// The shared daemon's socket from a loaded config. Loading it parses every
-/// `IRONMEM_*` setting, so a failure here names what it was loaded for.
+/// Name the socket lookup when reporting a configuration failure.
 fn shared_daemon_socket(
-    config: Result<crate::config::Config, MemoryError>,
+    config: Result<std::path::PathBuf, MemoryError>,
 ) -> Result<std::path::PathBuf, MemoryError> {
-    config
-        .map(|config| config.daemon_socket_path())
-        .map_err(|e| {
-            MemoryError::Validation(format!(
-                "cannot resolve the shared ironmem daemon socket, which supervised \
+    config.map_err(|e| {
+        MemoryError::Validation(format!(
+            "cannot resolve the shared ironmem daemon socket, which supervised \
                  implementer cleanup must spare, because the ironmem config failed to load: {e}"
-            ))
-        })
+        ))
+    })
 }
 
 impl Dispatcher for CliDispatcher {

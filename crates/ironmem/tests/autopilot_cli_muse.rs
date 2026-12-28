@@ -474,6 +474,24 @@ fn muse_failures_are_never_success_and_each_consumes_an_unpriced_slot() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn explicit_controller_database_overrides_invalid_environment_in_socket_lookup() {
+    use std::os::unix::ffi::OsStrExt;
+    let fx = Fixture::new();
+    let output = fx
+        .run_command("met", &["--attempt-cap", "2"])
+        .env(
+            "IRONMEM_DB_PATH",
+            std::ffi::OsStr::from_bytes(b"private-\xff"),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report = report(&output, "met");
+    assert_eq!(report["terminal"]["terminal"], "met", "{report}");
+}
+
 #[test]
 fn muse_does_not_require_claude_or_codex_on_path() {
     let fx = Fixture::new();

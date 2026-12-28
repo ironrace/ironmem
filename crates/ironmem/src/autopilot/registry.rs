@@ -447,7 +447,7 @@ fn idle_invocation_pause(snapshot: &ProcessSnapshot, state: &DispatchState) -> R
 /// worktree: the operator's configured socket and the controller's own
 /// executable. Without it nothing is exempt, which only holds longer.
 pub(crate) fn configured_shared_daemon() -> Option<crate::autopilot::process_tree::SharedDaemon> {
-    configured_shared_daemon_from(crate::config::Config::load(None))
+    configured_shared_daemon_from(crate::config::Config::shared_daemon_socket())
 }
 
 /// Whether [`configured_shared_daemon_from`] has warned about a config that
@@ -459,12 +459,10 @@ static CONFIG_FAILURE_WARNED: std::sync::atomic::AtomicBool =
 /// that failed to load exempts nothing, which only holds longer, and says
 /// so once per process.
 pub(crate) fn configured_shared_daemon_from(
-    config: Result<crate::config::Config, MemoryError>,
+    config: Result<std::path::PathBuf, MemoryError>,
 ) -> Option<crate::autopilot::process_tree::SharedDaemon> {
     match config {
-        Ok(config) => crate::autopilot::process_tree::SharedDaemon::for_current_exe(
-            config.daemon_socket_path(),
-        ),
+        Ok(socket) => crate::autopilot::process_tree::SharedDaemon::for_current_exe(socket),
         Err(e) => {
             if !CONFIG_FAILURE_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
@@ -484,7 +482,7 @@ pub(crate) fn configured_shared_daemon_from(
 fn awaiting_quiet_reason(
     implementer: Implementer,
     held: &str,
-    config: Result<crate::config::Config, MemoryError>,
+    config: Result<std::path::PathBuf, MemoryError>,
 ) -> String {
     let mut reason = format!(
         "{} invocation finished, but its completion waits until nothing it started remains: \
@@ -600,9 +598,11 @@ pub(crate) fn invocation_state_reason_with(
     }
     match state.invocation_artifacts.as_ref() {
         Some(artifacts) => match settle_awaiting_quiet(snapshot, artifacts, daemon, pids) {
-            Err(held) => {
-                awaiting_quiet_reason(state.implementer, &held, crate::config::Config::load(None))
-            }
+            Err(held) => awaiting_quiet_reason(
+                state.implementer,
+                &held,
+                crate::config::Config::shared_daemon_socket(),
+            ),
             Ok(_) => snapshot.invocation_reason_with(Some(artifacts), &daemon),
         },
         None => idle_invocation_pause(snapshot, state)

@@ -96,6 +96,19 @@ pub struct Config {
     pub embed_mode: EmbedMode,
 }
 
+// Downstream paths must round-trip through JSON and SQLite. A lossy
+// conversion or fallback could select another database. Never echo the value.
+fn configured_path(name: &str) -> Result<Option<PathBuf>, MemoryError> {
+    std::env::var_os(name)
+        .map(|value| {
+            value
+                .into_string()
+                .map(PathBuf::from)
+                .map_err(|_| MemoryError::Config(format!("{name} must be valid Unicode")))
+        })
+        .transpose()
+}
+
 impl Config {
     /// Load configuration, optionally overriding the database path.
     pub fn load(db_override: Option<String>) -> Result<Self, MemoryError> {
@@ -108,14 +121,15 @@ impl Config {
 
         let db_path = if let Some(p) = db_override {
             PathBuf::from(p)
-        } else if let Ok(p) = std::env::var("IRONMEM_DB_PATH") {
-            PathBuf::from(p)
+        } else if let Some(p) = configured_path("IRONMEM_DB_PATH")? {
+            p
         } else {
             base_dir.join("memory.sqlite3")
         };
 
-        let (model_dir, model_dir_explicit) = if let Ok(p) = std::env::var("IRONMEM_MODEL_DIR") {
-            (PathBuf::from(p), true)
+        let (model_dir, model_dir_explicit) = if let Some(p) = configured_path("IRONMEM_MODEL_DIR")?
+        {
+            (p, true)
         } else {
             // Use the same cache dir as the embed crate so they stay in sync
             // when the model is upgraded.
@@ -177,9 +191,23 @@ impl Config {
     /// task when it binds) and is deliberately NOT configurable — no arbitrary
     /// socket-mode knob is exposed.
     pub fn daemon_socket_path(&self) -> PathBuf {
+        Self::socket_in(&self.state_dir)
+    }
+
+    // Supervised dispatch and liveness need the socket, not another store
+    // selection. An explicit --db has already won over IRONMEM_DB_PATH.
+    pub(crate) fn shared_daemon_socket() -> Result<PathBuf, MemoryError> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
+        Ok(Self::socket_in(
+            &home.join(".ironrace-memory").join("hook_state"),
+        ))
+    }
+
+    fn socket_in(state_dir: &std::path::Path) -> PathBuf {
         match std::env::var("IRONMEM_DAEMON_SOCKET") {
             Ok(p) if !p.is_empty() => PathBuf::from(p),
-            _ => self.state_dir.join("daemon.sock"),
+            _ => state_dir.join("daemon.sock"),
         }
     }
 

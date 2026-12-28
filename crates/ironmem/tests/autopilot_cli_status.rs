@@ -2566,3 +2566,21 @@ fn element_kinds_tells_a_list_of_strings_from_a_list_of_anything_else() {
         ])
     );
 }
+
+#[test]
+fn non_unicode_paths_fail_before_status_can_read_the_default_store() {
+    use std::os::unix::ffi::OsStrExt;
+
+    for name in ["IRONMEM_DB_PATH", "IRONMEM_MODEL_DIR"] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .bare(&[REPO, "--json"])
+            .env_remove("IRONMEM_MODEL_DIR")
+            .env(name, std::ffi::OsStr::from_bytes(b"private-\xff"))
+            .output()
+            .unwrap();
+        assert_unreadable(&fixture, &output, &[name, "valid Unicode"]);
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-"));
+        assert!(fixture.home_entries().is_empty());
+    }
+}
