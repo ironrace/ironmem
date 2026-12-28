@@ -734,7 +734,7 @@ mod tests {
         record_review, HoldReason, MergeDecision, ReviewOutcome, ReviewRecord, RiskClass,
     };
 
-    const REPO: &str = "ironrace/ironmem";
+    const REPO: &str = "ironrace/test-ironmem";
     const HEAD: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
     const OTHER_HEAD: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
@@ -1713,8 +1713,8 @@ unbounded reason grows each dispatch's input cost without limit"
         let db = db();
         three_rounds(&db);
         // `repo_slug` maps `/` to `-`, so both spellings name the entity
-        // `issue-ironrace-ironmem-283` and share one list of merge records.
-        let colliding = IssueRef::new("ironrace-ironmem", 283);
+        // `issue-ironrace-test-ironmem-283` and share one list of merge records.
+        let colliding = IssueRef::new("ironrace-test/ironmem", 283);
         assert_eq!(colliding.entity_name(), issue().entity_name());
         record_review_hold(&db, &colliding, 12, false, exhausted());
         assert!(

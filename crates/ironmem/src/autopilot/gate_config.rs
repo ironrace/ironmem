@@ -8,7 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::drawers::Drawer;
 use crate::db::read_only::ReadOnlyDb;
 use crate::db::schema::Database;
 use crate::error::MemoryError;
@@ -170,6 +169,20 @@ impl TryFrom<GateConfigShadow> for GateConfig {
     fn try_from(raw: GateConfigShadow) -> Result<Self, Self::Error> {
         validate_gate_commands(&raw.gate_commands)?;
         validate_wall_clock_timeout(raw.wall_clock_timeout_secs)?;
+        let consistent = match raw.state {
+            GateConfigState::Pending => raw.approved_at.is_none(),
+            GateConfigState::Approved => raw
+                .approved_at
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty()),
+        };
+        if !consistent {
+            return Err(format!(
+                "gate config for {:?} has inconsistent state and approved_at; \
+                 run onboard then approve",
+                raw.repo
+            ));
+        }
         Ok(Self {
             repo: raw.repo,
             state: raw.state,
@@ -214,18 +227,13 @@ fn validate_wall_clock_timeout(secs: Option<u64>) -> Result<(), String> {
 /// The logical-key prefix every gate config's key starts with.
 const GATE_CONFIG_KEY_PREFIX: &str = "gate-config:";
 
-/// The row limit [`stored_gate_configs_read_only`] asks for. A listing that
-/// reaches it may be incomplete, so it is an error: the most that is ever
-/// listed is one fewer.
-const STORED_GATE_CONFIG_LIMIT: usize = 1000;
-
 /// The logical key `repo`'s gate config is stored under. Every name that
 /// reduces to the same [`repo_slug`] has the same key.
 pub(super) fn gate_config_key(repo: &str) -> String {
     format!("{GATE_CONFIG_KEY_PREFIX}{}", repo_slug(repo))
 }
 
-/// One stored gate config, as [`stored_gate_configs_read_only`] lists it.
+/// One stored gate config, as [`visit_gate_configs`] lists it.
 #[derive(Debug)]
 pub(super) enum StoredGateConfig {
     /// A row that parses: the `repo` it holds and the key it is stored
@@ -292,15 +300,11 @@ impl BrokenGateConfig {
     }
 }
 
-/// Why [`stored_gate_configs_read_only`] could not list the stored configs.
+/// Why [`visit_gate_configs`] could not list the stored configs.
 #[derive(Debug)]
 pub(super) enum StoredGateConfigsError {
     /// The read failed.
     Read(MemoryError),
-    /// The listing reached [`STORED_GATE_CONFIG_LIMIT`] rows, so it may be
-    /// incomplete, and an incomplete list cannot show that no near-miss
-    /// exists.
-    LimitReached { limit: usize },
     /// A listed row's id is not the id of the key in its `source_file`. A
     /// read by name finds a row by id alone, so which name reads this row is
     /// not known, and a listing that left it out could not show that no
@@ -326,48 +330,64 @@ pub(super) enum StoredGateConfigsError {
 /// row filed under a key that is not a gate config's is passed over, and a
 /// row whose id and `source_file` disagree is
 /// [`StoredGateConfigsError::Misfiled`], which fails the listing.
-pub(super) fn stored_gate_configs_read_only(
+pub(super) fn visit_gate_configs(
     db: &ReadOnlyDb,
-) -> Result<Vec<StoredGateConfig>, StoredGateConfigsError> {
-    let source_prefix = format!(
+    mut visit: impl FnMut(StoredGateConfig),
+) -> Result<(), StoredGateConfigsError> {
+    let prefix = format!(
         "{}{GATE_CONFIG_KEY_PREFIX}",
         crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX
     );
-    let drawers = db
-        .get_drawers_by_source_prefix(
-            super::WING,
-            super::ROOM,
-            &source_prefix,
-            STORED_GATE_CONFIG_LIMIT,
-        )
+    // One cursor keeps a consistent SQLite snapshot. Never materialize
+    // embeddings or hold unrelated config bodies between iterations. Avoid
+    // ORDER BY here: SQLite would spool every body into a temporary sorter.
+    let invalid = db
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source_file, content FROM drawers
+             WHERE wing=?1 AND room=?2 AND source_file LIKE ?3",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![
+                super::WING,
+                super::ROOM,
+                format!("{prefix}%")
+            ])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let source_file: String = row.get(1)?;
+                match Listed::of(&id, &source_file, &prefix) {
+                    Listed::GateConfig { slug } => {
+                        let content: String = row.get(2)?;
+                        visit(match parse_stored(slug, &content) {
+                            Ok(config) => StoredGateConfig::Parsed {
+                                repo: config.repo,
+                                storage_key: format!("{GATE_CONFIG_KEY_PREFIX}{slug}"),
+                            },
+                            Err(broken) => StoredGateConfig::Broken(broken),
+                        });
+                    }
+                    Listed::UnderAnotherKey => {}
+                    Listed::Misfiled => {
+                        return Ok(Some(StoredGateConfigsError::Misfiled { id, source_file }))
+                    }
+                }
+            }
+            Ok(None)
+        })
         .map_err(StoredGateConfigsError::Read)?;
-    if drawers.len() >= STORED_GATE_CONFIG_LIMIT {
-        return Err(StoredGateConfigsError::LimitReached {
-            limit: STORED_GATE_CONFIG_LIMIT,
-        });
+    match invalid {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    let mut stored = Vec::with_capacity(drawers.len());
-    for drawer in &drawers {
-        match Listed::of(drawer, &source_prefix) {
-            Listed::GateConfig { slug } => {
-                stored.push(match parse_stored(slug, &drawer.content) {
-                    Ok(config) => StoredGateConfig::Parsed {
-                        repo: config.repo,
-                        storage_key: format!("{GATE_CONFIG_KEY_PREFIX}{slug}"),
-                    },
-                    Err(broken) => StoredGateConfig::Broken(broken),
-                });
-            }
-            Listed::UnderAnotherKey => {}
-            Listed::Misfiled => {
-                return Err(StoredGateConfigsError::Misfiled {
-                    id: drawer.id.clone(),
-                    source_file: drawer.source_file.clone(),
-                });
-            }
-        }
-    }
-    Ok(stored)
+}
+
+#[cfg(test)]
+fn stored_gate_configs_read_only(
+    db: &ReadOnlyDb,
+) -> Result<Vec<StoredGateConfig>, StoredGateConfigsError> {
+    let mut rows = Vec::new();
+    visit_gate_configs(db, |row| rows.push(row))?;
+    Ok(rows)
 }
 
 /// What a row the listing query returned is, judged by its id, because a
@@ -391,8 +411,7 @@ enum Listed<'a> {
 impl<'a> Listed<'a> {
     /// Classify `drawer`, a row whose `source_file` starts with
     /// `source_prefix` in some letter case.
-    fn of(drawer: &'a Drawer, source_prefix: &str) -> Self {
-        let source = &drawer.source_file;
+    fn of(id: &str, source: &'a str, source_prefix: &str) -> Self {
         let has_the_prefix = source
             .get(..source_prefix.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(source_prefix));
@@ -400,13 +419,13 @@ impl<'a> Listed<'a> {
             return Self::Misfiled;
         }
         let slug = &source[source_prefix.len()..];
-        if drawer.id == logical_drawer_id(&format!("{GATE_CONFIG_KEY_PREFIX}{slug}")) {
+        if id == logical_drawer_id(&format!("{GATE_CONFIG_KEY_PREFIX}{slug}")) {
             return Self::GateConfig { slug };
         }
         // Not the gate-config key's id, so a key spelled in another letter
         // case is another key, with an id of its own.
         let spelled_key = source.strip_prefix(crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX);
-        if spelled_key.is_some_and(|key| drawer.id == logical_drawer_id(key)) {
+        if spelled_key.is_some_and(|key| id == logical_drawer_id(key)) {
             return Self::UnderAnotherKey;
         }
         Self::Misfiled
@@ -562,6 +581,7 @@ pub fn propose_gate_config(
 /// already approved. Errors if no config has ever been proposed — there is
 /// nothing for a human to be approving.
 pub fn approve_gate_config(db: &Database, repo: &str) -> Result<GateConfig, MemoryError> {
+    validate_repo(repo)?;
     db.with_immediate_transaction(|tx| {
         let key = gate_config_key(repo);
         let mut config = match read_current(db, &key)? {
@@ -644,6 +664,7 @@ pub fn wall_clock_timeout(db: &Database, repo: &str) -> Result<Option<u64>, Memo
 
 /// Read `repo`'s current gate config, whatever state it's in.
 pub fn get_gate_config(db: &Database, repo: &str) -> Result<Option<GateConfig>, MemoryError> {
+    validate_repo(repo)?;
     match read_current(db, &gate_config_key(repo))? {
         None => Ok(None),
         Some(drawer) => {
@@ -762,7 +783,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let owner = "foo-bar/baz";
         let collision = "foo/bar-baz";
-        let raw = r#"["foo-bar/baz","approved",["owner command"],[],["owner command"],"2026-01-01",null,30]"#;
+        let raw = r#"["foo-bar/baz","approved",["owner command"],[],["owner command"],"2026-01-01","2026-01-02",30]"#;
         let parsed: GateConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.repo, owner);
         write_current(&db, &gate_config_key(owner), raw).unwrap();
@@ -793,7 +814,7 @@ mod tests {
     fn damaged_positional_config_preserves_its_owner() {
         let db = Database::open_in_memory().unwrap();
         let owner = "foo-bar/baz";
-        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01",null,30]"#;
+        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01","2026-01-02",30]"#;
         write_current(&db, &gate_config_key(owner), raw).unwrap();
         let err =
             propose_gate_config(&db, "foo/bar-baz", vec!["other".into()], vec![]).unwrap_err();
@@ -905,18 +926,21 @@ mod tests {
         // No default, on purpose: nothing rung 0 or rung 2 measured supports
         // a number, and a repo's gate suite is the only thing that could.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), None);
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        assert_eq!(wall_clock_timeout(&db, "ironrace/ironmem").unwrap(), None);
     }
 
     #[test]
     fn the_wall_clock_bound_round_trips_and_can_be_cleared() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(2_700)).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), Some(2_700));
-        set_wall_clock_timeout(&db, "ironmem", None).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), None);
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(2_700)).unwrap();
+        assert_eq!(
+            wall_clock_timeout(&db, "ironrace/ironmem").unwrap(),
+            Some(2_700)
+        );
+        set_wall_clock_timeout(&db, "ironrace/ironmem", None).unwrap();
+        assert_eq!(wall_clock_timeout(&db, "ironrace/ironmem").unwrap(), None);
     }
 
     #[test]
@@ -924,13 +948,13 @@ mod tests {
         // Zero does not mean "no bound" — it means "kill every dispatch
         // immediately", which would burn the issue's whole attempt budget.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        assert!(set_wall_clock_timeout(&db, "ironmem", Some(0)).is_err());
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        assert!(set_wall_clock_timeout(&db, "ironrace/ironmem", Some(0)).is_err());
 
         // And on the deserialization path, which a hand-edited row reaches
         // without going through the setter at all.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
-            "manifest_warnings":[],"proposed_at":"2026-09-01T00:00:00Z","approved_at":null,
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
+            "manifest_warnings":[],"proposed_at":"2026-09-01T00:00:00Z","approved_at":"2026-09-01T00:00:01Z",
             "wall_clock_timeout_secs":0}"#;
         assert!(serde_json::from_str::<GateConfig>(raw).is_err());
     }
@@ -941,11 +965,11 @@ mod tests {
         // what the approval gate authorizes. Forcing a re-approval to adjust
         // it would give an operator a standing reason to leave it unset.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        approve_gate_config(&db, "ironmem").unwrap();
-        let config = set_wall_clock_timeout(&db, "ironmem", Some(600)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let config = set_wall_clock_timeout(&db, "ironrace/ironmem", Some(600)).unwrap();
         assert_eq!(config.state, GateConfigState::Approved);
-        assert!(is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
     }
 
     #[test]
@@ -955,11 +979,16 @@ mod tests {
         // to say about it — and dropping it would silently un-bound the repo
         // as a side effect of an unrelated action.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
 
-        let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo nextest run".into()], vec![]).unwrap();
+        let reproposed = propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["cargo nextest run".into()],
+            vec![],
+        )
+        .unwrap();
         assert_eq!(
             reproposed.state,
             GateConfigState::Pending,
@@ -981,14 +1010,14 @@ mod tests {
     #[test]
     fn approving_re_calibrates_the_bound_so_the_warning_does_not_re_fire() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
         let wider = vec!["cargo fmt --all -- --check".into(), "cargo test".into()];
-        let warned = propose_gate_config(&db, "ironmem", wider.clone(), vec![]).unwrap();
+        let warned = propose_gate_config(&db, "ironrace/ironmem", wider.clone(), vec![]).unwrap();
         assert_eq!(warned.manifest_warnings.len(), 1);
 
-        approve_gate_config(&db, "ironmem").unwrap();
-        let after = propose_gate_config(&db, "ironmem", wider, vec![]).unwrap();
+        approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let after = propose_gate_config(&db, "ironrace/ironmem", wider, vec![]).unwrap();
 
         assert!(
             after.manifest_warnings.is_empty(),
@@ -1012,12 +1041,12 @@ mod tests {
         // and `approve` then blesses a gate bounded by a timeout calibrated
         // for a narrower one.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
         let wider = vec!["cargo fmt --all -- --check".into(), "cargo test".into()];
 
-        propose_gate_config(&db, "ironmem", wider.clone(), vec![]).unwrap();
-        let second = propose_gate_config(&db, "ironmem", wider, vec![]).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", wider.clone(), vec![]).unwrap();
+        let second = propose_gate_config(&db, "ironrace/ironmem", wider, vec![]).unwrap();
 
         assert_eq!(
             second.manifest_warnings.len(),
@@ -1038,11 +1067,12 @@ mod tests {
         // The bound still measures what it measured, so saying anything
         // here would be noise on every re-onboard that changed nothing.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
 
         let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+            propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![])
+                .unwrap();
 
         assert_eq!(reproposed.wall_clock_timeout_secs, Some(1_200));
         assert!(
@@ -1055,10 +1085,15 @@ mod tests {
     #[test]
     fn a_changed_gate_with_no_bound_set_has_nothing_to_warn_about() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
 
-        let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo nextest run".into()], vec![]).unwrap();
+        let reproposed = propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["cargo nextest run".into()],
+            vec![],
+        )
+        .unwrap();
 
         assert!(
             reproposed.manifest_warnings.is_empty(),
@@ -1075,14 +1110,14 @@ mod tests {
         // carry onto a materially longer gate with no warning, killing
         // dispatches mid-gate as "wedged".
         let db = Database::open_in_memory().unwrap();
-        let legacy = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let legacy = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"proposed_at":"2026-08-27T00:00:00Z",
             "approved_at":"2026-08-27T00:00:00Z","wall_clock_timeout_secs":1200}"#;
-        write_current(&db, &gate_config_key("ironmem"), legacy).unwrap();
+        write_current(&db, &gate_config_key("ironrace/ironmem"), legacy).unwrap();
 
         let widened = propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo fmt --all -- --check".into(), "cargo test".into()],
             vec![],
         )
@@ -1102,7 +1137,7 @@ mod tests {
     fn a_calibration_record_with_no_bound_to_calibrate_is_dropped_on_read() {
         // Normalized rather than rejected: refusing would make every dispatch
         // into that repo fail over a field nothing reads.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"wall_clock_timeout_commands":["cargo nextest run"],
             "proposed_at":"2026-08-27T00:00:00Z","approved_at":"2026-08-27T00:00:00Z"}"#;
 
@@ -1119,10 +1154,11 @@ mod tests {
         // one that then overwrites it. Silence here destroys the bound and
         // the evidence it existed.
         let db = Database::open_in_memory().unwrap();
-        write_current(&db, &gate_config_key("ironmem"), "{ not json").unwrap();
+        write_current(&db, &gate_config_key("ironrace/ironmem"), "{ not json").unwrap();
 
         let config =
-            propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+            propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![])
+                .unwrap();
 
         assert_eq!(config.manifest_warnings.len(), 1);
         assert!(
@@ -1136,7 +1172,7 @@ mod tests {
     fn a_config_written_before_the_bound_existed_reads_back_as_unbounded() {
         // `#[serde(default)]`, checked against the literal pre-rung-7 shape
         // rather than against a round-trip of today's struct.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"proposed_at":"2026-08-27T00:00:00Z",
             "approved_at":"2026-08-27T00:00:00Z"}"#;
         let config: GateConfig = serde_json::from_str(raw).unwrap();
@@ -1156,8 +1192,8 @@ mod tests {
         // filtered it out — since the module's own docs invite a human to
         // call this directly, bypassing that inference path entirely.
         let db = Database::open_in_memory().unwrap();
-        assert!(propose_gate_config(&db, "ironmem", vec![], vec![]).is_err());
-        assert!(get_gate_config(&db, "ironmem").unwrap().is_none());
+        assert!(propose_gate_config(&db, "ironrace/ironmem", vec![], vec![]).is_err());
+        assert!(get_gate_config(&db, "ironrace/ironmem").unwrap().is_none());
     }
 
     #[test]
@@ -1169,12 +1205,15 @@ mod tests {
         // (e.g. a leading `&&`) that only fails much later, at actual
         // dispatch time.
         let db = Database::open_in_memory().unwrap();
-        assert!(
-            propose_gate_config(&db, "ironmem", vec!["".into(), "cargo test".into()], vec![])
-                .is_err()
-        );
-        assert!(propose_gate_config(&db, "ironmem", vec!["   ".into()], vec![]).is_err());
-        assert!(get_gate_config(&db, "ironmem").unwrap().is_none());
+        assert!(propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["".into(), "cargo test".into()],
+            vec![]
+        )
+        .is_err());
+        assert!(propose_gate_config(&db, "ironrace/ironmem", vec!["   ".into()], vec![]).is_err());
+        assert!(get_gate_config(&db, "ironrace/ironmem").unwrap().is_none());
     }
 
     #[test]
@@ -1184,7 +1223,7 @@ mod tests {
         // pre-fix build's leftover row) must fail to deserialize rather than
         // silently reaching `turn_prompt::render`'s panic at dispatch time.
         let json = r#"{
-            "repo": "ironmem",
+            "repo": "ironrace/ironmem",
             "state": "pending",
             "gate_commands": ["", "cargo test"],
             "manifest_warnings": [],
@@ -1199,20 +1238,20 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test".into()],
             vec!["package.json could not be parsed and was skipped".into()],
         )
         .unwrap();
 
-        let config = get_gate_config(&db, "ironmem").unwrap().unwrap();
+        let config = get_gate_config(&db, "ironrace/ironmem").unwrap().unwrap();
         assert_eq!(
             config.manifest_warnings,
             vec!["package.json could not be parsed and was skipped".to_string()]
         );
 
         // Approving must not drop the warnings a human still needs to see.
-        let approved = approve_gate_config(&db, "ironmem").unwrap();
+        let approved = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(approved.manifest_warnings.len(), 1);
     }
 
@@ -1221,15 +1260,18 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test --workspace".into()],
             vec![],
         )
         .unwrap();
 
-        assert!(!is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(!is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
         assert_eq!(
-            get_gate_config(&db, "ironmem").unwrap().unwrap().state,
+            get_gate_config(&db, "ironrace/ironmem")
+                .unwrap()
+                .unwrap()
+                .state,
             GateConfigState::Pending
         );
     }
@@ -1239,24 +1281,24 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test --workspace".into()],
             vec![],
         )
         .unwrap();
 
-        let approved = approve_gate_config(&db, "ironmem").unwrap();
+        let approved = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(approved.state, GateConfigState::Approved);
         assert!(approved.approved_at.is_some());
-        assert!(is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
     }
 
     #[test]
     fn approve_is_idempotent() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        let first = approve_gate_config(&db, "ironmem").unwrap();
-        let second = approve_gate_config(&db, "ironmem").unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        let first = approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let second = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(first.approved_at, second.approved_at);
     }
 
@@ -1269,7 +1311,7 @@ mod tests {
     #[test]
     fn no_config_at_all_is_not_approved() {
         let db = Database::open_in_memory().unwrap();
-        assert!(!is_gate_config_approved(&db, "unknown-repo").unwrap());
+        assert!(!is_gate_config_approved(&db, "test/unknown-repo").unwrap());
     }
 
     #[test]
@@ -1443,42 +1485,28 @@ mod tests {
         let (_dir, path) = on_disk_db();
         {
             let db = Database::open(&path).unwrap();
-            testing::store_gate_configs(&db, STORED_GATE_CONFIG_LIMIT - 1);
+            testing::store_gate_configs(&db, 999);
         }
 
         let ro = Database::open_read_only(&path).unwrap();
         let (parsed, broken) = split(stored_gate_configs_read_only(&ro).unwrap());
 
-        assert_eq!(parsed.len(), STORED_GATE_CONFIG_LIMIT - 1);
+        assert_eq!(parsed.len(), 999);
         assert!(broken.is_empty(), "{broken:?}");
     }
 
     #[test]
-    fn a_listing_that_fills_the_limit_is_refused() {
-        // A listing cut off at the limit cannot show that no near-miss
-        // exists, and the query asks for no more rows than the limit, so the
-        // count can reach it and never pass it.
-        let (_dir, path) = on_disk_db();
-        {
-            let db = Database::open(&path).unwrap();
-            testing::store_gate_configs(&db, STORED_GATE_CONFIG_LIMIT);
-        }
-
-        let ro = Database::open_read_only(&path).unwrap();
-        let listed = stored_gate_configs_read_only(&ro);
-
-        assert!(
-            matches!(
-                listed,
-                Err(StoredGateConfigsError::LimitReached {
-                    limit: STORED_GATE_CONFIG_LIMIT
-                })
-            ),
-            "expected the limit, got {}",
-            match &listed {
-                Ok(rows) => format!("a listing of {} rows", rows.len()),
-                Err(err) => format!("{err:?}"),
+    fn listings_at_and_beyond_the_old_limit_are_complete() {
+        for count in [1000, 1001] {
+            let (_dir, path) = on_disk_db();
+            {
+                let db = Database::open(&path).unwrap();
+                testing::store_gate_configs(&db, count);
             }
-        );
+            let ro = Database::open_read_only(&path).unwrap();
+            let (parsed, broken) = split(stored_gate_configs_read_only(&ro).unwrap());
+            assert_eq!(parsed.len(), count);
+            assert!(broken.is_empty());
+        }
     }
 }

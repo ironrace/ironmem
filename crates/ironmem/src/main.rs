@@ -1100,6 +1100,7 @@ fn parse_repo_target(
             "--repo '{spec}' has an empty repo or path"
         )));
     }
+    ironmem::autopilot::status::RepoName::parse(repo)?;
     Ok(ironmem::autopilot::lead::RepoTarget {
         repo: repo.to_string(),
         path: std::path::PathBuf::from(path),
@@ -1777,6 +1778,42 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), MemoryError> {
+    if let Commands::Autopilot { cmd } = &cli.command {
+        use ironmem::autopilot::status::RepoName;
+        // Refuse invalid names before opening a writable database, provisioning
+        // a checkout or invoking GitHub. Keep exit 1 and status's diagnostic.
+        match cmd {
+            AutopilotCmd::Lead { repos, .. } | AutopilotCmd::Advance { repos, .. } => {
+                for spec in repos {
+                    parse_repo_target(spec, "HEAD")?;
+                }
+            }
+            AutopilotCmd::Queue { repos, .. } => {
+                for name in repos {
+                    RepoName::parse(name)?;
+                }
+            }
+            AutopilotCmd::Onboard { repo, .. }
+            | AutopilotCmd::Approve { repo, .. }
+            | AutopilotCmd::Run { repo, .. }
+            | AutopilotCmd::Review { repo, .. }
+            | AutopilotCmd::Merge { repo, .. }
+            | AutopilotCmd::Exhaust { repo, .. }
+            | AutopilotCmd::ClearDispatch { repo, .. }
+            | AutopilotCmd::Retry { repo, .. }
+            | AutopilotCmd::Labels { repo, .. }
+            | AutopilotCmd::Supervise { repo, .. }
+            | AutopilotCmd::Advise { repo, .. }
+            | AutopilotCmd::Ask { repo, .. }
+            | AutopilotCmd::Remediate { repo, .. }
+            | AutopilotCmd::Timeout { repo, .. } => {
+                RepoName::parse(repo)?;
+            }
+            // Commands without repository arguments and commands that
+            // already consume a parsed RepoName handle their own inputs.
+            _ => {}
+        }
+    }
     match cli.command {
         Commands::Serve {
             db,
@@ -4187,6 +4224,10 @@ mod tests {
             parse_repo_target("owner/repo", "HEAD").is_err(),
             "a --repo without a path is refused"
         );
+        let target = parse_repo_target("owner/repo = /srv/checkout", "HEAD").unwrap();
+        assert_eq!(target.repo, "owner/repo");
+        assert_eq!(target.path, std::path::Path::new("/srv/checkout"));
+        assert!(parse_repo_target("bare = /srv/checkout", "HEAD").is_err());
     }
 
     #[test]

@@ -47,7 +47,7 @@ const ALL_LABELS: &str = r#"[{"name":"bug"},{"name":"agent:blocked"},{"name":"ag
 
 /// The one `gh` call a status run for [`REPO`] may make, one argument per
 /// line.
-const EXPECTED_GH_LOG: &str = "gh\nlabel\nlist\n--repo\nowner/repo\n--limit\n1000\n--json\nname\n";
+const EXPECTED_GH_LOG: &str = "gh\nlabel\nlist\n--repo\nowner/repo\n--limit\n10001\n--json\nname\n";
 
 struct Fixture {
     /// Removes the directory when the fixture is dropped.
@@ -394,6 +394,89 @@ fn no_gate(repo: &str) -> String {
         "approved_at": null,
     })
     .to_string()
+}
+
+#[test]
+fn refuse_inconsistent_approval_on_dispatch_and_status() {
+    for (state, approved_at) in [
+        ("approved", Value::Null),
+        ("pending", json!("2026-01-01T00:00:00Z")),
+    ] {
+        let fixture = Fixture::new();
+        fixture.propose(REPO, &["cargo test"]);
+        let mut config = serde_json::to_value(fixture.stored(REPO)).unwrap();
+        config["state"] = json!(state);
+        config["approved_at"] = approved_at;
+        overwrite_the_gate_config(&fixture.db_path(), &config.to_string());
+        let error = gate_config::is_gate_config_approved(&fixture.writable_db(), REPO)
+            .unwrap_err()
+            .to_string();
+        for needle in [REPO, "approved_at", "onboard", "approve"] {
+            assert!(error.contains(needle), "{error}");
+        }
+        assert_unreadable(
+            &fixture,
+            &fixture.status(ALL_LABELS, None),
+            &[REPO, "approved_at", "onboard", "approve"],
+        );
+        fixture.propose(REPO, &["cargo test"]);
+        fixture.approve(REPO);
+        assert!(gate_config::is_gate_config_approved(&fixture.writable_db(), REPO).unwrap());
+    }
+}
+
+#[test]
+fn reject_invalid_repo_before_writing_configuration() {
+    for name in ["owner/repo.git", "bare"] {
+        let fixture = Fixture::new();
+        let expected = fixture.bare(&[name]).output().unwrap();
+        assert_eq!(expected.status.code(), Some(1));
+        for action in ["onboard", "approve"] {
+            let output = ironmem()
+                .args(["autopilot", action, name, "--db"])
+                .arg(fixture.db_path())
+                .current_dir(fixture.root())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stderr, expected.stderr);
+            assert!(!fixture.db_path().exists());
+        }
+    }
+}
+
+#[test]
+fn read_only_open_preserves_unreachable_and_existing_file_errors() {
+    use ironmem::error::MemoryError;
+    let f = Fixture::new();
+    let path = f.db_path();
+    assert!(matches!(
+        Database::open_read_only(&path),
+        Err(MemoryError::NotFound(_))
+    ));
+    assert!(matches!(
+        Database::open_read_only(f.root()),
+        Err(MemoryError::Db(_))
+    ));
+    drop(f.writable_db());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        eprintln!("skipped: root can open mode 000 files and directories");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        return;
+    }
+    let result = Database::open_read_only(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(result, Err(MemoryError::Db(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen))
+    );
+    let permissions = std::fs::metadata(f.root()).unwrap().permissions();
+    std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = Database::open_read_only(&path);
+    std::fs::set_permissions(f.root(), permissions).unwrap();
+    assert!(
+        matches!(result, Err(MemoryError::Io(e)) if e.kind()==std::io::ErrorKind::PermissionDenied)
+    );
 }
 
 #[test]
@@ -839,21 +922,8 @@ fn a_broken_config_of_the_colliding_name_exits_one_and_names_no_onboard_for_the_
 #[test]
 fn a_broken_config_of_a_name_with_no_slash_exits_one_and_names_no_onboard_at_all() {
     let fixture = Fixture::new();
-    // `onboard` takes `owner-repo` (#422) and stores it under
-    // `gate-config:owner-repo`, the key of `owner/repo`.
-    let mut onboard = ironmem();
-    onboard
-        .args(["autopilot", "onboard", "owner-repo", "--path", ".", "--db"])
-        .arg(fixture.db_path())
-        .current_dir(checkout(&fixture));
-    fixture.env(
-        &mut onboard,
-        &isolated_path(&fixture.stubs()),
-        ALL_LABELS,
-        None,
-    );
-    let onboarded = onboard.output().unwrap();
-    assert!(onboarded.status.success(), "{onboarded:?}");
+    // The pre-#422 spelling mapped to the same key as the valid name.
+    fixture.propose(REPO, &["cargo test"]);
     overwrite_the_gate_config_under(
         &fixture.db_path(),
         "logical:gate-config:owner-repo",
@@ -1011,27 +1081,10 @@ fn a_stored_repo_holding_an_escape_character_is_not_written_raw_to_stderr() {
 }
 
 #[test]
-fn a_broken_config_holding_a_name_status_refuses_exits_one_and_its_remedy_works() {
+fn a_legacy_config_with_a_refused_name_requires_repair() {
     let fixture = Fixture::new();
-    let checkout = checkout(&fixture);
-    // `onboard` takes `Owner-Repo` (#422) and stores it under
-    // `gate-config:Owner-Repo`, which is also the key of `Owner/Repo`.
-    let onboard = || {
-        let mut onboard = ironmem();
-        onboard
-            .args(["autopilot", "onboard", "Owner-Repo", "--path", ".", "--db"])
-            .arg(fixture.db_path())
-            .current_dir(&checkout);
-        fixture.env(
-            &mut onboard,
-            &isolated_path(&fixture.stubs()),
-            ALL_LABELS,
-            None,
-        );
-        onboard.output().unwrap()
-    };
-    let onboarded = onboard();
-    assert!(onboarded.status.success(), "{onboarded:?}");
+    // Seed the historic key directly. New onboarding rejects the old name.
+    fixture.propose("Owner/Repo", &["cargo test"]);
     overwrite_the_gate_config_under(
         &fixture.db_path(),
         "logical:gate-config:Owner-Repo",
@@ -1047,10 +1100,7 @@ fn a_broken_config_holding_a_name_status_refuses_exits_one_and_its_remedy_works(
             "Error: JSON error: 'owner/repo' has no gate config under that exact name",
             "the config stored under the key 'gate-config:Owner-Repo', whose `repo` is \
              \"Owner-Repo\", does not parse: gate_commands must not be empty",
-            "run `ironmem autopilot onboard` with the name that config holds, \"Owner-Repo\", and \
-             `--db ",
-            "` from that repo's checkout, then ask with `owner/repo` again (\"Owner-Repo\" is not \
-             a name `status` accepts, #422)",
+            "investigate and repair the config under 'gate-config:Owner-Repo'",
         ],
     );
     // Read off the key, the name would be `Owner/Repo`, and onboarding that
@@ -1059,10 +1109,24 @@ fn a_broken_config_holding_a_name_status_refuses_exits_one_and_its_remedy_works(
     assert!(!stderr.contains("Owner/Repo"), "{stderr}");
     assert!(!stderr.contains("`gate-config:` followed by"), "{stderr}");
 
-    // The remedy, followed: `onboard` with the name the config holds, then
-    // the name first asked about, which is answered.
-    let onboarded = onboard();
-    assert!(onboarded.status.success(), "{onboarded:?}");
+    assert!(!stderr.contains("onboard Owner-Repo"));
+    // A separate clean database can safely onboard the canonical name.
+    let fresh = Fixture::new();
+    fresh.propose(REPO, &["cargo test"]);
+    assert_eq!(
+        report(&fresh.status(ALL_LABELS, None))["onboarded"],
+        json!(true)
+    );
+    // Retire the invalid legacy record after verifying its identity.
+    let conn = rusqlite::Connection::open(fixture.db_path()).unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM drawers WHERE source_file='logical:gate-config:Owner-Repo'",
+            []
+        )
+        .unwrap(),
+        1
+    );
     let report = report(&fixture.status(ALL_LABELS, None));
     assert_eq!(report["onboarded"], json!(false));
     assert_eq!(report["gate_config"], Value::Null);
@@ -2144,7 +2208,7 @@ fn a_host_qualified_repo_is_passed_to_gh_as_it_was_given() {
     assert_eq!(report["gate_config"]["state"], json!("pending"));
     assert_eq!(
         fixture.gh_log(),
-        "gh\nlabel\nlist\n--repo\nGitHub.com/Owner/Repo\n--limit\n1000\n--json\nname\n"
+        "gh\nlabel\nlist\n--repo\nGitHub.com/Owner/Repo\n--limit\n10001\n--json\nname\n"
     );
 }
 

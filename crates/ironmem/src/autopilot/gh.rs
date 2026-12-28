@@ -808,8 +808,10 @@ pub fn issue_labels(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Vec<Strin
 /// `gh label list` fetches 30 by default. A list that comes back with this
 /// many rows may have been cut off, and a cut-off list cannot prove a label
 /// is absent, so [`repo_labels`] refuses it rather than report the labels it
-/// did not see as missing. Reading past it is #426.
-const LABEL_LIST_LIMIT: usize = 1000;
+/// did not see as missing. Allow ten times the old 1,000-label ceiling
+/// while bounding response size and API calls. Ask gh to paginate through
+/// one extra sentinel row so exactly 10,000 labels still count as complete.
+const LABEL_LIST_LIMIT: usize = 10_001;
 
 /// `gh label list --repo R --limit N --json name` (#420).
 ///
@@ -3026,7 +3028,7 @@ mod tests {
                 "--repo",
                 "owner/repo",
                 "--limit",
-                "1000",
+                "10001",
                 "--json",
                 "name"
             ]
@@ -3156,6 +3158,19 @@ mod tests {
             )),
             "{no_name}"
         );
+    }
+
+    #[test]
+    fn reads_through_the_old_label_boundary() {
+        for n in [999, 1000, 1001] {
+            let rows: Vec<_> = (0..n)
+                .map(|i| serde_json::json!({"name":format!("label-{i}")}))
+                .collect();
+            let mut gh = ScriptedGh::new(vec![Ok(GhOutput::ok(
+                &serde_json::to_string(&rows).unwrap(),
+            ))]);
+            assert_eq!(repo_labels(&mut gh, "owner/repo").unwrap().len(), n);
+        }
     }
 
     #[test]
