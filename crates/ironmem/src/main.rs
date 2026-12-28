@@ -19,6 +19,50 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args)]
+struct AgyArgs {
+    /// Repository path to launch in
+    #[arg(default_value = ".")]
+    path: String,
+    /// Optional initial prompt for the session (passed via `agy -i <prompt>`)
+    prompt: Option<String>,
+    /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
+    #[arg(long)]
+    no_mcp_setup: bool,
+    /// Code-map area to pre-inject context for (repeatable)
+    #[arg(long = "area")]
+    areas: Vec<String>,
+    /// Disable compact context pre-injection into the initial prompt
+    #[arg(long)]
+    no_context: bool,
+    /// Approximate token budget for pre-injected context
+    #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
+    budget: usize,
+}
+
+// Separate argument parsers keep the generated clap builder frames small
+// enough for debug builds on the default thread stack.
+#[derive(clap::Args)]
+struct LauncherArgs {
+    /// Repository path to launch in
+    #[arg(default_value = ".")]
+    path: String,
+    /// Optional initial prompt for the session
+    prompt: Option<String>,
+    /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
+    #[arg(long)]
+    no_mcp_setup: bool,
+    /// Code-map area to pre-inject context for (repeatable)
+    #[arg(long = "area")]
+    areas: Vec<String>,
+    /// Disable compact context pre-injection into the initial prompt
+    #[arg(long)]
+    no_context: bool,
+    /// Approximate token budget for pre-injected context
+    #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
+    budget: usize,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
@@ -129,25 +173,7 @@ enum Commands {
         workspace: String,
     },
     /// Launch Claude Code in a repo with the ironmem MCP server attached
-    Claude {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Claude(LauncherArgs),
     /// Start a local read-only dashboard server for inspecting memory, code maps, sessions, and metrics
     Dashboard {
         /// Path to the database
@@ -212,108 +238,36 @@ enum Commands {
         format: String,
     },
     /// Launch Codex in a repo with the ironmem MCP server attached
-    Codex {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Codex(LauncherArgs),
     /// Launch Grok in a repo with the ironmem MCP server attached (scaffolding — #190 Task 13)
-    Grok {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Grok(LauncherArgs),
     /// Launch Antigravity CLI (agy) in a repo with the ironmem MCP server attached
-    Agy {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session (passed via `agy -i <prompt>`)
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Agy(AgyArgs),
     /// Deprecated alias of `agy`: Gemini CLI was replaced by Antigravity.
     /// Prints a deprecation notice and runs `ironmem agy` with the same
     /// arguments.
     #[command(hide = true)]
-    Gemini {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session (passed via `agy -i <prompt>`)
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Gemini(AgyArgs),
     /// Launch Muse Code in a repo with the ironmem MCP server attached (settings path, object-shaped mcpServers, and positional prompt all verified live on Muse Code 1.0.2: `muse [OPTIONS] [PROMPT]`)
-    Muse {
-        /// Repository path to launch in
-        #[arg(default_value = ".")]
-        path: String,
-        /// Optional initial prompt for the session
-        prompt: Option<String>,
-        /// Skip ensuring the ironmem MCP server is registered (use existing manual setup)
-        #[arg(long)]
-        no_mcp_setup: bool,
-        /// Code-map area to pre-inject context for (repeatable)
-        #[arg(long = "area")]
-        areas: Vec<String>,
-        /// Disable compact context pre-injection into the initial prompt
-        #[arg(long)]
-        no_context: bool,
-        /// Approximate token budget for pre-injected context
-        #[arg(long, default_value_t = ironmem::context::DEFAULT_BUDGET_TOKENS)]
-        budget: usize,
-    },
+    Muse(LauncherArgs),
+}
+
+#[derive(clap::Args)]
+struct RegateArgs {
+    #[arg(long)]
+    db: Option<String>,
+    /// Repository (owner/repo)
+    repo: String,
+    /// GitHub issue number
+    issue: u64,
+    /// Trusted checkout the issue worktree was cut from
+    #[arg(long, default_value = ".")]
+    path: String,
+    /// Same worktree directory used by run or lead
+    #[arg(long)]
+    worktree_root: Option<String>,
+    #[arg(long)]
+    json: bool,
 }
 
 /// Subcommands nested under `ironmem memory`.
@@ -386,22 +340,7 @@ enum AutopilotCmd {
         json: bool,
     },
     /// Run approved commands on a trusted, human-updated issue worktree and record its green SHA.
-    Regate {
-        #[arg(long)]
-        db: Option<String>,
-        /// Repository (owner/repo)
-        repo: String,
-        /// GitHub issue number
-        issue: u64,
-        /// Trusted checkout the issue worktree was cut from
-        #[arg(long, default_value = ".")]
-        path: String,
-        /// Same worktree directory used by run or lead
-        #[arg(long)]
-        worktree_root: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
+    Regate(RegateArgs),
     /// Drive one issue end to end against its approved gate config (rung 4)
     Run {
         /// Path to the database
@@ -1974,14 +1913,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
             }
             Ok(())
         }
-        Commands::Claude {
+        Commands::Claude(LauncherArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => launcher::run_launcher(
+        }) => launcher::run_launcher(
             launcher::Harness::Claude,
             &path,
             prompt,
@@ -1992,14 +1931,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 budget_tokens: budget,
             },
         ),
-        Commands::Codex {
+        Commands::Codex(LauncherArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => launcher::run_launcher(
+        }) => launcher::run_launcher(
             launcher::Harness::Codex,
             &path,
             prompt,
@@ -2010,14 +1949,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 budget_tokens: budget,
             },
         ),
-        Commands::Grok {
+        Commands::Grok(LauncherArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => launcher::run_launcher(
+        }) => launcher::run_launcher(
             launcher::Harness::Grok,
             &path,
             prompt,
@@ -2028,14 +1967,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 budget_tokens: budget,
             },
         ),
-        Commands::Agy {
+        Commands::Agy(AgyArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => launcher::run_launcher(
+        }) => launcher::run_launcher(
             launcher::Harness::Agy,
             &path,
             prompt,
@@ -2046,14 +1985,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 budget_tokens: budget,
             },
         ),
-        Commands::Gemini {
+        Commands::Gemini(AgyArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => {
+        }) => {
             eprintln!("{}", gemini_subcommand_notice());
             launcher::run_launcher(
                 launcher::Harness::Agy,
@@ -2067,14 +2006,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 },
             )
         }
-        Commands::Muse {
+        Commands::Muse(LauncherArgs {
             path,
             prompt,
             no_mcp_setup,
             areas,
             no_context,
             budget,
-        } => launcher::run_launcher(
+        }) => launcher::run_launcher(
             launcher::Harness::Muse,
             &path,
             prompt,
@@ -2316,14 +2255,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 }
                 Ok(())
             }
-            AutopilotCmd::Regate {
+            AutopilotCmd::Regate(RegateArgs {
                 db,
                 repo,
                 issue,
                 path,
                 worktree_root,
                 json,
-            } => {
+            }) => {
                 ironmem::autopilot::status::RepoName::parse(&repo)?;
                 let issue = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_controller_db(db)?;
@@ -4937,13 +4876,13 @@ mod tests {
         ])
         .expect("`ironmem gemini` must still parse");
         match cli.command {
-            Commands::Gemini {
+            Commands::Gemini(AgyArgs {
                 path,
                 prompt,
                 no_mcp_setup,
                 no_context,
                 ..
-            } => {
+            }) => {
                 assert_eq!(path, "/tmp/repo");
                 assert_eq!(prompt.as_deref(), Some("fix it"));
                 assert!(no_mcp_setup);
@@ -5050,14 +4989,14 @@ mod tests {
         .unwrap();
         let Commands::Autopilot {
             cmd:
-                AutopilotCmd::Regate {
+                AutopilotCmd::Regate(RegateArgs {
                     repo,
                     issue,
                     path,
                     worktree_root,
                     json,
                     ..
-                },
+                }),
         } = cli.command
         else {
             panic!("expected autopilot regate");
