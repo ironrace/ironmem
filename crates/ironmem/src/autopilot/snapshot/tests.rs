@@ -582,7 +582,7 @@ fn focused_rollover_replays_on_fixed_snapshot() {
     .unwrap();
     views.head = commit(dir);
     let gate: GateConfig = serde_json::from_value(serde_json::json!({
-        "repo":"Org/Repo", "state":"approved",
+        "repo":"Org/Repo", "state":"approved","approved_at":"now",
         "gate_commands":["cargo test --workspace"], "proposed_at":"now"
     }))
     .unwrap();
@@ -616,7 +616,7 @@ fn midnight(){
         Outcome::Skipped
     );
     let other: GateConfig = serde_json::from_value(serde_json::json!({
-        "repo":"org/repo", "state":"approved",
+        "repo":"org/repo", "state":"approved","approved_at":"now",
         "gate_commands":["cargo test --all-features","npm test"], "proposed_at":"now"
     }))
     .unwrap();
@@ -680,7 +680,7 @@ fn focused_does_not_credit_a_workspace_members_test() {
     views.head = commit(dir);
     let snapshot = resolve(dir, &mut views).unwrap();
     let gate:GateConfig=serde_json::from_value(serde_json::json!({
-        "repo":"org/repo","state":"approved","gate_commands":["cargo test --workspace"],"proposed_at":"now"
+        "repo":"org/repo","state":"approved","approved_at":"now","gate_commands":["cargo test --workspace"],"proposed_at":"now"
     })).unwrap();
     let check = Check {
         name: "midnight".into(),
@@ -726,7 +726,7 @@ fn focused_existing_name_cannot_prove_replay_across_packages() {
         .unwrap();
     }
     let gate: GateConfig = serde_json::from_value(serde_json::json!({
-        "repo":"org/repo", "state":"approved",
+        "repo":"org/repo", "state":"approved","approved_at":"now",
         "gate_commands":["cargo test --workspace"], "proposed_at":"now"
     }))
     .unwrap();

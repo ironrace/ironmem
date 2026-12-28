@@ -945,7 +945,7 @@ mod tests {
     /// unreadable rather than pointing recovery at arbitrary files.
     #[test]
     fn a_supervised_state_with_forged_artifact_paths_is_unreadable() {
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         let mut state = sample(&issue, 7);
         state.implementer = Implementer::Codex;
         state.invocation_artifacts = Some(InvocationArtifacts {
@@ -963,17 +963,17 @@ mod tests {
     #[test]
     fn codex_wire_roundtrip_keeps_native_identity_and_absolute_artifacts() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         let mut state = sample(&issue, 7);
         state.implementer = Implementer::Codex;
         state.native_session_id = Some("native-id".into());
         state.invocation_artifacts = Some(InvocationArtifacts {
             invocation_id: "11111111-2222-3333-4444-555555555555".into(),
-            schema_path: "/r/.git/ironmem/autopilot/ironmem-283/11111111-2222-3333-4444-555555555555/schema.json".into(),
-            journal_path: "/r/.git/ironmem/autopilot/ironmem-283/11111111-2222-3333-4444-555555555555/journal.jsonl".into(),
-            final_path: "/r/.git/ironmem/autopilot/ironmem-283/11111111-2222-3333-4444-555555555555/final.json".into(),
-            stderr_path: "/r/.git/ironmem/autopilot/ironmem-283/11111111-2222-3333-4444-555555555555/stderr.log".into(),
-            exit_path: "/r/.git/ironmem/autopilot/ironmem-283/11111111-2222-3333-4444-555555555555/exit.json".into(),
+            schema_path: "/r/.git/ironmem/autopilot/ironrace-ironmem-283/11111111-2222-3333-4444-555555555555/schema.json".into(),
+            journal_path: "/r/.git/ironmem/autopilot/ironrace-ironmem-283/11111111-2222-3333-4444-555555555555/journal.jsonl".into(),
+            final_path: "/r/.git/ironmem/autopilot/ironrace-ironmem-283/11111111-2222-3333-4444-555555555555/final.json".into(),
+            stderr_path: "/r/.git/ironmem/autopilot/ironrace-ironmem-283/11111111-2222-3333-4444-555555555555/stderr.log".into(),
+            exit_path: "/r/.git/ironmem/autopilot/ironrace-ironmem-283/11111111-2222-3333-4444-555555555555/exit.json".into(),
         });
         upsert_dispatch_state(&db, &state).unwrap();
         assert_eq!(get_dispatch_state(&db, &issue).unwrap(), Some(state));
@@ -991,7 +991,7 @@ mod tests {
             native_session_id: None,
             invocation_artifacts: None,
             issue: 283,
-            repo: "ironmem".into(),
+            repo: "ironrace/ironmem".into(),
             worktree_path: "/absolute/worktree".into(),
             ic_session_name: "ic".into(),
             dispatch_class: "logic".into(),
@@ -1037,13 +1037,13 @@ mod tests {
     #[test]
     fn old_wire_defaults_to_claude_and_native_uuid() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         let mut body = serde_json::to_value(DispatchStateBody {
             implementer: Implementer::Claude,
             native_session_id: None,
             invocation_artifacts: None,
             issue: 283,
-            repo: "ironmem".into(),
+            repo: "ironrace/ironmem".into(),
             worktree_path: "/absolute/worktree".into(),
             ic_session_name: "ic".into(),
             dispatch_class: "logic".into(),
@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn dispatch_state_round_trips_and_overwrites() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
 
         let id_first = upsert_dispatch_state(&db, &sample(&issue, 1)).unwrap();
         let id_second = upsert_dispatch_state(&db, &sample(&issue, 2)).unwrap();
@@ -1121,14 +1121,14 @@ mod tests {
     #[test]
     fn missing_dispatch_state_is_none_not_an_error() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 9999);
+        let issue = IssueRef::new("ironrace/ironmem", 9999);
         assert_eq!(get_dispatch_state(&db, &issue).unwrap(), None);
     }
 
     #[test]
     fn clear_dispatch_state_removes_it() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         upsert_dispatch_state(&db, &sample(&issue, 1)).unwrap();
 
         assert!(clear_dispatch_state(&db, &issue).unwrap());
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn clear_dispatch_state_writes_a_wal_log_entry() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         upsert_dispatch_state(&db, &sample(&issue, 1)).unwrap();
 
         assert!(clear_dispatch_state(&db, &issue).unwrap());

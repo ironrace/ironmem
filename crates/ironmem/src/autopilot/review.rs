@@ -4433,7 +4433,7 @@ not json at all
     #[test]
     fn only_a_judged_non_blank_follow_up_of_this_pr_at_this_head_is_owed() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironrace/ironmem", 283);
+        let issue = IssueRef::new("ironrace/test-ironmem", 283);
         let head = "0".repeat(40);
         let with = |follow_up: Option<&str>| {
             let mut record = sample_record(&issue, "fine");
@@ -4463,7 +4463,7 @@ not json at all
         let other_pr = record_review(&db, &other_pr).unwrap();
         // Another issue colliding on the same lineage entity is not this
         // issue's (`repo_slug` maps both onto one).
-        let collision = IssueRef::new("ironrace-ironmem", 283);
+        let collision = IssueRef::new("ironrace-test/ironmem", 283);
         assert_eq!(collision.entity_name(), issue.entity_name());
         let mut colliding = with(Some("rename x"));
         colliding.issue = collision.clone();

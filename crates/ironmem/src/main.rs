@@ -1093,6 +1093,7 @@ fn parse_repo_target(
             "--repo '{spec}' has an empty repo or path"
         )));
     }
+    ironmem::autopilot::status::RepoName::parse(repo)?;
     Ok(ironmem::autopilot::lead::RepoTarget {
         repo: repo.to_string(),
         path: std::path::PathBuf::from(path),
@@ -1777,9 +1778,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
         match cmd {
             AutopilotCmd::Lead { repos, .. } | AutopilotCmd::Advance { repos, .. } => {
                 for spec in repos {
-                    if let Some((name, _)) = spec.split_once('=') {
-                        RepoName::parse(name)?;
-                    }
+                    parse_repo_target(spec, "HEAD")?;
                 }
             }
             AutopilotCmd::Queue { repos, .. } => {
@@ -4221,6 +4220,10 @@ mod tests {
             parse_repo_target("owner/repo", "HEAD").is_err(),
             "a --repo without a path is refused"
         );
+        let target = parse_repo_target("owner/repo = /srv/checkout", "HEAD").unwrap();
+        assert_eq!(target.repo, "owner/repo");
+        assert_eq!(target.path, std::path::Path::new("/srv/checkout"));
+        assert!(parse_repo_target("bare = /srv/checkout", "HEAD").is_err());
     }
 
     #[test]

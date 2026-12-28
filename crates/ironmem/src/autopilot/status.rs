@@ -626,7 +626,7 @@ fn stored_config_does_not_parse(repo: &RepoName, db: &DbPath, row: &BrokenGateCo
     } else {
         format!("To replace it as '{repo}', {replace}")
     };
-    // Every name shares its key with another: `onboard` stores `owner-repo`
+    // Legacy versions of `onboard` could store `owner-repo`
     // under the key of `owner/repo` (#422). So the warning is not left out
     // for any name.
     format!(
@@ -1019,9 +1019,7 @@ struct GateConfigStatus {
     /// Problems a human must read before approving; empty when there are none.
     manifest_warnings: Vec<String>,
     proposed_at: String,
-    /// As stored. The writers set it exactly when they approve a config, but
-    /// nothing checks a stored row for that, so it can disagree with `state`.
-    /// The Lead dispatches on `state` alone, and so does the text report.
+    /// Validated on read. Present exactly when the state is approved.
     approved_at: Option<String>,
 }
 
@@ -1320,8 +1318,8 @@ fn gate_config_status(
         Some(Err(row)) => {
             let (asked, db) = (repo.clone(), db_path.clone());
             // A held `repo` names another repo when it has an owner and a
-            // name, or when this key is the key it is stored under: `onboard`
-            // stores names with no `/` too (#422), and `owner-repo` is
+            // name, or when this key is the key it is stored under. Legacy
+            // writers accepted names with no `/` too (#422), and `owner-repo` is
             // stored under the key of `owner/repo`. Any other `repo` says
             // nothing about whose row it is.
             let names_another_repo = row.repo().is_some_and(|held| {
@@ -1386,22 +1384,13 @@ pub fn render_text(status: &RepoStatus, hint_db: bool) -> String {
              {repo} --path .{db_flag}` from the repo's checkout first.\n"
         )),
         Some(config) => {
-            // Everything that depends on whether the config is approved is
-            // decided by this one match on `state`, as the Lead decides it,
-            // so a row whose `approved_at` disagrees with its `state` cannot
-            // print a headline and an approval line that contradict.
+            // GateConfig validates the approval timestamp before rendering.
             let (warnings_heading, approval) = match config.state {
                 GateConfigState::Pending => {
-                    let mut lines = format!(
+                    let lines = format!(
                         "  approved: not yet — run `ironmem autopilot approve \
                          {repo}{db_flag}`\n"
                     );
-                    if let Some(at) = &config.approved_at {
-                        lines.push_str(&format!(
-                            "  note: the stored config is pending but carries an approval time \
-                             ({at}), which a pending config should not have\n"
-                        ));
-                    }
                     ("  warnings (read these before approving):\n", lines)
                 }
                 GateConfigState::Approved => (
