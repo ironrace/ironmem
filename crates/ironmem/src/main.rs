@@ -5048,9 +5048,25 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        assert!(
-            matches!(cli.command, Commands::Autopilot { cmd: AutopilotCmd::Regate {repo, issue:415, path, worktree_root:Some(root), json:true, ..} } if repo=="org/repo" && path=="/repo" && root=="/trees")
-        );
+        let Commands::Autopilot {
+            cmd:
+                AutopilotCmd::Regate {
+                    repo,
+                    issue,
+                    path,
+                    worktree_root,
+                    json,
+                    ..
+                },
+        } = cli.command
+        else {
+            panic!("expected autopilot regate");
+        };
+        assert_eq!(repo, "org/repo");
+        assert_eq!(issue, 415);
+        assert_eq!(path, "/repo");
+        assert_eq!(worktree_root.as_deref(), Some("/trees"));
+        assert!(json);
     }
 
     #[test]
