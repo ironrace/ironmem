@@ -191,9 +191,23 @@ impl Config {
     /// task when it binds) and is deliberately NOT configurable — no arbitrary
     /// socket-mode knob is exposed.
     pub fn daemon_socket_path(&self) -> PathBuf {
+        Self::socket_in(&self.state_dir)
+    }
+
+    // Supervised dispatch and liveness need the socket, not another store
+    // selection. An explicit --db has already won over IRONMEM_DB_PATH.
+    pub(crate) fn shared_daemon_socket() -> Result<PathBuf, MemoryError> {
+        let home = dirs::home_dir()
+            .ok_or_else(|| MemoryError::Config("Cannot determine home directory".into()))?;
+        Ok(Self::socket_in(
+            &home.join(".ironrace-memory").join("hook_state"),
+        ))
+    }
+
+    fn socket_in(state_dir: &std::path::Path) -> PathBuf {
         match std::env::var("IRONMEM_DAEMON_SOCKET") {
             Ok(p) if !p.is_empty() => PathBuf::from(p),
-            _ => self.state_dir.join("daemon.sock"),
+            _ => state_dir.join("daemon.sock"),
         }
     }
 
