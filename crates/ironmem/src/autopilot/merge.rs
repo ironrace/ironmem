@@ -3584,6 +3584,48 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_at_either_protection_endpoint_records_and_reports_the_hold() {
+        let timeout = || Err(MemoryError::Validation("gh timed out".into()));
+        for (classic, rules) in [(timeout(), Ok(no_rules())), (Ok(unprotected()), timeout())] {
+            let database = db();
+            store_review(&database, 7, Some(HEAD), pass_outcome());
+            let mut gh = ScriptedGh::new(vec![
+                Ok(pr_view_ok("OPEN", HEAD)),
+                classic,
+                rules,
+                Ok(GhOutput::ok(r#"{"labels":[]}"#)),
+                Ok(GhOutput::ok("")),
+                Ok(label_created()),
+                Ok(GhOutput::ok("")),
+            ]);
+            let exec = execute_merge(&database, &mut gh, &request(false)).unwrap();
+            assert!(matches!(exec.outcome.hold(),
+                Some(MergeHold::ProtectionUnknown { detail }) if detail.contains("timed out")));
+            assert!(exec.commented);
+            assert!(exec.record_appended);
+            assert!(gh.seen.iter().any(|args| args
+                .windows(2)
+                .any(|w| w == ["--add-label", "agent:blocked"])));
+            assert!(!gh.seen.iter().any(|args| args[..2] == ["pr", "merge"]));
+        }
+    }
+
+    #[test]
+    fn a_timeout_before_pr_or_label_state_is_known_cannot_guess_a_disposition() {
+        let timeout = || Err(MemoryError::Validation("gh timed out".into()));
+        for responses in [
+            vec![timeout()],
+            vec![Ok(pr_view_ok("OPEN", HEAD)), timeout()],
+        ] {
+            let database = db();
+            let mut gh = ScriptedGh::new(responses);
+            let error = execute_merge(&database, &mut gh, &request(false)).unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+            assert!(gh.seen.iter().all(|args| args[1] == "view"));
+        }
+    }
+
+    #[test]
     fn a_refused_merge_command_becomes_a_hold_not_an_error() {
         // GitHub refusing is information for a human, not a crash: an `Err`
         // here would skip the label and the comment the spec requires.

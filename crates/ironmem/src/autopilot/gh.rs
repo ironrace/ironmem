@@ -192,6 +192,21 @@ impl GhCli {
 
 impl GhRunner for GhCli {
     fn run(&mut self, args: &[String]) -> Result<GhOutput, MemoryError> {
+        self.run_cancellable(args, || false)
+    }
+}
+
+impl GhCli {
+    /// The caller owns signal handling. Kill the group and reap gh before reporting
+    /// cancellation, even if a helper still holds one of the pipes.
+    pub fn run_cancellable(
+        &mut self,
+        args: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<GhOutput, MemoryError> {
+        let interrupted = || {
+            MemoryError::Validation("gh interrupted; check GitHub before retrying a write".into())
+        };
         let mut command = Command::new(&self.bin);
         command
             .args(args)
@@ -204,19 +219,33 @@ impl GhRunner for GhCli {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = dispatch::retry_on_etxtbsy(|| command.spawn()).map_err(|e| {
+        // Check again after every ETXTBSY backoff, before retrying a write.
+        let mut child = dispatch::retry_on_etxtbsy(|| {
+            if cancelled() {
+                Ok(None)
+            } else {
+                command.spawn().map(Some)
+            }
+        })
+        .map_err(|e| {
             MemoryError::NotFound(format!(
                 "failed to start {} {}: {e}",
                 self.bin.display(),
                 args.join(" ")
             ))
-        })?;
+        })?
+        .ok_or_else(interrupted)?;
         // Drain both pipes concurrently. A helper can outlive gh and keep
         // one open. Keep the group leader unreaped until both reach EOF.
         let started = Instant::now();
         let stdout = dispatch::drain(child.stdout.take());
         let stderr = dispatch::drain(child.stderr.take());
         loop {
+            if cancelled() {
+                dispatch::kill_process_group(&mut child);
+                let _ = child.wait();
+                return Err(interrupted());
+            }
             match dispatch::exited_unreaped(&mut child) {
                 Ok(true) if stdout.is_finished() && stderr.is_finished() => break,
                 Ok(_) if started.elapsed() < self.timeout => {
@@ -1092,7 +1121,13 @@ pub fn branch_protection(
     repo: &str,
     branch: &str,
 ) -> Result<BranchProtection, MemoryError> {
-    let classic = classic_protection(gh, repo, branch)?;
+    // A missing executable still propagates. After spawn, timeouts and
+    // incomplete responses are unreadable, just like malformed JSON.
+    let classic = match classic_protection(gh, repo, branch) {
+        Ok(answer) => answer,
+        Err(e @ MemoryError::NotFound(_)) => return Err(e),
+        Err(e) => ClassicProtection::Unreadable(format!("{repo}@{branch} protection: {e}")),
+    };
 
     // A classic requirement is already the strictest answer available: the
     // rules endpoint can only agree, and asking it would buy nothing but an
@@ -1103,7 +1138,13 @@ pub fn branch_protection(
         return Ok(p.clone());
     }
 
-    let rules = branch_rules(gh, repo, branch)?;
+    let rules = match branch_rules(gh, repo, branch) {
+        Ok(answer) => answer,
+        Err(e @ MemoryError::NotFound(_)) => return Err(e),
+        Err(e) => BranchProtection::Unknown {
+            detail: format!("{repo}@{branch} rulesets: {e}"),
+        },
+    };
     if matches!(rules, BranchProtection::HumanApprovalRequired { .. }) {
         return Ok(rules);
     }
@@ -1784,6 +1825,19 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::ScriptedGh;
     use super::*;
+
+    #[test]
+    fn a_cancelled_call_does_not_even_try_to_start_gh() {
+        let mut cli = GhCli {
+            bin: PathBuf::new(),
+            cwd: PathBuf::new(),
+            timeout: Duration::from_secs(60),
+        };
+        let error = cli.run_cancellable(&[], || true).unwrap_err();
+        assert!(
+            matches!(error, MemoryError::Validation(ref detail) if detail.contains("interrupted"))
+        );
+    }
 
     #[cfg(unix)]
     #[test]
