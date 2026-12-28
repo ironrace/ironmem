@@ -547,7 +547,11 @@ fn stored_under_another_name(asked: &RepoName, stored: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     if stored.iter().any(|name| RepoName::parse(name).is_err()) {
-        return format!("Found a possible legacy config for '{asked}' under {names}. Verify ownership and preserve the old records. Run `onboard` and `approve` for '{asked}' in a separate database (`--db`); approvals do not transfer.");
+        return format!(
+            "Found a possible legacy config for '{asked}' under {names}. \
+             Verify ownership and preserve the old records. Run `onboard` and `approve` \
+             for '{asked}' in a separate database (`--db`). Approvals do not transfer."
+        );
     }
     let asked_names_a_host = asked.identity().host.is_some();
     let host_ambiguous = stored
@@ -733,14 +737,17 @@ fn broken_under_another_name(asked: &RepoName, db: &DbPath, rows: &[BrokenGateCo
         let held = row.repo().filter(|held| {
             row.is_stored_under_the_key_of(held) && super::validate_repo(held).is_ok()
         });
-        // Each remedy ends with the name to ask with afterwards.
+        let needs_repair = row.repo().is_some()
+            || row.slug().to_ascii_lowercase().ends_with(".git")
+            || !row.slug().contains('-');
         let remedy = match held {
             Some(held) => format!(
-                "run `ironmem autopilot onboard {held} --path . --db {quoted_db}` from that repo's checkout, then ask with `{held}`"
+                "run `ironmem autopilot onboard {held} --path . --db {quoted_db}` from that \
+                 repo's checkout, then ask with `{held}`"
             ),
             // A mismatched or unusable held name prevents onboarding the
             // original name too. Do not suggest a command that will refuse.
-            None if row.repo().is_some() || row.slug().to_ascii_lowercase().ends_with(".git") || !row.slug().contains('-') => format!(
+            None if needs_repair => format!(
                 "investigate and repair the config under '{}' before onboarding; its held \
                  `repo` cannot identify a usable owner for that key",
                 row.storage_key()

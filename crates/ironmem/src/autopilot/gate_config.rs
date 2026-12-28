@@ -177,7 +177,11 @@ impl TryFrom<GateConfigShadow> for GateConfig {
                 .is_some_and(|at| !at.trim().is_empty()),
         };
         if !consistent {
-            return Err(format!("gate config for {:?} has inconsistent state and approved_at; run onboard then approve", raw.repo));
+            return Err(format!(
+                "gate config for {:?} has inconsistent state and approved_at; \
+                 run onboard then approve",
+                raw.repo
+            ));
         }
         Ok(Self {
             repo: raw.repo,
