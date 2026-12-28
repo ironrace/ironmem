@@ -451,7 +451,7 @@ mod tests {
     #[test]
     fn a_recorded_base_survives_status_rewrites_and_is_first_record_wins() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
         assert_eq!(issue_base(&db, &issue).unwrap(), None);
 
         record_issue_base(&db, &issue, "develop", true).unwrap();
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn n_failed_attempts_produce_n_distinct_drawers() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 283);
+        let issue = IssueRef::new("ironrace/ironmem", 283);
 
         let mut ids = Vec::new();
         for n in 1..=3u32 {
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn a_successful_attempt_also_produces_a_lineage_record() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 42);
+        let issue = IssueRef::new("ironrace/ironmem", 42);
 
         let record = AttemptRecord {
             issue: issue.clone(),
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn per_issue_status_drawer_overwrites_rather_than_accumulating() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 99);
+        let issue = IssueRef::new("ironrace/ironmem", 99);
 
         let id_first = upsert_issue_status(
             &db,
@@ -600,8 +600,8 @@ mod tests {
     #[test]
     fn kg_query_on_an_issue_returns_all_its_attempts() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 7);
-        let other_issue = IssueRef::new("ironmem", 8);
+        let issue = IssueRef::new("ironrace/ironmem", 7);
+        let other_issue = IssueRef::new("ironrace/ironmem", 8);
 
         record_attempt(
             &db,
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn attempts_for_issue_is_empty_not_an_error_when_none_recorded() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 12345);
+        let issue = IssueRef::new("ironrace/ironmem", 12345);
         assert_eq!(attempts_for_issue(&db, &issue).unwrap(), Vec::new());
     }
 
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn gate_output_containing_a_token_is_scrubbed_before_the_drawer_write_persists_it() {
         let db = Database::open_in_memory().unwrap();
-        let issue = IssueRef::new("ironmem", 500);
+        let issue = IssueRef::new("ironrace/ironmem", 500);
         let secret = "ghp_thisIsAFakeTokenButShapedLikeOne123";
         let why_failed = format!("push rejected: remote said token {secret} was invalid");
 

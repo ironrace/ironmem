@@ -779,7 +779,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let owner = "foo-bar/baz";
         let collision = "foo/bar-baz";
-        let raw = r#"["foo-bar/baz","approved",["owner command"],[],["owner command"],"2026-01-01",null,30]"#;
+        let raw = r#"["foo-bar/baz","approved",["owner command"],[],["owner command"],"2026-01-01","2026-01-02",30]"#;
         let parsed: GateConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.repo, owner);
         write_current(&db, &gate_config_key(owner), raw).unwrap();
@@ -810,7 +810,7 @@ mod tests {
     fn damaged_positional_config_preserves_its_owner() {
         let db = Database::open_in_memory().unwrap();
         let owner = "foo-bar/baz";
-        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01",null,30]"#;
+        let raw = r#"["foo-bar/baz","approved",[],[],null,"2026-01-01","2026-01-02",30]"#;
         write_current(&db, &gate_config_key(owner), raw).unwrap();
         let err =
             propose_gate_config(&db, "foo/bar-baz", vec!["other".into()], vec![]).unwrap_err();
@@ -922,18 +922,21 @@ mod tests {
         // No default, on purpose: nothing rung 0 or rung 2 measured supports
         // a number, and a repo's gate suite is the only thing that could.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), None);
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        assert_eq!(wall_clock_timeout(&db, "ironrace/ironmem").unwrap(), None);
     }
 
     #[test]
     fn the_wall_clock_bound_round_trips_and_can_be_cleared() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(2_700)).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), Some(2_700));
-        set_wall_clock_timeout(&db, "ironmem", None).unwrap();
-        assert_eq!(wall_clock_timeout(&db, "ironmem").unwrap(), None);
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(2_700)).unwrap();
+        assert_eq!(
+            wall_clock_timeout(&db, "ironrace/ironmem").unwrap(),
+            Some(2_700)
+        );
+        set_wall_clock_timeout(&db, "ironrace/ironmem", None).unwrap();
+        assert_eq!(wall_clock_timeout(&db, "ironrace/ironmem").unwrap(), None);
     }
 
     #[test]
@@ -941,12 +944,12 @@ mod tests {
         // Zero does not mean "no bound" — it means "kill every dispatch
         // immediately", which would burn the issue's whole attempt budget.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        assert!(set_wall_clock_timeout(&db, "ironmem", Some(0)).is_err());
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        assert!(set_wall_clock_timeout(&db, "ironrace/ironmem", Some(0)).is_err());
 
         // And on the deserialization path, which a hand-edited row reaches
         // without going through the setter at all.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"proposed_at":"2026-09-01T00:00:00Z","approved_at":null,
             "wall_clock_timeout_secs":0}"#;
         assert!(serde_json::from_str::<GateConfig>(raw).is_err());
@@ -958,11 +961,11 @@ mod tests {
         // what the approval gate authorizes. Forcing a re-approval to adjust
         // it would give an operator a standing reason to leave it unset.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        approve_gate_config(&db, "ironmem").unwrap();
-        let config = set_wall_clock_timeout(&db, "ironmem", Some(600)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let config = set_wall_clock_timeout(&db, "ironrace/ironmem", Some(600)).unwrap();
         assert_eq!(config.state, GateConfigState::Approved);
-        assert!(is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
     }
 
     #[test]
@@ -972,11 +975,16 @@ mod tests {
         // to say about it — and dropping it would silently un-bound the repo
         // as a side effect of an unrelated action.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
 
-        let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo nextest run".into()], vec![]).unwrap();
+        let reproposed = propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["cargo nextest run".into()],
+            vec![],
+        )
+        .unwrap();
         assert_eq!(
             reproposed.state,
             GateConfigState::Pending,
@@ -998,14 +1006,14 @@ mod tests {
     #[test]
     fn approving_re_calibrates_the_bound_so_the_warning_does_not_re_fire() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
         let wider = vec!["cargo fmt --all -- --check".into(), "cargo test".into()];
-        let warned = propose_gate_config(&db, "ironmem", wider.clone(), vec![]).unwrap();
+        let warned = propose_gate_config(&db, "ironrace/ironmem", wider.clone(), vec![]).unwrap();
         assert_eq!(warned.manifest_warnings.len(), 1);
 
-        approve_gate_config(&db, "ironmem").unwrap();
-        let after = propose_gate_config(&db, "ironmem", wider, vec![]).unwrap();
+        approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let after = propose_gate_config(&db, "ironrace/ironmem", wider, vec![]).unwrap();
 
         assert!(
             after.manifest_warnings.is_empty(),
@@ -1029,12 +1037,12 @@ mod tests {
         // and `approve` then blesses a gate bounded by a timeout calibrated
         // for a narrower one.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
         let wider = vec!["cargo fmt --all -- --check".into(), "cargo test".into()];
 
-        propose_gate_config(&db, "ironmem", wider.clone(), vec![]).unwrap();
-        let second = propose_gate_config(&db, "ironmem", wider, vec![]).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", wider.clone(), vec![]).unwrap();
+        let second = propose_gate_config(&db, "ironrace/ironmem", wider, vec![]).unwrap();
 
         assert_eq!(
             second.manifest_warnings.len(),
@@ -1055,11 +1063,12 @@ mod tests {
         // The bound still measures what it measured, so saying anything
         // here would be noise on every re-onboard that changed nothing.
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        set_wall_clock_timeout(&db, "ironmem", Some(1_200)).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        set_wall_clock_timeout(&db, "ironrace/ironmem", Some(1_200)).unwrap();
 
         let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+            propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![])
+                .unwrap();
 
         assert_eq!(reproposed.wall_clock_timeout_secs, Some(1_200));
         assert!(
@@ -1072,10 +1081,15 @@ mod tests {
     #[test]
     fn a_changed_gate_with_no_bound_set_has_nothing_to_warn_about() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
 
-        let reproposed =
-            propose_gate_config(&db, "ironmem", vec!["cargo nextest run".into()], vec![]).unwrap();
+        let reproposed = propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["cargo nextest run".into()],
+            vec![],
+        )
+        .unwrap();
 
         assert!(
             reproposed.manifest_warnings.is_empty(),
@@ -1092,14 +1106,14 @@ mod tests {
         // carry onto a materially longer gate with no warning, killing
         // dispatches mid-gate as "wedged".
         let db = Database::open_in_memory().unwrap();
-        let legacy = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let legacy = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"proposed_at":"2026-08-27T00:00:00Z",
             "approved_at":"2026-08-27T00:00:00Z","wall_clock_timeout_secs":1200}"#;
-        write_current(&db, &gate_config_key("ironmem"), legacy).unwrap();
+        write_current(&db, &gate_config_key("ironrace/ironmem"), legacy).unwrap();
 
         let widened = propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo fmt --all -- --check".into(), "cargo test".into()],
             vec![],
         )
@@ -1119,7 +1133,7 @@ mod tests {
     fn a_calibration_record_with_no_bound_to_calibrate_is_dropped_on_read() {
         // Normalized rather than rejected: refusing would make every dispatch
         // into that repo fail over a field nothing reads.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"wall_clock_timeout_commands":["cargo nextest run"],
             "proposed_at":"2026-08-27T00:00:00Z","approved_at":"2026-08-27T00:00:00Z"}"#;
 
@@ -1136,10 +1150,11 @@ mod tests {
         // one that then overwrites it. Silence here destroys the bound and
         // the evidence it existed.
         let db = Database::open_in_memory().unwrap();
-        write_current(&db, &gate_config_key("ironmem"), "{ not json").unwrap();
+        write_current(&db, &gate_config_key("ironrace/ironmem"), "{ not json").unwrap();
 
         let config =
-            propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
+            propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![])
+                .unwrap();
 
         assert_eq!(config.manifest_warnings.len(), 1);
         assert!(
@@ -1153,7 +1168,7 @@ mod tests {
     fn a_config_written_before_the_bound_existed_reads_back_as_unbounded() {
         // `#[serde(default)]`, checked against the literal pre-rung-7 shape
         // rather than against a round-trip of today's struct.
-        let raw = r#"{"repo":"ironmem","state":"approved","gate_commands":["cargo test"],
+        let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
             "manifest_warnings":[],"proposed_at":"2026-08-27T00:00:00Z",
             "approved_at":"2026-08-27T00:00:00Z"}"#;
         let config: GateConfig = serde_json::from_str(raw).unwrap();
@@ -1173,8 +1188,8 @@ mod tests {
         // filtered it out — since the module's own docs invite a human to
         // call this directly, bypassing that inference path entirely.
         let db = Database::open_in_memory().unwrap();
-        assert!(propose_gate_config(&db, "ironmem", vec![], vec![]).is_err());
-        assert!(get_gate_config(&db, "ironmem").unwrap().is_none());
+        assert!(propose_gate_config(&db, "ironrace/ironmem", vec![], vec![]).is_err());
+        assert!(get_gate_config(&db, "ironrace/ironmem").unwrap().is_none());
     }
 
     #[test]
@@ -1186,12 +1201,15 @@ mod tests {
         // (e.g. a leading `&&`) that only fails much later, at actual
         // dispatch time.
         let db = Database::open_in_memory().unwrap();
-        assert!(
-            propose_gate_config(&db, "ironmem", vec!["".into(), "cargo test".into()], vec![])
-                .is_err()
-        );
-        assert!(propose_gate_config(&db, "ironmem", vec!["   ".into()], vec![]).is_err());
-        assert!(get_gate_config(&db, "ironmem").unwrap().is_none());
+        assert!(propose_gate_config(
+            &db,
+            "ironrace/ironmem",
+            vec!["".into(), "cargo test".into()],
+            vec![]
+        )
+        .is_err());
+        assert!(propose_gate_config(&db, "ironrace/ironmem", vec!["   ".into()], vec![]).is_err());
+        assert!(get_gate_config(&db, "ironrace/ironmem").unwrap().is_none());
     }
 
     #[test]
@@ -1201,7 +1219,7 @@ mod tests {
         // pre-fix build's leftover row) must fail to deserialize rather than
         // silently reaching `turn_prompt::render`'s panic at dispatch time.
         let json = r#"{
-            "repo": "ironmem",
+            "repo": "ironrace/ironmem",
             "state": "pending",
             "gate_commands": ["", "cargo test"],
             "manifest_warnings": [],
@@ -1216,20 +1234,20 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test".into()],
             vec!["package.json could not be parsed and was skipped".into()],
         )
         .unwrap();
 
-        let config = get_gate_config(&db, "ironmem").unwrap().unwrap();
+        let config = get_gate_config(&db, "ironrace/ironmem").unwrap().unwrap();
         assert_eq!(
             config.manifest_warnings,
             vec!["package.json could not be parsed and was skipped".to_string()]
         );
 
         // Approving must not drop the warnings a human still needs to see.
-        let approved = approve_gate_config(&db, "ironmem").unwrap();
+        let approved = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(approved.manifest_warnings.len(), 1);
     }
 
@@ -1238,15 +1256,18 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test --workspace".into()],
             vec![],
         )
         .unwrap();
 
-        assert!(!is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(!is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
         assert_eq!(
-            get_gate_config(&db, "ironmem").unwrap().unwrap().state,
+            get_gate_config(&db, "ironrace/ironmem")
+                .unwrap()
+                .unwrap()
+                .state,
             GateConfigState::Pending
         );
     }
@@ -1256,24 +1277,24 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         propose_gate_config(
             &db,
-            "ironmem",
+            "ironrace/ironmem",
             vec!["cargo test --workspace".into()],
             vec![],
         )
         .unwrap();
 
-        let approved = approve_gate_config(&db, "ironmem").unwrap();
+        let approved = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(approved.state, GateConfigState::Approved);
         assert!(approved.approved_at.is_some());
-        assert!(is_gate_config_approved(&db, "ironmem").unwrap());
+        assert!(is_gate_config_approved(&db, "ironrace/ironmem").unwrap());
     }
 
     #[test]
     fn approve_is_idempotent() {
         let db = Database::open_in_memory().unwrap();
-        propose_gate_config(&db, "ironmem", vec!["cargo test".into()], vec![]).unwrap();
-        let first = approve_gate_config(&db, "ironmem").unwrap();
-        let second = approve_gate_config(&db, "ironmem").unwrap();
+        propose_gate_config(&db, "ironrace/ironmem", vec!["cargo test".into()], vec![]).unwrap();
+        let first = approve_gate_config(&db, "ironrace/ironmem").unwrap();
+        let second = approve_gate_config(&db, "ironrace/ironmem").unwrap();
         assert_eq!(first.approved_at, second.approved_at);
     }
 
@@ -1286,7 +1307,7 @@ mod tests {
     #[test]
     fn no_config_at_all_is_not_approved() {
         let db = Database::open_in_memory().unwrap();
-        assert!(!is_gate_config_approved(&db, "unknown-repo").unwrap());
+        assert!(!is_gate_config_approved(&db, "test/unknown-repo").unwrap());
     }
 
     #[test]

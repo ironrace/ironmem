@@ -524,6 +524,9 @@ fn stored_under_another_name(asked: &RepoName, stored: &[String]) -> String {
         .map(|name| format!("'{}'", printable(name)))
         .collect::<Vec<_>>()
         .join(", ");
+    if stored.iter().any(|name| RepoName::parse(name).is_err()) {
+        return format!("Found a possible legacy config for '{asked}' under {names}. Verify ownership and preserve the old records. Run `onboard` and `approve` for '{asked}' in a separate database (`--db`); approvals do not transfer.");
+    }
     let asked_names_a_host = asked.identity().host.is_some();
     let host_ambiguous = stored
         .iter()
@@ -1232,8 +1235,14 @@ fn refuse_another_spelling(
                 repo: name,
                 storage_key,
             } => {
+                // Legacy bare names lack an owner, so they can only
+                // suggest a possible match, never confer an approval.
+                let lower = name.to_ascii_lowercase();
+                let canonical = lower.strip_suffix(".git").unwrap_or(&lower);
                 let may_be_the_repo = name != repo.as_str()
-                    && RepoIdentity::of_stored(&name).is_some_and(|stored| asked.may_be(&stored));
+                    && (canonical == asked.name
+                        || RepoIdentity::of_stored(canonical)
+                            .is_some_and(|stored| asked.may_be(&stored)));
                 if !may_be_the_repo {
                     return;
                 }
@@ -3986,53 +3995,39 @@ mod tests {
         assert!(!text.contains("agent:blocked"), "{text}");
     }
 
-    // ── a row whose state and approval time disagree ────────────────────
-
     #[test]
-    fn an_approved_config_with_no_approval_time_says_the_time_is_not_recorded() {
-        let config = config_status(GateConfigState::Approved, vec![], None);
-        // The JSON reports the row as stored; the Lead dispatches on `state`.
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["state"], serde_json::json!("approved"));
-        assert_eq!(json["approved_at"], serde_json::Value::Null);
-
-        let text = render_text(&status_of("/tmp/mem.db", Some(config), &[]), true);
-
-        assert!(
-            text.contains("owner/repo: gate config approved\n"),
-            "{text}"
-        );
-        assert!(text.contains("  approved: time not recorded\n"), "{text}");
-        assert!(!text.contains("not yet"), "{text}");
-        assert!(!text.contains("autopilot approve"), "{text}");
+    fn conflicting_approval_records_never_reach_the_report() {
+        for (state, at) in [
+            ("approved", serde_json::Value::Null),
+            ("pending", serde_json::json!("2026-02-02T00:00:00Z")),
+        ] {
+            let content = serde_json::json!({"repo":"owner/repo","state":state,"approved_at":at,
+                "proposed_at":"2026-01-01T00:00:00Z","gate_commands":["cargo test"]});
+            let (_dir, path) = db_with_raw_config("owner/repo", &content.to_string());
+            let err = read_gate_config_status(&path, &repo("owner/repo")).unwrap_err();
+            assert!(matches!(err, StatusError::StoredConfigDoesNotParse { .. }));
+            for part in ["approved_at", "onboard", "approve", "owner/repo"] {
+                assert!(err.to_string().contains(part), "{err}");
+            }
+        }
     }
 
     #[test]
-    fn a_pending_config_that_carries_an_approval_time_is_reported_pending_with_a_note() {
-        let config = config_status(
-            GateConfigState::Pending,
-            vec![],
-            Some("2026-02-02T00:00:00+00:00"),
-        );
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["state"], serde_json::json!("pending"));
-        assert_eq!(
-            json["approved_at"],
-            serde_json::json!("2026-02-02T00:00:00+00:00")
-        );
-
-        let text = render_text(&status_of("/tmp/mem.db", Some(config), &[]), false);
-
-        assert!(text.contains("owner/repo: gate config pending\n"), "{text}");
-        assert!(
-            text.contains(
-                "  approved: not yet — run `ironmem autopilot approve owner/repo`\n  note: the \
-                 stored config is pending but carries an approval time \
-                 (2026-02-02T00:00:00+00:00), which a pending config should not have\n"
-            ),
-            "{text}"
-        );
-        assert!(!text.contains("  approved: 2026-02-02"), "{text}");
+    fn a_legacy_repo_name_is_never_silently_treated_as_absent_or_approved() {
+        for held in ["owner/repo.git", "Repo", "owner/repo.GIT"] {
+            let content = serde_json::json!({"repo":held,"state":"approved","approved_at":"2026-02-02T00:00:00Z",
+                "proposed_at":"2026-01-01T00:00:00Z","gate_commands":["cargo test"]});
+            let (_dir, path) = db_with_raw_config(held, &content.to_string());
+            let err = read_gate_config_status(&path, &repo("owner/repo")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(held)
+                    && message.contains("legacy")
+                    && message.contains("separate database"),
+                "{message}"
+            );
+            assert!(!message.contains("ask with the stored name"));
+        }
     }
 
     // ── a database path the report could not name ───────────────────────
