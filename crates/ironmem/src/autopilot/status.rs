@@ -1275,6 +1275,10 @@ fn refuse_another_spelling(
             source_file,
         },
     })?;
+    // Keep diagnostics stable without sorting unrelated config bodies.
+    near.sort_unstable();
+    misplaced.sort_unstable_by(|a, b| a.storage_key.cmp(&b.storage_key));
+    broken.sort_unstable_by(|a, b| a.storage_key().cmp(b.storage_key()));
     if !near.is_empty() {
         return Err(StatusError::StoredUnderAnotherName {
             asked: repo.clone(),

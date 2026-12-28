@@ -335,13 +335,13 @@ pub(super) fn visit_gate_configs(
         crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX
     );
     // One cursor keeps a consistent SQLite snapshot. Never materialize
-    // embeddings or hold unrelated config bodies between iterations.
+    // embeddings or hold unrelated config bodies between iterations. Avoid
+    // ORDER BY here: SQLite would spool every body into a temporary sorter.
     let invalid = db
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, source_file, content FROM drawers
-             WHERE wing=?1 AND room=?2 AND source_file LIKE ?3
-             ORDER BY filed_at DESC, id ASC",
+             WHERE wing=?1 AND room=?2 AND source_file LIKE ?3",
             )?;
             let mut rows = stmt.query(rusqlite::params![
                 super::WING,
