@@ -1336,7 +1336,12 @@ pub(super) fn closed_ready_pr(
     let [pr] = closure.closed_by_pull_requests_references.as_slice() else {
         return Ok(None);
     };
-    let repo = &pr.repository;
+    // The request selects the host. GraphQL returns just owner/name,
+    // even when the configured target is host/owner/name.
+    let mut parts = issue.repo.rsplit('/');
+    let (Some(name), Some(owner)) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
     Ok((closure.number == issue.number
         && closure.state == "CLOSED"
         && closure
@@ -1344,9 +1349,10 @@ pub(super) fn closed_ready_pr(
             .iter()
             .any(|label| label.name == AgentLabel::Ready.as_str())
         && pr.number > 0
-        && issue
-            .repo
-            .eq_ignore_ascii_case(&format!("{}/{}", repo.owner.login, repo.name)))
+        && !owner.is_empty()
+        && !name.is_empty()
+        && owner.eq_ignore_ascii_case(&pr.repository.owner.login)
+        && name.eq_ignore_ascii_case(&pr.repository.name))
     .then_some(pr.number))
 }
 

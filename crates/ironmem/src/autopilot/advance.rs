@@ -3672,6 +3672,39 @@ mod tests {
     const LANDED: &str = r#"{"number":405,"state":"MERGED","isCrossRepository":false,"headRefName":"autopilot/ironrace-ironmem-403","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
 
     #[test]
+    fn closed_ready_preserves_the_host_and_checks_both_owner_and_name() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new("git.example.com/ironrace/ironmem", 403);
+        cfg.targets[0].repo = issue.repo.clone();
+        record_success(&db, &issue, Some(GREEN));
+        for foreign in [
+            CLOSED_READY.replace("ironrace", "other"),
+            CLOSED_READY.replace("ironmem", "other"),
+        ] {
+            let mut gh = ScriptedGh::new(vec![ok(&foreign)]);
+            assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+            assert_eq!(gh.seen.len(), 1);
+        }
+        let landed = LANDED.replace("ironrace-ironmem", "git.example.com-ironrace-ironmem");
+        let mut gh = ScriptedGh::new(vec![
+            ok(CLOSED_READY),
+            ok(&landed),
+            ok("[]"),
+            ok(CLOSED_READY),
+            ok(""),
+        ]);
+        assert!(clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+        assert_eq!(gh.seen[4][..2], ["issue", "edit"]);
+        for args in gh.seen {
+            assert!(args
+                .windows(2)
+                .any(|w| w == ["--repo", issue.repo.as_str()]));
+        }
+    }
+
+    #[test]
     fn closed_ready_rejects_a_success_from_a_colliding_repo_slug() {
         let db = approved_db();
         let (repo, roots) = checkout_with_worktree();
