@@ -98,7 +98,7 @@ Goal: a rough estimate of how much code the issue touches.
      only to list labels.
      Approved only when it exits 0 and its JSON `gate_config` is an object whose `state` is `"approved"`; keep that object's `gate_commands`.
      A GOAL command's condition is built from those `gate_commands`.
-     Use the same status report for the gate and repository labels.
+     Use only its exit status, `gate_config`, `db` and `labels` for the gate and repository labels.
      A `gate_config` of `null` is a repo not onboarded under that exact name
      in the database the report names in `db`; a repo onboarded in another
      database reads the same way.

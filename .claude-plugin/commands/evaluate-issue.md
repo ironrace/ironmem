@@ -70,7 +70,7 @@ tracing.**
      creates or migrates the database, though SQLite may leave `-wal`/`-shm`
      side files beside it, and asks `gh` only to list labels).
      Approved only when it exits 0 and its JSON `gate_config` is an object whose `state` is `"approved"`; keep that object's `gate_commands`.
-     Use the same status report for the gate and repository labels.
+     Use only its exit status, `gate_config`, `db` and `labels` for the gate and repository labels.
      A `null` `gate_config` is a repo not onboarded under that exact name in
      the database the report names in `db` (a repo onboarded in another
      database reads the same way); a `state` of `"pending"` is a proposal

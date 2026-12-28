@@ -613,7 +613,7 @@ REQUIRED_EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     "failed read included, keep the single verdict and add that rule's "
     "`Missing AUTOPILOT prerequisite:` or `Missing GOAL prerequisite:` line "
     "to *Why*.",
-    'Use the same status report for the gate and repository labels.',
+    'Use only its exit status, `gate_config`, `db` and `labels` for the gate and repository labels.',
     'Require `labels.read == "ok"` and all three `labels.agent` flags to be true',
     'Compare each entry in `labels.risk` with `risk:<expected class>` case-insensitively.',
     'If `labels.read == "failed"`, report `labels.error` on its own `Missing AUTOPILOT prerequisite:` line and suggest rerunning `ironmem autopilot status <owner>/<repo> --json` after correcting the error.',
