@@ -188,7 +188,9 @@ fn run_command(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
+
+    use crate::autopilot::regate::{gate_shell, run_command};
 
     #[test]
     fn regate_cannot_inherit_a_noop_shell_or_overridden_command() {
