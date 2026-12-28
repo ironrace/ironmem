@@ -239,7 +239,7 @@ fn parse_stream(journal: &str) -> ParsedRun {
 
 #[cfg(test)]
 mod tests {
-    use super::{marker, parse_stream};
+    use crate::autopilot::agy_dispatch::{marker, parse_stream};
     use crate::autopilot::dispatch::Verdict;
     const INIT: &str = r#"{"event":"init","conversation_id":"11111111-2222-3333-4444-555555555555","init":{"model":"gemini-4-neon-low"}}"#;
     const STEP: &str = r#"{"event":"step_update","step_update":{"conversation_id":"11111111-2222-3333-4444-555555555555","step_type":"finish","state":"DONE"}}"#;

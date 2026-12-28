@@ -5,7 +5,7 @@ mod autopilot_support;
 
 use std::fs;
 
-use autopilot_support::{approve, executable, ironmem, isolated_path, make_repo, REPO};
+use crate::autopilot_support::{approve, executable, ironmem, isolated_path, make_repo, REPO};
 
 #[test]
 fn agy_requires_explicit_gemini_and_rejects_unsupported_caps() {
