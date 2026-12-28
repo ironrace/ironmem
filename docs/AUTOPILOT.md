@@ -75,7 +75,7 @@ running one.
 ## Controller locks and local storage (upgrade requirement)
 
 Before upgrading, move the repository (including its Git common directory)
-and the ironmem database to a local disk. `lead`, `run`, and `clear-dispatch`
+and the ironmem database to a local disk. `lead`, `run`, `regate` and `clear-dispatch`
 now refuse known remote filesystems: NFS, SMB/CIFS, 9p, Ceph and network FUSE
 subtypes on Linux; non-local mounts (including macFUSE mounts) on macOS.
 Linux also refuses FUSE when `/proc/self/mountinfo` cannot be read. Unknown
@@ -1606,6 +1606,42 @@ typing the command.
   `--max-unpriced-reviews-per-day` (default 20) — an invocation-count
   ceiling, not a spending ceiling. Do not rely on `--daily-budget-usd` to
   cap reviewer cost; size `--max-unpriced-reviews-per-day` instead.
+
+## Resolve a base conflict on an open issue PR
+
+When a successful issue branch conflicts with its base, a human can resolve
+it without waiting for a reviewer finding or spending another IC attempt.
+
+1. Stop other work on the issue. In the existing linked Autopilot worktree,
+   fetch the PR base, merge it into the issue branch, resolve conflicts,
+   commit and push. Leave the worktree clean. The new head is still unverified.
+2. Inspect the pushed changes and build scripts. **Only run this on trusted
+   code.** Gate commands execute as you and can access your credentials.
+   The runner strips Git overrides, shell startup files, exported shell
+   functions and inherited Bash options such as `noexec`.
+   Use the original checkout for `--path` and the same database and worktree
+   root as `lead` or `run`. For example, for issue 415 in `owner/repo`:
+
+   ```sh
+   ironmem autopilot regate owner/repo 415 --path /path/to/repo --worktree-root /path/to/worktrees
+   ```
+
+3. After success, resume `advance` as usual. If a merge hold set
+   `agent:blocked`, resolve the hold and restore `agent:ready` first.
+   The normal review rules still apply, including whole-PR review across
+   a merge commit. `regate` neither reviews nor merges, and changes no labels.
+
+`regate` takes the issue lock and requires a prior success, no outstanding
+dispatch or active remediation, and exactly one open same-repo PR for the
+issue branch. The linked checkout must match that PR head before and after
+the gate. Each currently approved command runs in order in a separate
+`/bin/bash -eo pipefail` process with output on stderr. The repo wall-clock
+timeout applies per command, defaulting to one hour when unset. A failure,
+timeout, changed gate, dirty checkout or moved head leaves the recorded SHA
+unchanged. The command also refuses to reactivate an old remediation by
+returning to its original commit. On Unix, Ctrl-C stops the running gate
+process group before the issue lock is released. After another push, run
+`regate` again for the new head.
 
 ## Human recovery paths
 

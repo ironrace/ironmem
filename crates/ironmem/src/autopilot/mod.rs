@@ -266,6 +266,7 @@ pub mod codex_process {
     }
 }
 pub mod queue;
+pub mod regate;
 pub mod registry;
 pub mod remediate;
 pub mod retry;

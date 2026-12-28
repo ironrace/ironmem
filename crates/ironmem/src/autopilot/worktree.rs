@@ -1922,6 +1922,49 @@ pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     }
 }
 
+/// Validate an existing checkout without provisioning or quarantining anything.
+pub(super) fn check_gate_checkout(
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    head: &str,
+) -> Result<(), MemoryError> {
+    let common = crate::autopilot::issue_lock::git_common_dir(repo)?
+        .ok_or_else(|| MemoryError::Validation("missing repository".into()))?;
+    if path == repo
+        || path.is_symlink()
+        || !path.join(".git").is_file()
+        || resolve_repo_root(path)? != path
+        || crate::autopilot::issue_lock::git_common_dir(path)?.as_ref() != Some(&common)
+        || !is_registered_worktree(repo, path)?
+        || git(path, &["symbolic-ref", "HEAD"])? != format!("refs/heads/{branch}")
+        || resolve_commit(path, "HEAD").as_deref() != Some(head)
+        // A replacement object can substitute a different tree at the same
+        // SHA. Hidden index entries can make a dirty checkout look clean.
+        || !git(path, &["replace", "-l"])?.is_empty()
+        || git(path, &["ls-files", "-v", "-z"])?
+            .split('\0')
+            .any(|file| !file.is_empty() && !file.starts_with("H "))
+        || !git(
+            path,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .is_empty()
+    {
+        return Err(MemoryError::Validation(format!(
+            "expected a clean linked issue worktree at {} on {branch} at {head}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `path` is currently registered as a worktree of `repo_root`.
 ///
 /// Reads `git worktree list --porcelain` rather than merely testing for a
