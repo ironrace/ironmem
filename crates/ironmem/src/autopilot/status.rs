@@ -2,9 +2,8 @@
 //!
 //! `ironmem autopilot status <owner/repo>` reports a repo's gate config and
 //! its `agent:*` / `risk:*` labels. The `/evaluate-issue` router reads the
-//! exit status, `gate_config` and `db` from it before it recommends GOAL or
-//! AUTOPILOT; it reads labels with its own `gh label list` calls
-//! (`docs/EVALUATE_ISSUE.md`, Step 2; moving them onto this report is #428).
+//! exit status, `gate_config` and `db` for GOAL and AUTOPILOT, and checks
+//! `labels` for AUTOPILOT (`docs/EVALUATE_ISSUE.md`, Step 2).
 //! The gate config is a command's output so that the router's prose does not
 //! depend on Autopilot's storage layout.
 //!

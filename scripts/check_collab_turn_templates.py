@@ -538,10 +538,8 @@ REQUIRED_EVALUATE_ISSUE_SNIPPETS = [
 # file's live text (HTML comments stripped), so it must sit on one line. They
 # cover:
 #   - the Step 1 stop when the issue or its labels cannot be read;
-#   - the three Step 2 prerequisite reads (the `ironmem autopilot status`
-#     command, both `gh label list` commands), the gate-config approval
-#     condition and fail-closed rule, that only the status exit status,
-#     `gate_config` and `db` are used (never the report's `labels` section), the
+#   - the single Step 2 status read, the label checks, the gate-config
+#     approval condition and fail-closed rule, the
 #     status-read rule (a non-zero exit, a run that could not be made, output
 #     that is not JSON, or a report that is none of approved, pending or
 #     `null` is reported as a failed read, never as a repo that is not
@@ -593,8 +591,6 @@ REQUIRED_EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     "never pushing to the default branch`",
     "the router never applies them",
     "--reviewer codex",
-    "`gh label list --repo <owner>/<repo> --search \"agent:\" --limit 100 --json name -q '.[].name'`",
-    "`gh label list --repo <owner>/<repo> --search \"risk:\" --limit 100 --json name -q '.[].name'`",
     "When unsure between an envelope class and `logic`, the class is `logic`.",
     "If the issue fetch fails, or the result has no `labels` field, stop and "
     "report the failure; never route an issue whose labels were not read.",
@@ -605,9 +601,6 @@ REQUIRED_EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     "or a report that is none of approved, pending or `null` is a failed "
     "read: the router reports it as one, naming the command and its error, "
     "never as a repo that is not onboarded and with no onboard fix line.",
-    "Use only its exit status, `gate_config` and `db`: the label requirements "
-    "come from the two `gh label list` reads below, never from its `labels` "
-    "section.",
     "Approved only when it exits 0 and its JSON `gate_config` is an object "
     "whose `state` is `\"approved\"`; keep that object's `gate_commands`.",
     "failed `status` read gets neither command: its fix line gives the "
@@ -620,11 +613,12 @@ REQUIRED_EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     "failed read included, keep the single verdict and add that rule's "
     "`Missing AUTOPILOT prerequisite:` or `Missing GOAL prerequisite:` line "
     "to *Why*.",
+    'Use only its exit status, `gate_config`, `db` and `labels` for the gate and repository labels.',
+    'Require `labels.read == "ok"` and all three `labels.agent` flags to be true',
+    'Compare each entry in `labels.risk` with `risk:<expected class>` case-insensitively.',
+    'If `labels.read == "failed"`, report `labels.error` on its own `Missing AUTOPILOT prerequisite:` line and suggest rerunning `ironmem autopilot status <owner>/<repo> --json` after correcting the error.',
+    'A failed label read never warrants a label-creation command. Rule 3 (GOAL) still uses the gate independently.',
     "Never infer gate commands from the repo.",
-    "For both `gh label list` reads, a non-zero exit, an auth error or a rate "
-    "limit is a failed read: it counts as not meeting the requirement, and the "
-    "router reports it as a failed read, naming the command and its error, "
-    "never as a missing label and with no label-creation fix line.",
     "Labels that could not be read count as not meeting this requirement.",
     "which must still be on the issue when `advance` runs",
     "once that dispatch has succeeded and pushed its branch",
@@ -1023,6 +1017,8 @@ def check_evaluate_issue_surfaces() -> None:
                 err(f"{rel}: missing evaluate-issue route contract "
                     f"snippet {snippet!r}")
         raw = path.read_text()
+        if "gh label list" in " ".join(raw.split()):
+            err(f"{rel}: forbidden label search — use the status report's labels")
         for snippet in FORBIDDEN_EVALUATE_ISSUE_DRAWER_READ_SNIPPETS:
             if snippet in raw:
                 err(f"{rel}: forbidden gate-config drawer read {snippet!r} — "

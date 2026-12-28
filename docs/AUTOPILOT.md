@@ -1123,9 +1123,9 @@ hint passes `--path .`, so it is run from the repo's checkout. The report's
 last line names the database.
 
 `/evaluate-issue` reads the gate config from this command
-(`docs/EVALUATE_ISSUE.md`, Step 2). It uses the exit status, `gate_config` and
-`db`. It reads the labels with its own `gh label list` calls; moving those
-onto the `labels` section is #428.
+(`docs/EVALUATE_ISSUE.md`, Step 2). It uses the exit status, `gate_config`,
+`db` and `labels`. A failed label read rules out AUTOPILOT while leaving
+the gate available to GOAL.
 
 ## The label taxonomy
 

@@ -98,9 +98,7 @@ Goal: a rough estimate of how much code the issue touches.
      only to list labels.
      Approved only when it exits 0 and its JSON `gate_config` is an object whose `state` is `"approved"`; keep that object's `gate_commands`.
      A GOAL command's condition is built from those `gate_commands`.
-     Use only its exit status, `gate_config` and `db`: the label requirements come from the two `gh label list` reads below, never from its `labels` section.
-     The `labels` section is left unused because moving the router's label
-     reads onto it is a separate change, tracked in #428.
+     Use only its exit status, `gate_config`, `db` and `labels` for the gate and repository labels.
      A `gate_config` of `null` is a repo not onboarded under that exact name
      in the database the report names in `db`; a repo onboarded in another
      database reads the same way.
@@ -109,19 +107,15 @@ Goal: a rough estimate of how much code the issue touches.
      Anything else — a non-zero exit, output that is not JSON, a `null` `gate_config`, another `state`, or a `gate_commands` that is missing, empty or has a blank entry — means not approved. Never infer gate commands from the repo.
      A non-zero exit, a run that could not be made, output that is not JSON, or a report that is none of approved, pending or `null` is a failed read: the router reports it as one, naming the command and its error, never as a repo that is not onboarded and with no onboard fix line.
      An `ironmem` missing from `PATH` or too old to have the `status` subcommand fails this way; the fix is a current install.
-   - **Agent labels.** Run
-     `gh label list --repo <owner>/<repo> --search "agent:" --limit 100 --json name -q '.[].name'`.
-     The repo qualifies only when the output contains all three of
-     `agent:ready`, `agent:blocked`, `agent:exhausted`.
-   - **Risk label.** Run
-     `gh label list --repo <owner>/<repo> --search "risk:" --limit 100 --json name -q '.[].name'`.
-     It lists the labels matching `risk:`, possibly others too (the search is
-     fuzzy: on one repo `"risk:"` returned `sev:critical`); rule 1 (AUTOPILOT)
-     checks that the list contains the exact name `risk:<expected class>` for
-     the class chosen in Step 3. Autopilot takes the merge class from the
-     issue's `risk:*` label, so without it the PR is held.
+   - **Agent labels.** Require `labels.read == "ok"` and all three `labels.agent` flags to be true for rule 1 (AUTOPILOT)
+     (`agent:ready`, `agent:blocked`, `agent:exhausted`).
+   - **Risk label.** Compare each entry in `labels.risk` with `risk:<expected class>` case-insensitively.
+     Rule 1 requires an exact match for the class chosen in Step 3.
 
-   For both `gh label list` reads, a non-zero exit, an auth error or a rate limit is a failed read: it counts as not meeting the requirement, and the router reports it as a failed read, naming the command and its error, never as a missing label and with no label-creation fix line.
+   If `labels.read == "failed"`, report `labels.error` on its own `Missing AUTOPILOT prerequisite:` line and suggest rerunning `ironmem autopilot status <owner>/<repo> --json` after correcting the error.
+   Treat missing or malformed label data as a failed read too. Only a complete
+   successful read can establish that a label is missing.
+   A failed label read never warrants a label-creation command. Rule 3 (GOAL) still uses the gate independently.
 
 Keep this to a handful of searches. If the issue is purely prose (docs,
 process, a question), the scan may legitimately find nothing — that is a
