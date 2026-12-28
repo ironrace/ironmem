@@ -934,7 +934,8 @@ fn clear_if_landed(
         return Ok(false);
     };
     let Some(green) = lineage::get_issue_status(db, issue)?
-        .filter(|s| s.best_verdict == Some(AttemptOutcome::Success))
+        // Different owner/repo pairs can share a slug and thus a status key.
+        .filter(|s| s.issue == *issue && s.best_verdict == Some(AttemptOutcome::Success))
         .and_then(|s| s.best_commit_sha)
     else {
         return Ok(false);
@@ -3669,6 +3670,37 @@ mod tests {
 
     const CLOSED_READY: &str = r#"{"number":403,"state":"CLOSED","labels":[{"name":"agent:ready"},{"name":"agent:blocked"}],"closedByPullRequestsReferences":[{"number":405,"repository":{"owner":{"login":"ironrace"},"name":"ironmem"}}]}"#;
     const LANDED: &str = r#"{"number":405,"state":"MERGED","isCrossRepository":false,"headRefName":"autopilot/ironrace-ironmem-403","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+
+    #[test]
+    fn closed_ready_rejects_a_success_from_a_colliding_repo_slug() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new("example/project-one", 403);
+        cfg.targets[0].repo = issue.repo.clone();
+        let other = IssueRef::new("example-project/one", 403);
+        assert_eq!(issue.slug(), other.slug());
+        record_success(&db, &other, Some(GREEN));
+        assert_eq!(
+            lineage::get_issue_status(&db, &issue)
+                .unwrap()
+                .unwrap()
+                .issue,
+            other
+        );
+        let mut gh = ScriptedGh::new(vec![]);
+        assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+        assert!(gh.seen.is_empty());
+    }
+
+    #[test]
+    fn closed_ready_compares_commit_ids_case_insensitively() {
+        let mut gh = ScriptedGh::new(vec![ok(LANDED)]);
+        let branch = worktree::branch_name(&IssueRef::new(REPO, 403));
+        assert!(
+            gh::confirms_landing(&mut gh, REPO, 405, &branch, &GREEN.to_ascii_uppercase()).unwrap()
+        );
+    }
 
     #[test]
     fn closed_ready_is_never_a_candidate_and_manual_merge_removes_only_ready() {

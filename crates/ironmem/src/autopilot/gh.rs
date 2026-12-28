@@ -1383,7 +1383,7 @@ pub(super) fn confirms_landing(
         && !pr.is_cross_repository
         && pr.head_ref_name == branch
         && !green.is_empty()
-        && pr.head_ref_oid == green)
+        && pr.head_ref_oid.eq_ignore_ascii_case(green))
 }
 
 /// `gh issue view N --repo R --json comments`.

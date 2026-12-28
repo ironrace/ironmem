@@ -1156,6 +1156,12 @@ Successful edits appear in `cleared_ready` in JSON output. Failures appear
 in `problems` and can be retried on a later pass. A dry run or a pass
 without `--merge` skips this cleanup.
 
+Each pass starts with the newest matching issues. If newer closed issues
+that fail the cleanup checks fill the listing limit (50 by default), older
+issues can remain out of reach on every pass. Add `--max-issues-per-repo 100`
+to `advance --merge`, or choose a larger value to reach the older issues.
+This also increases the open-issue listing limit.
+
 ### `risk:*` — the eight classes, in two groups
 
 `RiskClass::is_low_risk` splits the eight classes into exactly these two
