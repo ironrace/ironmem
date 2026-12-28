@@ -26,6 +26,15 @@ request the IC's push never does on its own, reviews the diff with a
 fresh-context reviewer, and applies the merge decision that review
 produces — merge, or hold the PR for a human.
 
+## GitHub CLI timeouts
+
+Autopilot gives each `GhCli` invocation 60 seconds, including output collection.
+On timeout it kills the child and, on Unix, its process group. Check GitHub
+before retrying a write because the server may already have accepted it.
+A timed-out label read leaves a successful gate read intact. `status --json`
+exits 0 with `labels.read` set to `failed` and the timeout in `labels.error`.
+There is no `--no-labels` flag. The router needs both parts of the report.
+
 ## The two-command loop
 
 Run these two commands, in this order:
