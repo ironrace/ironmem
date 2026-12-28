@@ -243,7 +243,7 @@ mod tests {
             "false | true",
             2,
             Duration::from_secs(5),
-            &|| false
+            &|| false,
         )
         .is_err());
     }
