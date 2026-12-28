@@ -74,11 +74,14 @@ impl ProcessRow {
         // itself, carrying its own marker.
         if exe == "bash" || exe == "sh" {
             let mut script = args.clone();
-            if script.next().and_then(file_name) != Some("muse") {
+            let Some(name @ ("muse" | "agy")) = script.next().and_then(file_name) else {
                 return Ok(None);
-            }
+            };
             args = script;
-            exe = "muse";
+            exe = name;
+        }
+        if exe == "agy" {
+            return super::agy_dispatch::marker(args);
         }
         let codex = exe == "codex";
         // After that exec ps shows the versioned binary.
@@ -888,7 +891,7 @@ impl ProcessSnapshot {
             match r.marker() {
                 Err(reason) => {
                     return Some(format!(
-                        "process {} is an ambiguous Codex or Muse command: {reason}",
+                        "process {} is an ambiguous supervised command: {reason}",
                         r.pid
                     ))
                 }
@@ -3356,6 +3359,7 @@ pub(crate) mod testing {
                     a.schema_path,
                     path("prompt.md")
                 ),
+                Implementer::Agy => format!("agy --no-server --disable-slash-commands --model gemini-test --dangerously-skip-permissions --output-format stream-json --input-format stream-json --json-schema {}", a.schema_path),
                 Implementer::Claude => panic!("Claude is not a supervised invocation"),
             },
         };
@@ -3405,6 +3409,7 @@ pub(crate) mod tests {
         for (implementer, model) in [
             (Implementer::Codex, "gpt-test"),
             (Implementer::Muse, "muse-test"),
+            (Implementer::Agy, "gemini-test"),
         ] {
             spec.implementer = implementer;
             spec.model = model.into();
@@ -3432,6 +3437,7 @@ pub(crate) mod tests {
         for (implementer, exe) in [
             (Implementer::Codex, "codex"),
             (Implementer::Muse, "muse-bin-"),
+            (Implementer::Agy, "agy"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (a, row) = testing::invocation_for(dir.path(), implementer);

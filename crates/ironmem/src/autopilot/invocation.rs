@@ -277,6 +277,7 @@ pub struct SpawnFile {
 /// alongside an error, or without a native ID, cannot be built.
 #[derive(Debug)]
 pub struct ParsedRun {
+    pub(super) observed_model: Option<String>,
     native_id: Option<String>,
     verdict: Option<FinalVerdict>,
     turns: u32,
@@ -302,6 +303,7 @@ impl ParsedRun {
             reason: scrub_and_bound(&verdict.reason, 500).text,
         };
         Self {
+            observed_model: None,
             native_id: Some(native_id),
             verdict: Some(verdict),
             turns,
@@ -321,6 +323,7 @@ impl ParsedRun {
         observed_output: bool,
     ) -> Self {
         Self {
+            observed_model: None,
             native_id,
             verdict: None,
             turns,
@@ -398,6 +401,7 @@ pub fn cli_for(implementer: Implementer) -> Result<&'static dyn SupervisedCli, M
     match implementer {
         Implementer::Codex => Ok(&super::codex_dispatch::CodexCli),
         Implementer::Muse => Ok(&super::muse_dispatch::MuseCli),
+        Implementer::Agy => Ok(&super::agy_dispatch::AgyCli),
         Implementer::Claude => Err(validation(
             "the Claude implementer is not a supervised CLI invocation",
         )),
@@ -816,6 +820,10 @@ struct ExitRecord {
     duration_ms: u64,
     #[serde(default)]
     expected_native_id: Option<String>,
+    /// Agy reports the selected slug at init. Bind it to the request even
+    /// when a new controller replays this invocation with a different model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_model: Option<String>,
     /// Set only when `spawn` itself failed, so no child ever existed. Omitted
     /// otherwise, keeping every launched record byte-identical to before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1049,6 +1057,7 @@ fn exit_record(
         limit_exceeded,
         duration_ms,
         expected_native_id,
+        expected_model: None,
         launch_failure,
         awaiting_quiet: None,
         unobserved_root: false,
@@ -1574,6 +1583,9 @@ fn finish_supervised(
         started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         None,
     );
+    if cli.implementer() == Implementer::Agy {
+        record.expected_model = Some(spec.model.clone());
+    }
     record.unobserved_root = unobserved_root;
     if let super::process_tree::Quiet::Held(hold) = quiet {
         return Err(hold_for_quiet(cli.label(), a, record, &hold));
@@ -1703,6 +1715,14 @@ fn read_artifacts_with(
             } else if let Some(reason) = &record.launch_failure {
                 never_started = true;
                 errors.push(format!("{} never launched: {reason}", cli.label()));
+            }
+            if cli.implementer() == Implementer::Agy
+                && !never_started
+                && (record.expected_model.is_none()
+                    || parsed.observed_model != record.expected_model)
+            {
+                errors.push("Agy did not confirm the requested Gemini model".into());
+                native_id = None;
             }
             if record
                 .expected_native_id
@@ -1943,7 +1963,7 @@ pub(crate) fn settle_awaiting_quiet_with(
         match r.marker() {
             Err(reason) => {
                 return Err(format!(
-                    "process {} is an ambiguous Codex or Muse command: {reason}",
+                    "process {} is an ambiguous supervised command: {reason}",
                     r.pid
                 ))
             }
@@ -5229,7 +5249,7 @@ while [ ! -s escaped.pid ]; do sleep 0.01; done"#,
     #[test]
     fn a_harnesss_expected_native_id_agrees_with_who_assigns_the_session() {
         let (_dir, mut s) = setup();
-        for implementer in [Implementer::Codex, Implementer::Muse] {
+        for implementer in [Implementer::Codex, Implementer::Muse, Implementer::Agy] {
             s.implementer = implementer;
             s.session = SessionMode::New {
                 session_uuid: "934331e6-2c8a-4e0f-bcd6-0b6300000000".into(),

@@ -12,6 +12,7 @@ pub enum Implementer {
     Claude,
     Codex,
     Muse,
+    Agy,
 }
 
 /// Consecutive [unresumable](super::dispatch::SessionRefusal::Unresumable)
@@ -27,19 +28,21 @@ impl Implementer {
     /// Every harness, once. `tests::every_variant_is_listed` checks it
     /// against serde's own list of variants, so a new variant fails that test
     /// until it is added here.
-    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Muse];
+    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Muse, Self::Agy];
 
     /// The wall-clock bound used when the repo sets none. A supervised CLI
-    /// harness (Codex, Muse) reserves its unknown spend per invocation, so it
+    /// harness (Codex, Muse, Agy) reserves its unknown spend per invocation, so it
     /// is never unbounded; Claude keeps the repo's optional bound.
     pub fn fallback_wall_clock_secs(self) -> Option<u64> {
         match self {
             Self::Claude => None,
-            Self::Codex | Self::Muse => Some(super::invocation::SUPERVISED_DISPATCH_TIMEOUT_SECS),
+            Self::Codex | Self::Muse | Self::Agy => {
+                Some(super::invocation::SUPERVISED_DISPATCH_TIMEOUT_SECS)
+            }
         }
     }
 
-    /// A supervised CLI harness (Codex, Muse): each invocation leaves durable
+    /// A supervised CLI harness (Codex, Muse, Agy): each invocation leaves durable
     /// artifacts that restart recovery must adopt or hold, and a dispatch
     /// error does not prove its process dead. Its unknown spend is reserved
     /// before launch against that invocation's ID, so its outcome's cost is
@@ -51,17 +54,17 @@ impl Implementer {
         // lets a crash launch a second implementer over a live one.
         match self {
             Self::Claude => false,
-            Self::Codex | Self::Muse => true,
+            Self::Codex | Self::Muse | Self::Agy => true,
         }
     }
 
-    /// The harness assigns the session ID (a Codex thread) rather than
+    /// The harness assigns the session ID (a Codex thread or Agy conversation) rather than
     /// taking the controller's (`claude --session-id`), so it is learned
     /// from the first outcome and checked on every later one. Muse continues
     /// the controller's `--session-id`.
     pub fn assigns_own_session_id(self) -> bool {
         match self {
-            Self::Codex => true,
+            Self::Codex | Self::Agy => true,
             Self::Claude | Self::Muse => false,
         }
     }
@@ -74,7 +77,7 @@ impl Implementer {
     pub fn rotates_session_after_verdict(self) -> bool {
         match self {
             Self::Claude => true,
-            Self::Codex | Self::Muse => false,
+            Self::Codex | Self::Muse | Self::Agy => false,
         }
     }
 
@@ -94,19 +97,28 @@ impl Implementer {
     pub fn rotates_refused_session(self) -> bool {
         match self {
             Self::Muse => true,
+            Self::Claude | Self::Codex | Self::Agy => false,
+        }
+    }
+
+    /// Muse binds a session to a provider. Agy reports the session's
+    /// selected model, so switching slugs also needs a fresh conversation.
+    pub fn rotates_session_on_model_change(self) -> bool {
+        match self {
+            Self::Muse | Self::Agy => true,
             Self::Claude | Self::Codex => false,
         }
     }
 
     /// The harness inherits the controller's environment, `GIT_*` included,
     /// so it may commit under the controller's `GIT_COMMITTER_EMAIL`. Claude
-    /// does; a supervised CLI harness (Codex, Muse) is spawned with every
+    /// does; a supervised CLI harness (Codex, Muse, Agy) is spawned with every
     /// `GIT_*` variable scrubbed, and commits under the worktree's identity
     /// only.
     pub fn inherits_controller_git_env(self) -> bool {
         match self {
             Self::Claude => true,
-            Self::Codex | Self::Muse => false,
+            Self::Codex | Self::Muse | Self::Agy => false,
         }
     }
 
@@ -116,6 +128,7 @@ impl Implementer {
             Self::Claude => crate::launcher::Harness::Claude,
             Self::Codex => crate::launcher::Harness::Codex,
             Self::Muse => crate::launcher::Harness::Muse,
+            Self::Agy => crate::launcher::Harness::Agy,
         }
     }
 
@@ -127,6 +140,7 @@ impl Implementer {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Muse => "muse",
+            Self::Agy => "agy",
         }
     }
 
@@ -136,6 +150,7 @@ impl Implementer {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
             Self::Muse => "Muse",
+            Self::Agy => "Agy",
         }
     }
 }
@@ -148,7 +163,7 @@ impl FromStr for Implementer {
             .find(|implementer| implementer.cli_name().eq_ignore_ascii_case(value))
             .ok_or_else(|| {
                 MemoryError::Validation(format!(
-                    "unknown implementer '{value}'; expected 'claude', 'codex' or 'muse'"
+                    "unknown implementer '{value}'; expected 'claude', 'codex', 'muse' or 'agy'"
                 ))
             })
     }
@@ -160,7 +175,7 @@ mod tests {
 
     use super::Implementer;
 
-    const ALL: [Implementer; 3] = Implementer::ALL;
+    const ALL: [Implementer; 4] = Implementer::ALL;
 
     /// `ALL` against serde's own variant list, which an unknown variant's
     /// error names: a variant missing from `ALL` fails here.
@@ -231,6 +246,7 @@ mod tests {
                 (Implementer::Claude, false, false, true, false),
                 (Implementer::Codex, true, true, false, false),
                 (Implementer::Muse, true, false, false, true),
+                (Implementer::Agy, true, true, false, false),
             ]
         );
         // Only a harness that keeps the controller's session, and recovers
@@ -264,7 +280,7 @@ mod tests {
     fn unknown_implementer_names_every_valid_value() {
         let err = Implementer::from_str("zeta").unwrap_err().to_string();
         assert!(
-            err.contains("expected 'claude', 'codex' or 'muse'"),
+            err.contains("expected 'claude', 'codex', 'muse' or 'agy'"),
             "got: {err}"
         );
     }

@@ -47,9 +47,9 @@
 //! said so only in a drawer.
 //!
 //! The implementer itself is [`implementer`]: Claude directly, or a
-//! supervised CLI (Codex, Muse) whose every launch is an [`invocation`]
+//! supervised CLI (Codex, Muse, Agy) whose every launch is an [`invocation`]
 //! tracked in [`process_tree`] and supervised by [`invocation`], with
-//! [`codex_dispatch`] and [`muse_dispatch`] supplying argv and parsing. The old `codex_process` module stays as a deprecated
+//! [`codex_dispatch`], [`muse_dispatch`] and [`agy_dispatch`] supplying argv and parsing. The old `codex_process` module stays as a deprecated
 //! shim over `process_tree` until 0.9.0.
 //!
 //! # The drawer kinds, one room
@@ -211,6 +211,7 @@ fn exact_entry(dir: &std::path::Path, name: &str) -> Result<Option<std::path::Pa
 
 pub mod advance;
 pub mod advise;
+pub mod agy_dispatch;
 pub mod assessment;
 pub mod blocked;
 pub mod budget;

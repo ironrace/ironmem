@@ -389,7 +389,9 @@ impl HarnessSnapshots {
     pub fn is_available(&self, implementer: Implementer) -> bool {
         match implementer {
             Implementer::Claude => self.claude.is_available(),
-            Implementer::Codex | Implementer::Muse => self.processes.is_available(),
+            Implementer::Codex | Implementer::Muse | Implementer::Agy => {
+                self.processes.is_available()
+            }
         }
     }
 }
@@ -667,7 +669,7 @@ impl LivenessSnapshot for HarnessSnapshots {
                     ProcessSnapshot::Unavailable { .. } => Liveness::Unknown,
                 }
             }
-            Implementer::Codex | Implementer::Muse => {
+            Implementer::Codex | Implementer::Muse | Implementer::Agy => {
                 invocation_state_liveness(&self.processes, state)
             }
         }
@@ -690,7 +692,7 @@ impl LivenessSnapshot for HarnessSnapshots {
                     _ => registry_reason,
                 }
             }
-            Implementer::Codex | Implementer::Muse => self.processes.reason(),
+            Implementer::Codex | Implementer::Muse | Implementer::Agy => self.processes.reason(),
         }
     }
     fn state_reason(&self, state: &DispatchState) -> String {
@@ -699,7 +701,7 @@ impl LivenessSnapshot for HarnessSnapshots {
         }
         match state.implementer {
             Implementer::Claude => self.reason(state.implementer),
-            Implementer::Codex | Implementer::Muse => {
+            Implementer::Codex | Implementer::Muse | Implementer::Agy => {
                 invocation_state_reason(&self.processes, state)
             }
         }
@@ -722,7 +724,7 @@ impl LivenessSnapshot for RegistrySnapshot {
             Implementer::Claude => self.liveness(&state.ic_session_name),
             // A supervised CLI harness is judged on process evidence, which
             // this Claude-only registry does not hold.
-            Implementer::Codex | Implementer::Muse => Liveness::Unknown,
+            Implementer::Codex | Implementer::Muse | Implementer::Agy => Liveness::Unknown,
         }
     }
     fn reason(&self, implementer: Implementer) -> String {
