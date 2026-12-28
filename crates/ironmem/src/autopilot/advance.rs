@@ -148,6 +148,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::autopilot::{issue_lock, lead::RepoTarget};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -487,6 +488,9 @@ pub struct AdvanceReport {
     /// held for a human (rung 10's behaviour).
     pub remediate_enabled: bool,
     pub advanced: Vec<Advanced>,
+    /// Closed issues whose stale ready label was removed after a human merge.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleared_ready: Vec<String>,
     pub skipped: Vec<Skipped>,
     /// Per-issue and per-repo failures. A pass that reports problems still
     /// advanced everything it could: one repo's `gh` outage must not strand
@@ -869,7 +873,94 @@ pub fn advance_pass(
     reviewer: &mut dyn ReviewRunner,
     config: &AdvanceConfig,
 ) -> Result<AdvanceReport, MemoryError> {
-    advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)
+    let mut report = advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)?;
+    if report.merge_enabled {
+        for target in &config.targets {
+            if let Err(error) = clear_closed_ready(
+                db,
+                gh_runner,
+                target,
+                config.max_issues_per_repo,
+                &mut report,
+            ) {
+                report.problems.push(AdvanceProblem {
+                    what: format!("list closed ready issues for {}", target.repo),
+                    detail: error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(report)
+}
+
+// Keep closed issues entirely outside planning, review, and dispatch. A
+// human merge can close an issue between passes, bypassing merge's normal
+// label transition. Only repair the stale label, never touch local work.
+fn clear_closed_ready(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    target: &RepoTarget,
+    limit: u32,
+    report: &mut AdvanceReport,
+) -> Result<(), MemoryError> {
+    if !gate_config::is_gate_config_approved(db, &target.repo)? {
+        return Ok(());
+    }
+    for listing in
+        gh::list_closed_labeled_issues(gh, &target.repo, AgentLabel::Ready.as_str(), limit)?
+    {
+        let issue = IssueRef::new(&target.repo, listing.number);
+        match clear_if_landed(db, gh, target, &issue) {
+            Ok(true) => report.cleared_ready.push(issue.canonical()),
+            Ok(false) => {}
+            Err(error) => report.problems.push(AdvanceProblem {
+                what: format!("clear agent:ready on {}", issue.canonical()),
+                detail: error.to_string(),
+            }),
+        }
+    }
+    Ok(())
+}
+
+fn clear_if_landed(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    target: &RepoTarget,
+    issue: &IssueRef,
+) -> Result<bool, MemoryError> {
+    let issue_lock::IssueLockAttempt::Acquired(_lock) =
+        issue_lock::try_lock_issue(&target.path, issue)?
+    else {
+        return Ok(false);
+    };
+    let Some(green) = lineage::get_issue_status(db, issue)?
+        .filter(|s| s.best_verdict == Some(AttemptOutcome::Success))
+        .and_then(|s| s.best_commit_sha)
+    else {
+        return Ok(false);
+    };
+    if dispatch_state::get_dispatch_state(db, issue)?.is_some() {
+        return Ok(false);
+    }
+    let Some(pr) = gh::closed_ready_pr(gh, issue)? else {
+        return Ok(false);
+    };
+    let branch = worktree::branch_name(issue);
+    if !gh::confirms_landing(gh, &issue.repo, pr, &branch, &green)?
+        || !matches!(
+            gh::open_pr_for_branch(gh, &issue.repo, &branch)?,
+            PrLookup::None
+        )
+        || gh::closed_ready_pr(gh, issue)? != Some(pr)
+    {
+        return Ok(false);
+    }
+    labels::apply_plan(
+        gh,
+        issue,
+        labels::plan_exclusive(&[AgentLabel::Ready.as_str().into()], None),
+    )?;
+    Ok(true)
 }
 
 #[derive(Clone, Copy)]
@@ -958,6 +1049,7 @@ fn advance_with(
         merge_enabled: config.merge && !config.dry_run,
         remediate_enabled: config.remediate && !config.dry_run,
         advanced,
+        cleared_ready: Vec::new(),
         skipped,
         problems,
     })
@@ -3574,6 +3666,124 @@ mod tests {
     }
 
     // ── advance_pass: the pass itself ───────────────────────────────────
+
+    const CLOSED_READY: &str = r#"{"number":403,"state":"CLOSED","labels":[{"name":"agent:ready"},{"name":"agent:blocked"}],"closedByPullRequestsReferences":[{"number":405,"repository":{"owner":{"login":"ironrace"},"name":"ironmem"}}]}"#;
+    const LANDED: &str = r#"{"number":405,"state":"MERGED","isCrossRepository":false,"headRefName":"autopilot/ironrace-ironmem-403","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+
+    #[test]
+    fn closed_ready_is_never_a_candidate_and_manual_merge_removes_only_ready() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        cfg.merge = true;
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(GREEN));
+        let listing = issue_list_json(403, &["agent:ready"]);
+        let mut gh = ScriptedGh::new(vec![
+            ok("[]"),
+            ok(&listing),
+            ok(CLOSED_READY),
+            ok(LANDED),
+            ok("[]"),
+            ok(CLOSED_READY),
+            ok(""),
+        ]);
+        let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+        assert!(report.advanced.is_empty() && report.skipped.is_empty());
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.cleared_ready, [issue.canonical()]);
+        assert!(gh.seen[0].windows(2).any(|w| w == ["--state", "open"]));
+        assert!(gh.seen[1].windows(2).any(|w| w == ["--state", "closed"]));
+        // gh 2.96.0 with http_unix_socket targeting a local GraphQL mock
+        // emitted LabelRemove with only the id for agent:ready.
+        assert_eq!(
+            gh.seen[6],
+            [
+                "issue",
+                "edit",
+                "403",
+                "--repo",
+                REPO,
+                "--remove-label",
+                "agent:ready"
+            ]
+        );
+        assert_eq!(gh.seen[2], gh.seen[5]);
+        assert!(gh.seen[2].contains(&"number,state,labels,closedByPullRequestsReferences".into()));
+    }
+
+    #[test]
+    fn closed_ready_requires_unambiguous_ownership_and_a_fresh_closure() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        cfg.merge = true;
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(GREEN));
+        let listing = issue_list_json(403, &["agent:ready"]);
+        let reopened = CLOSED_READY.replace("CLOSED", "OPEN");
+        let foreign = CLOSED_READY.replace("ironrace", "other");
+        let fork = LANDED.replace("false", "true");
+        let moved = LANDED.replace(GREEN, MOVED);
+        let unmerged = LANDED.replace("MERGED", "CLOSED");
+        let unrelated = LANDED.replace("-403", "-400");
+        let successor = pr_list_json(406, MOVED);
+        for script in [
+            vec![&foreign[..]],
+            vec![CLOSED_READY, &fork],
+            vec![CLOSED_READY, &moved],
+            vec![CLOSED_READY, &unmerged],
+            vec![CLOSED_READY, &unrelated],
+            vec![CLOSED_READY, LANDED, &successor],
+            vec![CLOSED_READY, LANDED, "[]", &reopened],
+            vec![CLOSED_READY, LANDED, "[]", &foreign],
+        ] {
+            let mut responses = vec![ok("[]"), ok(&listing)];
+            responses.extend(script.iter().map(|s| ok(s)));
+            let mut gh = ScriptedGh::new(responses);
+            let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+            assert!(report.cleared_ready.is_empty());
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            assert_eq!(gh.seen.len(), script.len() + 2);
+            assert!(gh.seen.iter().all(|args| args[1] != "edit"));
+        }
+    }
+
+    #[test]
+    fn closed_ready_skips_rehearsals_and_a_busy_issue_and_reports_edit_failure() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(GREEN));
+        let listing = issue_list_json(403, &["agent:ready"]);
+        for (merge, dry_run) in [(false, false), (true, true)] {
+            cfg.merge = merge;
+            cfg.dry_run = dry_run;
+            let mut gh = ScriptedGh::new(vec![ok("[]")]);
+            let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+            assert!(report.cleared_ready.is_empty());
+        }
+        cfg.dry_run = false;
+        let lock = issue_lock::lock_for_run(repo.path(), &issue).unwrap();
+        let mut gh = ScriptedGh::new(vec![ok("[]"), ok(&listing)]);
+        let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+        assert!(report.cleared_ready.is_empty() && report.problems.is_empty());
+        drop(lock);
+        let mut gh = ScriptedGh::new(vec![
+            ok("[]"),
+            ok(&listing),
+            ok(CLOSED_READY),
+            ok(LANDED),
+            ok("[]"),
+            ok(CLOSED_READY),
+            Ok(GhOutput::failed("", "HTTP 403")),
+        ]);
+        let report = super::advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &cfg).unwrap();
+        assert!(report.cleared_ready.is_empty());
+        assert_eq!(report.problems.len(), 1);
+        assert!(report.problems[0].detail.contains("HTTP 403"));
+    }
 
     #[test]
     fn public_advance_requires_a_live_snapshot_before_arming() {

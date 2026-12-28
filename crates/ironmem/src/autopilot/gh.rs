@@ -1179,6 +1179,27 @@ pub const ISSUE_LIST_FIELDS: &str = "number,title,body,labels,updatedAt";
 /// default to exclude it puts a correctness property in someone else's
 /// changelog.
 pub fn issue_list_argv(repo: &str, label: &str, limit: u32) -> Vec<String> {
+    issue_list_argv_in_state(repo, label, limit, "open")
+}
+
+/// `gh issue list --repo R --label L --state closed --json <ISSUE_LIST_FIELDS> --limit N`.
+///
+/// The counterpart `--state open` excludes by design (see [`issue_list_argv`]):
+/// a closed issue is never a dispatch candidate. But a human merge closes the
+/// issue (`Closes #n` in the PR body — see `advance::pr_body`) before the
+/// next `--state open` listing ever runs again, so nothing revisits it to
+/// clear `agent:ready`. This is the other half of that listing: it finds the
+/// closed issues the open one is designed never to see, so cleanup can check
+/// each one's pull request and clear the label once it confirms the PR
+/// merged.
+pub fn closed_labeled_issues_argv(repo: &str, label: &str, limit: u32) -> Vec<String> {
+    issue_list_argv_in_state(repo, label, limit, "closed")
+}
+
+/// The shape both listings share, so the field set and the limit cannot
+/// drift between the open listing dispatch reads from and the closed one
+/// cleanup reads from.
+fn issue_list_argv_in_state(repo: &str, label: &str, limit: u32, state: &str) -> Vec<String> {
     vec![
         "issue".into(),
         "list".into(),
@@ -1187,7 +1208,7 @@ pub fn issue_list_argv(repo: &str, label: &str, limit: u32) -> Vec<String> {
         "--label".into(),
         label.into(),
         "--state".into(),
-        "open".into(),
+        state.into(),
         "--json".into(),
         ISSUE_LIST_FIELDS.into(),
         "--limit".into(),
@@ -1251,6 +1272,118 @@ pub fn list_labeled_issues(
         &format!("gh issue list --label {label} on {repo}"),
         GhFailure::NotFound,
     )?)
+}
+
+/// List one repo's **closed** issues still carrying `label`.
+///
+/// The cleanup counterpart to [`list_labeled_issues`]: it exists to find the
+/// issues [`issue_list_argv`]'s `--state open` is designed never to return —
+/// see [`closed_labeled_issues_argv`].
+pub fn list_closed_labeled_issues(
+    gh: &mut dyn GhRunner,
+    repo: &str,
+    label: &str,
+    limit: u32,
+) -> Result<Vec<IssueListing>, MemoryError> {
+    let out = gh.run(&closed_labeled_issues_argv(repo, label, limit))?;
+    parse_issue_list(out.require_success(
+        &format!("gh issue list --label {label} --state closed on {repo}"),
+        GhFailure::NotFound,
+    )?)
+}
+
+/// Resolve only a single, same-repository closing PR. A reference alone
+/// does not establish that the PR merged or belongs to Autopilot.
+pub(super) fn closed_ready_pr(
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+) -> Result<Option<u64>, MemoryError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Closure {
+        number: u64,
+        state: String,
+        labels: Vec<LabelJson>,
+        closed_by_pull_requests_references: Vec<ClosingPr>,
+    }
+    #[derive(Deserialize)]
+    struct ClosingPr {
+        number: u64,
+        repository: Repository,
+    }
+    #[derive(Deserialize)]
+    struct Repository {
+        name: String,
+        owner: Owner,
+    }
+    #[derive(Deserialize)]
+    struct Owner {
+        login: String,
+    }
+
+    let out = gh.run(&[
+        "issue".into(),
+        "view".into(),
+        issue.number.to_string(),
+        "--repo".into(),
+        issue.repo.clone(),
+        "--json".into(),
+        "number,state,labels,closedByPullRequestsReferences".into(),
+    ])?;
+    let closure: Closure = serde_json::from_str(
+        out.require_success("gh issue view for cleanup", GhFailure::NotFound)?,
+    )?;
+    let [pr] = closure.closed_by_pull_requests_references.as_slice() else {
+        return Ok(None);
+    };
+    let repo = &pr.repository;
+    Ok((closure.number == issue.number
+        && closure.state == "CLOSED"
+        && closure
+            .labels
+            .iter()
+            .any(|label| label.name == AgentLabel::Ready.as_str())
+        && pr.number > 0
+        && issue
+            .repo
+            .eq_ignore_ascii_case(&format!("{}/{}", repo.owner.login, repo.name)))
+    .then_some(pr.number))
+}
+
+/// A fork can use an identical head branch name.
+pub(super) fn confirms_landing(
+    gh: &mut dyn GhRunner,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    green: &str,
+) -> Result<bool, MemoryError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Landing {
+        number: u64,
+        state: String,
+        is_cross_repository: bool,
+        head_ref_name: String,
+        head_ref_oid: String,
+    }
+    let out = gh.run(&[
+        "pr".into(),
+        "view".into(),
+        number.to_string(),
+        "--repo".into(),
+        repo.into(),
+        "--json".into(),
+        "number,state,isCrossRepository,headRefName,headRefOid".into(),
+    ])?;
+    let pr: Landing =
+        serde_json::from_str(out.require_success("gh pr view for cleanup", GhFailure::NotFound)?)?;
+    Ok(pr.number == number
+        && pr.state == "MERGED"
+        && !pr.is_cross_repository
+        && pr.head_ref_name == branch
+        && !green.is_empty()
+        && pr.head_ref_oid == green)
 }
 
 /// `gh issue view N --repo R --json comments`.
@@ -1771,6 +1904,23 @@ mod tests {
     }
 
     #[test]
+    fn the_closed_listing_differs_from_the_open_one_in_exactly_the_state() {
+        // Same reasoning as the PR listings' pair: a drift in the field set
+        // or the limit would make cleanup's closed read answer a different
+        // question than dispatch's open one.
+        let open = issue_list_argv("owner/repo", "agent:ready", 50);
+        let closed = closed_labeled_issues_argv("owner/repo", "agent:ready", 50);
+        assert_eq!(open.len(), closed.len());
+        let differences: Vec<_> = open
+            .iter()
+            .zip(&closed)
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        assert_eq!(differences, vec![("open", "closed")]);
+    }
+
+    #[test]
     fn the_issue_list_field_list_covers_everything_the_parser_reads() {
         for field in ["number", "title", "body", "labels", "updatedAt"] {
             assert!(
@@ -1832,6 +1982,25 @@ mod tests {
     fn a_failed_listing_call_is_an_error_never_an_empty_backlog() {
         let mut gh = ScriptedGh::new(vec![Ok(GhOutput::failed("", "HTTP 403"))]);
         assert!(list_labeled_issues(&mut gh, "owner/repo", "agent:ready", 10).is_err());
+    }
+
+    #[test]
+    fn list_closed_labeled_issues_sends_the_closed_argv_and_parses_the_result() {
+        let mut gh = ScriptedGh::new(vec![Ok(GhOutput::ok(
+            r#"[{"number":403,"title":"T","body":"","labels":[{"name":"agent:ready"}],
+                 "updatedAt":"2026-11-12T00:00:00Z"}]"#,
+        ))]);
+        let listed = list_closed_labeled_issues(&mut gh, "owner/repo", "agent:ready", 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].number, 403);
+        assert_eq!(gh.seen.len(), 1);
+        assert!(gh.seen[0].windows(2).any(|w| w == ["--state", "closed"]));
+    }
+
+    #[test]
+    fn a_failed_closed_listing_call_is_an_error_never_an_empty_backlog() {
+        let mut gh = ScriptedGh::new(vec![Ok(GhOutput::failed("", "HTTP 403"))]);
+        assert!(list_closed_labeled_issues(&mut gh, "owner/repo", "agent:ready", 10).is_err());
     }
 
     #[test]

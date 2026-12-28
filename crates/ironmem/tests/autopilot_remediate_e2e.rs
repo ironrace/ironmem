@@ -102,7 +102,7 @@ fn the_red_path_closes_end_to_end() {
 echo "gh $*" >> "$AP_LOG"
 case "$1 $2" in
   "api graphql") cat "$AP_FIXTURES/snapshot.json"; exit 0 ;;
-  "issue list") cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
+  "issue list") case "$*" in *"--state closed"*) echo '[]'; exit 0 ;; esac; cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
   "pr list")    cat "$AP_FIXTURES/pr_list.json"; exit 0 ;;
   "pr view")    cat "$AP_FIXTURES/pr_view.json"; exit 0 ;;
   "pr merge")   echo "merged"; exit 0 ;;

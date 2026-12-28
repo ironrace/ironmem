@@ -96,7 +96,7 @@ fn the_loop_closes_end_to_end() {
 echo "gh $*" >> "$AP_LOG"
 case "$1 $2" in
   "api graphql") cat "$AP_FIXTURES/snapshot.json"; exit 0 ;;
-  "issue list") cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
+  "issue list") case "$*" in *"--state closed"*) echo '[]'; exit 0 ;; esac; cat "$AP_FIXTURES/issue_list.json"; exit 0 ;;
   # `--state open` and `--state all` are two different questions, and the
   # whole PR-opening guard turns on telling them apart.
   "pr list")
