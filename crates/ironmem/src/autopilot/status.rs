@@ -158,10 +158,21 @@ impl RepoName {
     /// that comparison also matches some names of other repos, which is the
     /// safe direction: the read fails instead of reporting "not onboarded".
     fn may_be_stored_as(&self, row: &BrokenGateConfig) -> bool {
-        row.repo()
-            .is_some_and(|held| self.identity().matches_stored(held))
-            || (row.repo().and_then(RepoIdentity::of_stored).is_none()
-                && slugs_may_match(&repo_slug(&self.0), row.slug()))
+        let asked = self.identity();
+        if let Some(held) = row.repo() {
+            if asked.matches_stored(held) {
+                return true;
+            }
+            if RepoIdentity::of_stored(held).is_some() {
+                return false;
+            }
+        }
+        // A key with no dash cannot encode an owner or host. Compare the
+        // complete bare name, so Repo.git cannot match owner/my-repo.
+        if !row.slug().contains('-') {
+            return asked.matches_stored(row.slug());
+        }
+        slugs_may_match(&repo_slug(&self.0), row.slug())
     }
 }
 
@@ -4006,6 +4017,19 @@ mod tests {
             for part in ["approved_at", "onboard", "approve", "owner/repo"] {
                 assert!(err.to_string().contains(part), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn corrupt_bare_key_matches_the_entire_repository_basename() {
+        for key in ["Repo.Git", "Repo"] {
+            let (_dir, path) = db_with_raw_config(key, "{");
+            for name in ["owner/my-repo", "github.com/owner/my-repo"] {
+                let read = read_gate_config_status(&path, &repo(name)).unwrap();
+                assert!(read.config.is_none());
+            }
+            let err = read_gate_config_status(&path, &repo("owner/repo")).unwrap_err();
+            assert!(err.to_string().contains("investigate and repair"), "{err}");
         }
     }
 
