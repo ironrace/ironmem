@@ -1608,7 +1608,9 @@ it without waiting for a reviewer finding or spending another IC attempt.
    fetch the PR base, merge it into the issue branch, resolve conflicts,
    commit and push. Leave the worktree clean. The new head is still unverified.
 2. Inspect the pushed changes and build scripts. **Only run this on trusted
-   code.** Gate commands execute as you, with your environment and credentials.
+   code.** Gate commands execute as you and can access your credentials.
+   The runner strips Git overrides, shell startup files, exported shell
+   functions and inherited Bash options such as `noexec`.
    Use the original checkout for `--path` and the same database and worktree
    root as `lead` or `run`. For example, for issue 415 in `owner/repo`:
 

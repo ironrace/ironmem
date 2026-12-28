@@ -1,5 +1,6 @@
 //! Operator-only recovery after a human updates an issue PR. No dispatch,
 //! GitHub write, review decision or merge authority lives here.
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -117,17 +118,31 @@ pub fn regate(
     Ok(head.head_ref_oid)
 }
 
+// Copy a filtered snapshot rather than enabling bash -p, which would
+// preserve elevated credentials. Strip exported functions for nested
+// shells too, including the old name=() { ... } representation.
+fn gate_shell(env: impl IntoIterator<Item = (OsString, OsString)>) -> Command {
+    let mut cmd = Command::new("/bin/bash");
+    cmd.env_clear().envs(env.into_iter().filter(|(key, value)| {
+        let name = key.to_string_lossy();
+        !matches!(name.as_ref(), "SHELLOPTS" | "BASHOPTS" | "BASH_ENV" | "ENV")
+            && !name.starts_with("BASH_FUNC_")
+            && !value.as_encoded_bytes().starts_with(b"() {")
+    }));
+    crate::git_env::scrub_git_environment(&mut cmd);
+    cmd.args(["-eo", "pipefail", "-c"]);
+    cmd
+}
+
 fn run_command(
     path: &Path,
     script: &str,
     index: usize,
     limit: Duration,
 ) -> Result<(), MemoryError> {
-    let mut cmd = Command::new("/bin/bash");
-    crate::git_env::scrub_git_environment(&mut cmd);
+    let mut cmd = gate_shell(std::env::vars_os());
     cmd.current_dir(path)
-        .args(["-eo", "pipefail", "-c", script])
-        .env_remove("BASH_ENV")
+        .arg(script)
         .stdin(Stdio::null())
         .stdout(Stdio::from(std::io::stderr()));
     #[cfg(unix)]
@@ -160,6 +175,24 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regate_cannot_inherit_a_noop_shell_or_overridden_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = dir.path().join("startup");
+        std::fs::write(&startup, "exit 0").unwrap();
+        let status = gate_shell([
+            ("SHELLOPTS".into(), "noexec".into()),
+            ("BASHOPTS".into(), "extglob".into()),
+            ("BASH_ENV".into(), startup.clone().into_os_string()),
+            ("ENV".into(), startup.into_os_string()),
+            ("BASH_FUNC_false%%".into(), "() { true; }".into()),
+        ])
+        .arg("if false; then exit 0; fi; exit 7")
+        .status()
+        .unwrap();
+        assert_eq!(status.code(), Some(7));
+    }
 
     #[test]
     fn regate_timeout_and_pipeline_fail_closed() {
