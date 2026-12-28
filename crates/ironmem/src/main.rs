@@ -385,6 +385,23 @@ enum AutopilotCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Run approved commands on a trusted, human-updated issue worktree and record its green SHA.
+    Regate {
+        #[arg(long)]
+        db: Option<String>,
+        /// Repository (owner/repo)
+        repo: String,
+        /// GitHub issue number
+        issue: u64,
+        /// Trusted checkout the issue worktree was cut from
+        #[arg(long, default_value = ".")]
+        path: String,
+        /// Same worktree directory used by run or lead
+        #[arg(long)]
+        worktree_root: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Drive one issue end to end against its approved gate config (rung 4)
     Run {
         /// Path to the database
@@ -2296,6 +2313,39 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                             println!("  - {warning}");
                         }
                     }
+                }
+                Ok(())
+            }
+            AutopilotCmd::Regate {
+                db,
+                repo,
+                issue,
+                path,
+                worktree_root,
+                json,
+            } => {
+                ironmem::autopilot::status::RepoName::parse(&repo)?;
+                let issue = ironmem::autopilot::IssueRef::new(repo, issue);
+                let database = open_controller_db(db)?;
+                let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
+                let root = match worktree_root {
+                    Some(root) => std::path::PathBuf::from(root),
+                    None => default_worktree_root()?,
+                };
+                let sha = ironmem::autopilot::regate::regate(
+                    &database,
+                    &mut gh,
+                    &issue,
+                    std::path::Path::new(&path),
+                    &root,
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"issue":issue.canonical(), "green_commit_sha":sha})
+                    );
+                } else {
+                    println!("{} gate green at {sha}", issue.canonical());
                 }
                 Ok(())
             }
@@ -4960,6 +5010,26 @@ mod tests {
             "322",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn autopilot_regate_names_the_issue_and_checkout() {
+        let cli = Cli::try_parse_from([
+            "ironmem",
+            "autopilot",
+            "regate",
+            "org/repo",
+            "415",
+            "--path",
+            "/repo",
+            "--worktree-root",
+            "/trees",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Commands::Autopilot { cmd: AutopilotCmd::Regate {repo, issue:415, path, worktree_root:Some(root), json:true, ..} } if repo=="org/repo" && path=="/repo" && root=="/trees")
+        );
     }
 
     #[test]

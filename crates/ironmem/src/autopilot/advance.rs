@@ -2417,7 +2417,7 @@ mod tests {
 
     fn pr_list_json(number: u64, head_sha: &str) -> String {
         format!(
-            r#"[{{"number":{number},"headRefName":"{}","headRefOid":"{head_sha}","baseRefName":"main","isDraft":false,"url":"u"}}]"#,
+            r#"[{{"number":{number},"headRefName":"{}","headRefOid":"{head_sha}","baseRefName":"main","isCrossRepository":false,"isDraft":false,"url":"u"}}]"#,
             worktree::branch_name(&issue())
         )
     }
@@ -3488,6 +3488,108 @@ mod tests {
             }
             other => panic!("expected two reviews, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn regate_human_head_only_after_approved_commands_pass() {
+        use crate::autopilot::{regate, test_git};
+
+        let db = Database::open_in_memory().unwrap();
+        let (repo, roots) = checkout_with_worktree();
+        let path = worktree::worktree_path(roots.path(), &issue());
+        let old = worktree::resolve_commit(&path, "HEAD").unwrap();
+        record_success(&db, &issue(), Some(&old));
+        std::fs::write(path.join("README.md"), "resolved\n").unwrap();
+        test_git::output(&path, &["commit", "-am", "human resolution"]);
+        let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+        assert_ne!(old, head);
+        let pr = pr_list_json(322, &head);
+        let check = |expected| {
+            let (candidates, _) = plan_advance(
+                &db,
+                &backlog(vec![listing(283, &["agent:ready"])]),
+                &config(roots.path(), repo.path()),
+            )
+            .unwrap();
+            let step = next_step(
+                &db,
+                &candidates[0],
+                &found(322, &head),
+                roots.path(),
+                DEFAULT_ATTEMPT_CAP,
+            )
+            .unwrap();
+            assert!(
+                matches!(step, AdvanceStep::Review { gate_green, .. } if gate_green == expected)
+            );
+        };
+        let run = |last: &str| {
+            let mut gh = ScriptedGh::new(vec![ok(&pr), ok(last)]);
+            regate::regate(&db, &mut gh, &issue(), repo.path(), roots.path())
+        };
+        let approve = |commands| {
+            gate_config::propose_gate_config(&db, REPO, commands, vec![]).unwrap();
+            gate_config::approve_gate_config(&db, REPO).unwrap();
+        };
+        assert!(run(&pr).is_err());
+        gate_config::propose_gate_config(&db, REPO, vec!["true".into()], vec![]).unwrap();
+        assert!(run(&pr).is_err());
+        approve(vec!["true".into(), "exit 7".into()]);
+        check(false);
+        assert!(run(&pr).is_err());
+        check(false);
+        approve(vec!["grep -qx resolved README.md".into()]);
+        assert!(run(&pr_list_json(322, MOVED)).is_err());
+        assert!(run(&pr_list_json(323, &head)).is_err());
+        assert!(run(&pr.replace("main", "release")).is_err());
+        check(false);
+        assert_eq!(run(&pr).unwrap(), head);
+        check(true);
+        assert_eq!(
+            lineage::get_issue_status(&db, &issue())
+                .unwrap()
+                .unwrap()
+                .cumulative_attempt_n,
+            1
+        );
+    }
+
+    #[test]
+    fn regate_rejects_wrong_or_mutated_checkout_and_busy_issue() {
+        use crate::autopilot::{issue_lock, regate};
+        let db = Database::open_in_memory().unwrap();
+        let (repo, roots) = checkout_with_worktree();
+        let path = worktree::worktree_path(roots.path(), &issue());
+        let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+        let pr = pr_list_json(322, &head);
+        let run = |repo: &std::path::Path| {
+            let mut gh = ScriptedGh::new(vec![ok(&pr), ok(&pr)]);
+            regate::regate(&db, &mut gh, &issue(), repo, roots.path())
+        };
+        gate_config::propose_gate_config(&db, REPO, vec!["echo dirty > generated".into()], vec![])
+            .unwrap();
+        gate_config::approve_gate_config(&db, REPO).unwrap();
+        assert!(run(repo.path()).is_err());
+        record_success(&db, &issue(), Some(GREEN));
+        let lock = issue_lock::lock_for_run(repo.path(), &issue()).unwrap();
+        assert!(run(repo.path()).is_err());
+        drop(lock);
+        let (other, _other_root) = checkout_with_worktree();
+        assert!(run(other.path()).is_err());
+        std::fs::write(path.join("untracked"), "text").unwrap();
+        assert!(run(repo.path()).is_err());
+        assert!(!path.join("generated").exists());
+        std::fs::remove_file(path.join("untracked")).unwrap();
+        assert!(run(repo.path()).is_err());
+        assert!(path.join("generated").exists());
+        assert_eq!(
+            lineage::get_issue_status(&db, &issue())
+                .unwrap()
+                .unwrap()
+                .best_commit_sha
+                .as_deref(),
+            Some(GREEN)
+        );
     }
 
     #[test]

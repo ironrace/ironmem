@@ -1361,6 +1361,15 @@ pub fn pr_list_head_all_states_argv(repo: &str, head_branch: &str) -> Vec<String
 /// The shape both listings share, so `--limit` and the field set cannot drift
 /// between the two reads that are compared against each other.
 fn pr_list_head_argv_in_state(repo: &str, head_branch: &str, state: &str) -> Vec<String> {
+    pr_list_fields(repo, head_branch, state, PR_LIST_HEAD_FIELDS)
+}
+
+pub(super) fn pr_list_fields(
+    repo: &str,
+    head_branch: &str,
+    state: &str,
+    fields: &str,
+) -> Vec<String> {
     vec![
         "pr".into(),
         "list".into(),
@@ -1371,7 +1380,7 @@ fn pr_list_head_argv_in_state(repo: &str, head_branch: &str, state: &str) -> Vec
         "--state".into(),
         state.into(),
         "--json".into(),
-        PR_LIST_HEAD_FIELDS.into(),
+        fields.into(),
         "--limit".into(),
         "100".into(),
     ]
