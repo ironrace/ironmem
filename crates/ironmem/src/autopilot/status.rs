@@ -158,10 +158,10 @@ impl RepoName {
     /// that comparison also matches some names of other repos, which is the
     /// safe direction: the read fails instead of reporting "not onboarded".
     fn may_be_stored_as(&self, row: &BrokenGateConfig) -> bool {
-        match row.repo().and_then(RepoIdentity::of_stored) {
-            Some(identity) => self.identity().may_be(&identity),
-            None => slugs_may_match(&repo_slug(&self.0), row.slug()),
-        }
+        row.repo()
+            .is_some_and(|held| self.identity().matches_stored(held))
+            || (row.repo().and_then(RepoIdentity::of_stored).is_none()
+                && slugs_may_match(&repo_slug(&self.0), row.slug()))
     }
 }
 
@@ -207,6 +207,15 @@ impl RepoIdentity {
         let owner = segments.next()?.to_ascii_lowercase();
         let host = segments.next().map(str::to_ascii_lowercase);
         (!owner.is_empty() && !name.is_empty()).then_some(Self { host, owner, name })
+    }
+
+    /// Legacy bare names and remote suffixes can suggest an existing
+    /// record but never authorize dispatch for a canonical repository.
+    fn matches_stored(&self, held: &str) -> bool {
+        let lower = held.to_ascii_lowercase();
+        let canonical = lower.strip_suffix(".git").unwrap_or(&lower);
+        canonical == self.name
+            || Self::of_stored(canonical).is_some_and(|other| self.may_be(&other))
     }
 
     /// Whether two names could name the same repository: the same owner and
@@ -1235,14 +1244,7 @@ fn refuse_another_spelling(
                 repo: name,
                 storage_key,
             } => {
-                // Legacy bare names lack an owner, so they can only
-                // suggest a possible match, never confer an approval.
-                let lower = name.to_ascii_lowercase();
-                let canonical = lower.strip_suffix(".git").unwrap_or(&lower);
-                let may_be_the_repo = name != repo.as_str()
-                    && (canonical == asked.name
-                        || RepoIdentity::of_stored(canonical)
-                            .is_some_and(|stored| asked.may_be(&stored)));
+                let may_be_the_repo = name != repo.as_str() && asked.matches_stored(&name);
                 if !may_be_the_repo {
                     return;
                 }
@@ -4010,6 +4012,21 @@ mod tests {
                 assert!(err.to_string().contains(part), "{err}");
             }
         }
+    }
+
+    #[test]
+    fn broken_approval_under_a_legacy_name_is_a_failed_read() {
+        let held = "owner/repo.git";
+        let row = serde_json::json!({"repo":held,"state":"approved","approved_at":null,
+            "proposed_at":"2026-01-01T00:00:00Z","gate_commands":["cargo test"]});
+        let (_dir, path) = db_with_raw_config(held, &row.to_string());
+        let error = read_gate_config_status(&path, &repo("owner/repo"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("approved_at") && error.contains("investigate and repair"),
+            "{error}"
+        );
     }
 
     #[test]

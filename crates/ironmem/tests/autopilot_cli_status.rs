@@ -397,6 +397,89 @@ fn no_gate(repo: &str) -> String {
 }
 
 #[test]
+fn refuse_inconsistent_approval_on_dispatch_and_status() {
+    for (state, approved_at) in [
+        ("approved", Value::Null),
+        ("pending", json!("2026-01-01T00:00:00Z")),
+    ] {
+        let fixture = Fixture::new();
+        fixture.propose(REPO, &["cargo test"]);
+        let mut config = serde_json::to_value(fixture.stored(REPO)).unwrap();
+        config["state"] = json!(state);
+        config["approved_at"] = approved_at;
+        overwrite_the_gate_config(&fixture.db_path(), &config.to_string());
+        let error = gate_config::is_gate_config_approved(&fixture.writable_db(), REPO)
+            .unwrap_err()
+            .to_string();
+        for needle in [REPO, "approved_at", "onboard", "approve"] {
+            assert!(error.contains(needle), "{error}");
+        }
+        assert_unreadable(
+            &fixture,
+            &fixture.status(ALL_LABELS, None),
+            &[REPO, "approved_at", "onboard", "approve"],
+        );
+        fixture.propose(REPO, &["cargo test"]);
+        fixture.approve(REPO);
+        assert!(gate_config::is_gate_config_approved(&fixture.writable_db(), REPO).unwrap());
+    }
+}
+
+#[test]
+fn reject_invalid_repo_before_writing_configuration() {
+    for name in ["owner/repo.git", "bare"] {
+        let fixture = Fixture::new();
+        let expected = fixture.bare(&[name]).output().unwrap();
+        assert_eq!(expected.status.code(), Some(1));
+        for action in ["onboard", "approve"] {
+            let output = ironmem()
+                .args(["autopilot", action, name, "--db"])
+                .arg(fixture.db_path())
+                .current_dir(fixture.root())
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(output.stderr, expected.stderr);
+            assert!(!fixture.db_path().exists());
+        }
+    }
+}
+
+#[test]
+fn read_only_open_preserves_unreachable_and_existing_file_errors() {
+    use ironmem::error::MemoryError;
+    let f = Fixture::new();
+    let path = f.db_path();
+    assert!(matches!(
+        Database::open_read_only(&path),
+        Err(MemoryError::NotFound(_))
+    ));
+    assert!(matches!(
+        Database::open_read_only(f.root()),
+        Err(MemoryError::Db(_))
+    ));
+    drop(f.writable_db());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        eprintln!("skipped: root can open mode 000 files and directories");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        return;
+    }
+    let result = Database::open_read_only(&path);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        matches!(result, Err(MemoryError::Db(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen))
+    );
+    let permissions = std::fs::metadata(f.root()).unwrap().permissions();
+    std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0)).unwrap();
+    let result = Database::open_read_only(&path);
+    std::fs::set_permissions(f.root(), permissions).unwrap();
+    assert!(
+        matches!(result, Err(MemoryError::Io(e)) if e.kind()==std::io::ErrorKind::PermissionDenied)
+    );
+}
+
+#[test]
 fn an_approved_repo_with_every_label_reports_the_pinned_json() {
     let fixture = Fixture::new();
     fixture.propose(
@@ -2545,88 +2628,5 @@ fn element_kinds_tells_a_list_of_strings_from_a_list_of_anything_else() {
             (".mixed".to_string(), BTreeSet::from(["object", "string"])),
             (".inner.objects".to_string(), BTreeSet::from(["object"])),
         ])
-    );
-}
-
-#[test]
-fn refuse_inconsistent_approval_on_dispatch_and_status() {
-    for (state, approved_at) in [
-        ("approved", Value::Null),
-        ("pending", json!("2026-01-01T00:00:00Z")),
-    ] {
-        let fixture = Fixture::new();
-        fixture.propose(REPO, &["cargo test"]);
-        let mut config = serde_json::to_value(fixture.stored(REPO)).unwrap();
-        config["state"] = json!(state);
-        config["approved_at"] = approved_at;
-        overwrite_the_gate_config(&fixture.db_path(), &config.to_string());
-        let error = gate_config::is_gate_config_approved(&fixture.writable_db(), REPO)
-            .unwrap_err()
-            .to_string();
-        for needle in [REPO, "approved_at", "onboard", "approve"] {
-            assert!(error.contains(needle), "{error}");
-        }
-        assert_unreadable(
-            &fixture,
-            &fixture.status(ALL_LABELS, None),
-            &[REPO, "approved_at", "onboard", "approve"],
-        );
-        fixture.propose(REPO, &["cargo test"]);
-        fixture.approve(REPO);
-        assert!(gate_config::is_gate_config_approved(&fixture.writable_db(), REPO).unwrap());
-    }
-}
-
-#[test]
-fn reject_invalid_repo_before_writing_configuration() {
-    for name in ["owner/repo.git", "bare"] {
-        let fixture = Fixture::new();
-        let expected = fixture.bare(&[name]).output().unwrap();
-        assert_eq!(expected.status.code(), Some(1));
-        for action in ["onboard", "approve"] {
-            let output = ironmem()
-                .args(["autopilot", action, name, "--db"])
-                .arg(fixture.db_path())
-                .current_dir(fixture.root())
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(1));
-            assert_eq!(output.stderr, expected.stderr);
-            assert!(!fixture.db_path().exists());
-        }
-    }
-}
-
-#[test]
-fn read_only_open_preserves_unreachable_and_existing_file_errors() {
-    use ironmem::error::MemoryError;
-    let f = Fixture::new();
-    let path = f.db_path();
-    assert!(matches!(
-        Database::open_read_only(&path),
-        Err(MemoryError::NotFound(_))
-    ));
-    assert!(matches!(
-        Database::open_read_only(f.root()),
-        Err(MemoryError::Db(_))
-    ));
-    drop(f.writable_db());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
-    if std::fs::File::open(&path).is_ok() {
-        eprintln!("skipped: root can open mode 000 files and directories");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        return;
-    }
-    let result = Database::open_read_only(&path);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(
-        matches!(result, Err(MemoryError::Db(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen))
-    );
-    let permissions = std::fs::metadata(f.root()).unwrap().permissions();
-    std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0)).unwrap();
-    let result = Database::open_read_only(&path);
-    std::fs::set_permissions(f.root(), permissions).unwrap();
-    assert!(
-        matches!(result, Err(MemoryError::Io(e)) if e.kind()==std::io::ErrorKind::PermissionDenied)
     );
 }

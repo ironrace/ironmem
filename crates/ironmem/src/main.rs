@@ -1787,7 +1787,6 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     RepoName::parse(name)?;
                 }
             }
-            AutopilotCmd::Reconcile { .. } | AutopilotCmd::Status { .. } => {}
             AutopilotCmd::Onboard { repo, .. }
             | AutopilotCmd::Approve { repo, .. }
             | AutopilotCmd::Run { repo, .. }
@@ -1804,6 +1803,9 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
             | AutopilotCmd::Timeout { repo, .. } => {
                 RepoName::parse(repo)?;
             }
+            // Commands without repository arguments and commands that
+            // already consume a parsed RepoName handle their own inputs.
+            _ => {}
         }
     }
     match cli.command {

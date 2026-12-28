@@ -950,7 +950,7 @@ mod tests {
         // And on the deserialization path, which a hand-edited row reaches
         // without going through the setter at all.
         let raw = r#"{"repo":"ironrace/ironmem","state":"approved","gate_commands":["cargo test"],
-            "manifest_warnings":[],"proposed_at":"2026-09-01T00:00:00Z","approved_at":null,
+            "manifest_warnings":[],"proposed_at":"2026-09-01T00:00:00Z","approved_at":"2026-09-01T00:00:01Z",
             "wall_clock_timeout_secs":0}"#;
         assert!(serde_json::from_str::<GateConfig>(raw).is_err());
     }
