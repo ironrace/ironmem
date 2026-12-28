@@ -952,7 +952,18 @@ fn evaluate(
         request.delete_branch,
         &head_sha,
     );
-    let out = gh_runner.run(&argv)?;
+    // A spawn failure rules out a write. Once gh started, a timeout,
+    // wait error or incomplete pipe can hide a successful merge.
+    let out = match gh_runner.run(&argv) {
+        Ok(output) => output,
+        Err(err @ MemoryError::NotFound(_)) => return Err(err),
+        Err(err) => gh::GhOutput {
+            success: false,
+            code: None,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    };
     if !out.success {
         // A non-zero exit is not proof that no merge happened. `gh pr merge`
         // performs the merge and *then* deletes the head branch, so a
@@ -3603,6 +3614,25 @@ mod tests {
             exec.outcome
         );
         assert!(exec.commented);
+    }
+
+    #[test]
+    fn a_timed_out_merge_is_reconciled_against_github() {
+        let database = db();
+        store_review(&database, 7, Some(HEAD), pass_outcome());
+        let mut runner = ScriptedGh::new(vec![
+            Ok(pr_view_ok("OPEN", HEAD)),
+            Ok(unprotected()),
+            Ok(no_rules()),
+            Err(MemoryError::Validation("gh timed out after 60s".into())),
+            Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
+            Ok(GhOutput::ok("")),
+        ]);
+        let exec = execute_merge(&database, &mut runner, &request(false)).unwrap();
+        assert!(exec.outcome.merged());
+        assert!(!exec.commented);
+        assert_eq!(exec.label_plan.unwrap().remove, vec!["agent:ready"]);
     }
 
     #[test]
