@@ -26,6 +26,21 @@ request the IC's push never does on its own, reviews the diff with a
 fresh-context reviewer, and applies the merge decision that review
 produces — merge, or hold the PR for a human.
 
+## GitHub CLI timeouts
+
+Autopilot gives each `GhCli` invocation 60 seconds, including output collection.
+On timeout it kills the child and, on Unix, its process group. Check GitHub
+before retrying a write because the server may already have accepted it.
+On Unix, interrupting a CLI write with Ctrl-C, SIGTERM or SIGHUP also stops
+the process group. This cannot undo a request that already reached GitHub.
+A protection lookup timeout is an unreadable policy and can trigger a merge
+hold. If the initial PR state or the issue labels needed for a hold cannot be
+read, the pass fails before making claims about the PR or changing labels.
+
+A timed-out label read leaves a successful gate read intact. `status --json`
+exits 0 with `labels.read` set to `failed` and the timeout in `labels.error`.
+There is no `--no-labels` flag. The full report stays available with a bounded wait.
+
 ## The two-command loop
 
 Run these two commands, in this order:

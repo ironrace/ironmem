@@ -952,7 +952,18 @@ fn evaluate(
         request.delete_branch,
         &head_sha,
     );
-    let out = gh_runner.run(&argv)?;
+    // A spawn failure rules out a write. Once gh started, a timeout,
+    // wait error or incomplete pipe can hide a successful merge.
+    let out = match gh_runner.run(&argv) {
+        Ok(output) => output,
+        Err(err @ MemoryError::NotFound(_)) => return Err(err),
+        Err(err) => gh::GhOutput {
+            success: false,
+            code: None,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    };
     if !out.success {
         // A non-zero exit is not proof that no merge happened. `gh pr merge`
         // performs the merge and *then* deletes the head branch, so a
@@ -3573,6 +3584,48 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_at_either_protection_endpoint_records_and_reports_the_hold() {
+        let timeout = || Err(MemoryError::Validation("gh timed out".into()));
+        for (classic, rules) in [(timeout(), Ok(no_rules())), (Ok(unprotected()), timeout())] {
+            let database = db();
+            store_review(&database, 7, Some(HEAD), pass_outcome());
+            let mut gh = ScriptedGh::new(vec![
+                Ok(pr_view_ok("OPEN", HEAD)),
+                classic,
+                rules,
+                Ok(GhOutput::ok(r#"{"labels":[]}"#)),
+                Ok(GhOutput::ok("")),
+                Ok(label_created()),
+                Ok(GhOutput::ok("")),
+            ]);
+            let exec = execute_merge(&database, &mut gh, &request(false)).unwrap();
+            assert!(matches!(exec.outcome.hold(),
+                Some(MergeHold::ProtectionUnknown { detail }) if detail.contains("timed out")));
+            assert!(exec.commented);
+            assert!(exec.record_appended);
+            assert!(gh.seen.iter().any(|args| args
+                .windows(2)
+                .any(|w| w == ["--add-label", "agent:blocked"])));
+            assert!(!gh.seen.iter().any(|args| args[..2] == ["pr", "merge"]));
+        }
+    }
+
+    #[test]
+    fn a_timeout_before_pr_or_label_state_is_known_cannot_guess_a_disposition() {
+        let timeout = || Err(MemoryError::Validation("gh timed out".into()));
+        for responses in [
+            vec![timeout()],
+            vec![Ok(pr_view_ok("OPEN", HEAD)), timeout()],
+        ] {
+            let database = db();
+            let mut gh = ScriptedGh::new(responses);
+            let error = execute_merge(&database, &mut gh, &request(false)).unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+            assert!(gh.seen.iter().all(|args| args[1] == "view"));
+        }
+    }
+
+    #[test]
     fn a_refused_merge_command_becomes_a_hold_not_an_error() {
         // GitHub refusing is information for a human, not a crash: an `Err`
         // here would skip the label and the comment the spec requires.
@@ -3603,6 +3656,25 @@ mod tests {
             exec.outcome
         );
         assert!(exec.commented);
+    }
+
+    #[test]
+    fn a_timed_out_merge_is_reconciled_against_github() {
+        let database = db();
+        store_review(&database, 7, Some(HEAD), pass_outcome());
+        let mut runner = ScriptedGh::new(vec![
+            Ok(pr_view_ok("OPEN", HEAD)),
+            Ok(unprotected()),
+            Ok(no_rules()),
+            Err(MemoryError::Validation("gh timed out after 60s".into())),
+            Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
+            Ok(GhOutput::ok("")),
+        ]);
+        let exec = execute_merge(&database, &mut runner, &request(false)).unwrap();
+        assert!(exec.outcome.merged());
+        assert!(!exec.commented);
+        assert_eq!(exec.label_plan.unwrap().remove, vec!["agent:ready"]);
     }
 
     #[test]

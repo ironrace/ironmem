@@ -980,9 +980,10 @@ struct StartedIn<'a, G> {
 
 impl<G: GhRunner> GhRunner for StartedIn<'_, G> {
     fn run(&mut self, args: &[String]) -> Result<GhOutput, MemoryError> {
-        // An `Err` from a runner is a `gh` that did not start; one that ran
-        // and failed is an `Ok` (see [`GhRunner::run`]).
         self.gh.run(args).map_err(|err| {
+            if !matches!(err, MemoryError::NotFound(_)) {
+                return err;
+            }
             // Resolving `.` inside a directory needs the permission to
             // enter it, which is what starting a process there needs.
             match std::fs::metadata(self.path.join(".")) {

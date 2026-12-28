@@ -1,3 +1,10 @@
+#[cfg(unix)]
+mod cli_gh;
+#[cfg(unix)]
+use crate::cli_gh::CliGh;
+#[cfg(not(unix))]
+use ironmem::autopilot::gh::GhCli as CliGh;
+
 use clap::{Parser, Subcommand};
 use std::process;
 
@@ -2498,8 +2505,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 settings.reviewer = parse_reviewer(&reviewer)?;
                 settings.model = model;
                 settings.validate()?;
-                let mut gh =
-                    ironmem::autopilot::gh::GhCli::resolve(std::path::PathBuf::from(&path))?;
+                let mut gh = CliGh::resolve(std::path::PathBuf::from(&path))?;
                 let review = ironmem::autopilot::coordinator::standalone(
                     &database,
                     &mut gh,
@@ -2557,7 +2563,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     })?;
                 let issue_ref = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_migrated_db(db)?;
-                let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
+                let mut gh = CliGh::resolve(&path)?;
                 settings.reviewer = parse_reviewer(&reviewer)?;
                 settings.model = model;
                 settings.validate()?;
@@ -2642,7 +2648,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
             } => {
                 let issue_ref = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_migrated_db(db)?;
-                let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
+                let mut gh = CliGh::resolve(&path)?;
                 let exec = ironmem::autopilot::stagnation::exhaust_issue(
                     &mut gh, &database, &issue_ref, dry_run,
                 )?;
@@ -2785,7 +2791,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 let labelled = if no_label {
                     None
                 } else {
-                    let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
+                    let mut gh = CliGh::resolve(&path)?;
                     let current = ironmem::autopilot::gh::issue_labels(&mut gh, &issue_ref)?;
                     if ironmem::autopilot::labels::eligibility(&current)
                         == ironmem::autopilot::labels::DispatchEligibility::Blocked
@@ -2849,7 +2855,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 Ok(())
             }
             AutopilotCmd::Labels { repo, path, json } => {
-                let mut gh = ironmem::autopilot::gh::GhCli::resolve(&path)?;
+                let mut gh = CliGh::resolve(&path)?;
                 let results = ironmem::autopilot::labels::ensure_labels(&mut gh, &repo)?;
                 if json {
                     let rows: Vec<serde_json::Value> = results
@@ -3140,7 +3146,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 config.validate()?;
 
                 let database = open_controller_db(db)?;
-                let mut gh_runner = ironmem::autopilot::gh::GhCli::resolve(
+                let mut gh_runner = CliGh::resolve(
                     config
                         .targets
                         .first()
@@ -3246,7 +3252,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 settings.validate()?;
 
                 let database = open_migrated_db(db)?;
-                let mut gh_runner = ironmem::autopilot::gh::GhCli::resolve(
+                let mut gh_runner = CliGh::resolve(
                     config
                         .targets
                         .first()
@@ -3295,8 +3301,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 config.validate()?;
 
                 let database = open_migrated_db(db)?;
-                let mut gh_runner =
-                    ironmem::autopilot::gh::GhCli::resolve(std::path::PathBuf::from(&path))?;
+                let mut gh_runner = CliGh::resolve(std::path::PathBuf::from(&path))?;
                 let mut registry = ironmem::autopilot::registry::HarnessProcessMonitor::default();
                 let snapshot =
                     ironmem::autopilot::registry::HarnessMonitor::snapshot(&mut registry);
@@ -3380,7 +3385,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 let advice = match kind.as_str() {
                     "risk" => {
                         let brief = ironmem::autopilot::gh::issue_brief(
-                            &mut ironmem::autopilot::gh::GhCli::resolve(repo_path.clone())?,
+                            &mut CliGh::resolve(repo_path.clone())?,
                             &issue_ref,
                         )?;
                         advise::advise_risk_class(
@@ -3413,7 +3418,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                             )?
                         } else {
                             let brief = ironmem::autopilot::gh::issue_brief(
-                                &mut ironmem::autopilot::gh::GhCli::resolve(repo_path.clone())?,
+                                &mut CliGh::resolve(repo_path.clone())?,
                                 &issue_ref,
                             )?;
                             advise::advise_human_question(
@@ -3465,8 +3470,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
             } => {
                 let issue_ref = ironmem::autopilot::IssueRef::new(repo, issue);
                 let database = open_migrated_db(db)?;
-                let mut gh_runner =
-                    ironmem::autopilot::gh::GhCli::resolve(std::path::PathBuf::from(&path))?;
+                let mut gh_runner = CliGh::resolve(std::path::PathBuf::from(&path))?;
                 let outcome = ironmem::autopilot::blocked::ask_human(
                     &database,
                     &mut gh_runner,
