@@ -1141,12 +1141,34 @@ the gate available to GOAL.
 
 | Label | Set by | Cleared by |
 |---|---|---|
-| `agent:ready` | A human opting an issue in; `lead` un-blocking an answered `agent:blocked` issue; `retry` forgiving an exhausted issue | Whenever **Autopilot** applies another `agent:*` label, which it always does as an exclusive transition (`plan_exclusive` adds the target and removes the other two). GitHub enforces nothing: labels added by hand coexist, and `agent:ready` alongside `agent:blocked` reads as **Blocked** (`blocked_beats_ready`) |
+| `agent:ready` | A human opting an issue in; `lead` un-blocking an answered `agent:blocked` issue; `retry` forgiving an exhausted issue | After a confirmed merge (see below) or whenever **Autopilot** applies another `agent:*` label, which it always does as an exclusive transition (`plan_exclusive` adds the target and removes the other two). GitHub enforces nothing: labels added by hand coexist, and `agent:ready` alongside `agent:blocked` reads as **Blocked** (`blocked_beats_ready`) |
 | `agent:blocked` | `ironmem autopilot ask`, when a human posts a question on an issue; also `advance` (and `ironmem autopilot merge`), when rung 6's merge decision holds a PR for a human (the review-round-limit hold is applied even without `--merge`; see *The review-round limit*) — **except** a PR held only for a missing approval, which keeps `agent:ready` (see *Branch protection* below). **`lead` never applies it** — it never calls `ask_human` | `lead`, on seeing a human comment newer than its own **question-marked** comment — flips back to `agent:ready` automatically. A merge hold posts no such marker and does **not** self-resume this way; see *Human recovery paths*. |
 | `agent:exhausted` | `lead`, on an issue at its attempt cap: one whose run this tick ended `AttemptCapExhausted`, or one `queue::plan_queue` deferred as `AttemptCapReached` (the deferral is how a close-out whose label write failed is retried, and how an issue stranded at its cap is reached). An issue with a recorded success is skipped: it can only be at its cap through `--remediate`, and `advance` holds that PR for a human with `agent:blocked` instead. The close-out re-reads the issue's labels and leaves it alone if a human has since moved it to `agent:blocked` or removed `agent:ready`, and re-checks the cap so a `retry` granted mid-tick is honoured. It posts the summary comment, then applies the label; idempotent, so a repeat tick posts no second comment (`a_repeat_tick_on_an_exhausted_issue_posts_no_second_summary`, #345). Also `ironmem autopilot exhaust`, typed by a human | Only `ironmem autopilot retry` — never self-resumes. Re-labeling `agent:ready` by hand leaves the cap in force, so the next `lead` tick closes the issue out again |
 
 An issue with none of these three labels is invisible to Autopilot: it is
 not dispatched until a human adds `agent:ready`.
+
+Both `lead` and `advance` request `gh issue list --label agent:ready --state open`.
+A closed issue cannot enter either queue through this listing. The normal
+merge path clears the agent labels when it merges or finds a merged PR.
+If a human merge closes the issue between passes, that path can miss it.
+
+For each approved repo, `advance --merge` also checks a separate batch of
+closed `agent:ready` issues, up to the same per-repo listing limit. It
+removes only `agent:ready` when exactly one closing PR belongs to that repo
+and GitHub confirms it merged from the issue’s Autopilot branch at the
+locally recorded successful commit. It requires the issue lock, no dispatch
+state and no open successor PR. It rechecks the closure and label before
+editing. This cleanup leaves comments, worktrees and other labels alone.
+Successful edits appear in `cleared_ready` in JSON output. Failures appear
+in `problems` and can be retried on a later pass. A dry run or a pass
+without `--merge` skips this cleanup.
+
+Each pass starts with the newest matching issues. If newer closed issues
+that fail the cleanup checks fill the listing limit (50 by default), older
+issues can remain out of reach on every pass. Add `--max-issues-per-repo 100`
+to `advance --merge`, or choose a larger value to reach the older issues.
+This also increases the open-issue listing limit.
 
 ### `risk:*` — the eight classes, in two groups
 

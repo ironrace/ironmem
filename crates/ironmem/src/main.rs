@@ -1253,6 +1253,9 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
     use ironmem::autopilot::worktree::WorktreeRemoval;
 
     println!("{}", advance_header(report));
+    for issue in &report.cleared_ready {
+        println!("  {issue} — removed agent:ready after confirmed merge");
+    }
 
     for step in &report.advanced {
         println!(
@@ -4048,6 +4051,7 @@ mod tests {
                 merge_enabled,
                 remediate_enabled,
                 advanced: Vec::new(),
+                cleared_ready: Vec::new(),
                 skipped: Vec::new(),
                 problems: Vec::new(),
             })

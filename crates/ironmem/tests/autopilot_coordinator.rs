@@ -54,7 +54,7 @@ case "$1 $2" in
   "issue edit") case "$*" in *"--add-label agent:blocked"*) touch "$FIX/blocked";; *"--remove-label agent:blocked"*)
     if [ -e "$FIX/fail-clear" ]; then rm "$FIX/fail-clear"; echo 'label clear failed' >&2; exit 1; fi
     rm -f "$FIX/blocked";; esac;;
-  "issue list") if [ -e "$FIX/blocked" ] || [ -e "$FIX/closed" ]; then echo '[]'; exit 0; fi; echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
+  "issue list") case "$*" in *"--state closed"*) echo '[]'; exit 0 ;; esac; if [ -e "$FIX/blocked" ] || [ -e "$FIX/closed" ]; then echo '[]'; exit 0; fi; echo '[{"number":17,"title":"edit","body":"text","labels":[{"name":"agent:ready"},{"name":"risk:documentation"}],"updatedAt":"2026-09-03T00:00:00Z"}]';;
   "pr list") case "$*" in *"--state all"*) echo "[$(cat "$FIX/view")]" ;; *) cat "$FIX/pr";; esac;;
   "pr view") cat "$FIX/view";;
   "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
