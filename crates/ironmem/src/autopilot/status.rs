@@ -167,9 +167,11 @@ impl RepoName {
 
 /// Whether two storage-key slugs could belong to one repository: the same
 /// slug in any letter case, or one that is the other with a host in front
-/// (`host-owner-name` ends in `-owner-name`).
+/// (`host-owner-name` ends in `-owner-name`). A legacy stored key may
+/// also include the now-refused Git remote suffix.
 fn slugs_may_match(one: &str, other: &str) -> bool {
     let (one, other) = (one.to_ascii_lowercase(), other.to_ascii_lowercase());
+    let other = other.strip_suffix(".git").unwrap_or(&other);
     one == other || one.ends_with(&format!("-{other}")) || other.ends_with(&format!("-{one}"))
 }
 
@@ -727,7 +729,7 @@ fn broken_under_another_name(asked: &RepoName, db: &DbPath, rows: &[BrokenGateCo
             ),
             // A mismatched or unusable held name prevents onboarding the
             // original name too. Do not suggest a command that will refuse.
-            None if row.repo().is_some() => format!(
+            None if row.repo().is_some() || row.slug().to_ascii_lowercase().ends_with(".git") || !row.slug().contains('-') => format!(
                 "investigate and repair the config under '{}' before onboarding; its held \
                  `repo` cannot identify a usable owner for that key",
                 row.storage_key()
@@ -4000,6 +4002,21 @@ mod tests {
             for part in ["approved_at", "onboard", "approve", "owner/repo"] {
                 assert!(err.to_string().contains(part), "{err}");
             }
+        }
+    }
+
+    #[test]
+    fn corrupt_legacy_key_without_a_repo_requires_manual_repair() {
+        for key in ["owner/repo.Git", "github.com/Owner/Repo.git", "Repo"] {
+            let (_dir, path) = db_with_raw_config(key, "{");
+            let message = read_gate_config_status(&path, &repo("owner/repo"))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("investigate and repair"), "{message}");
+            assert!(
+                !message.contains("with the name it was onboarded under"),
+                "{message}"
+            );
         }
     }
 
