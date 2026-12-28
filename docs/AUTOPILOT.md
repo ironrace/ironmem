@@ -33,7 +33,7 @@ On timeout it kills the child and, on Unix, its process group. Check GitHub
 before retrying a write because the server may already have accepted it.
 A timed-out label read leaves a successful gate read intact. `status --json`
 exits 0 with `labels.read` set to `failed` and the timeout in `labels.error`.
-There is no `--no-labels` flag. The router needs both parts of the report.
+There is no `--no-labels` flag. The full report stays available with a bounded wait.
 
 ## The two-command loop
 
