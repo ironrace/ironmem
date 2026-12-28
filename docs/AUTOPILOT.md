@@ -163,13 +163,41 @@ environment. Autopilot passes:
 It also sets `MUSE_NO_AUTO_UPDATE=1`, so the launcher cannot swap binaries
 between invocations.
 
-An empty model is rejected for every harness. A known cross-harness prefix
-is also rejected (Claude rejects `gpt-*` and `muse-*`, Codex rejects `claude-*`
-and `muse-*`, Muse rejects `claude-*` and `gpt-*`), but Autopilot
-does not impose a model allowlist: provider aliases such as a Claude `opus`
-alias remain valid. A Codex or Muse implementation never resolves or launches
-`claude`; `lead` also does not resolve the Claude advisor unless `--advisor`
-is enabled.
+Antigravity CLI (`agy`) requires an explicit Gemini slug from `agy models`
+and an authenticated local installation. For example, if that model is listed:
+
+```
+ironmem autopilot run owner/repo 364 --title "..." --implementer agy --model gemini-4-neon-low
+ironmem autopilot lead --repo owner/repo=/path --implementer agy --model gemini-4-neon-low
+```
+
+Only use trusted repositories and issue content. Agy runs as the operator.
+`--dangerously-skip-permissions` automatically approves tool requests with
+access to local credentials and configured tools. Autopilot still requires
+an approved repository gate, and PR approval rules still apply. Use an
+external sandbox for confinement. `--no-server` keeps
+the language server local to the supervised invocation. Autopilot sends one
+private JSONL user message on stdin with slash expansion disabled. The
+[headless protocol](https://antigravity.google/docs/cli/headless/) uses
+`--json-schema` for the same verdict schema and process marker as other
+supervised implementations.
+
+Autopilot verifies the requested model against `init.model` and resumes the
+verified `conversation_id` with `--conversation`, never the last active chat.
+As with Codex, a successful implementation clears the dispatch state. Review
+remediation starts a fresh conversation and resumes it on retries. Changing
+the model starts a new conversation after recovery. Only a single
+successful final `result.structured_output` with a matching conversation
+counts. A partial result (including `finished_reason: print_timeout`) can
+contain a valid verdict and report success. Autopilot treats it as an
+infrastructure failure. Agy's `num_turns` accumulates over the conversation,
+so the dispatch records one user turn per result. Agy has no hard turn cap,
+so omit `--max-turns` and treat `--n-turns` as prompt guidance.
+
+All harnesses reject empty models and known foreign prefixes. Only Agy
+accepts `gemini-*`. Other provider aliases such as Claude's `opus` remain
+valid. Supervised implementations do not launch Claude for implementation.
+Lead resolves the Claude advisor only when `--advisor` is enabled.
 
 The implementer choice is separate from `advance --reviewer muse|codex|claude|codex-github`.
 Local reviewers get a fresh invocation and review context, and their
@@ -180,22 +208,23 @@ accounting remains separate from implementation dispatch accounting:
 | Claude | Fresh Muse review; independent of the Claude implementation session | Fresh Codex review; independent of the Claude implementation session |
 | Codex | Fresh Muse review; the Codex implementation does not replace or suppress it | Fresh Codex review with separate context/session and review accounting; using the same harness does **not** by itself guarantee cross-model independence |
 | Muse | Fresh Muse review with separate context/session and review accounting; the same harness does **not** by itself guarantee cross-model independence | Fresh Codex review; independent of the Muse implementation session |
+| Agy | Fresh Muse review in a separate session | Fresh Codex review in a separate session |
 
 Different harnesses need not guarantee different underlying model families;
 that depends on their provider configuration. The enforced property is fresh,
 independent review context and accounting, not a claim about vendor model
 lineage.
 
-### Codex and Muse implementation bounds and accounting
+### Supervised implementation bounds and accounting
 
-Neither Codex nor Muse reports a price, so both are *unpriced* implementers.
-An *invocation* is one launch of the Codex or Muse process.
+Codex, Muse and Agy are *unpriced* implementers.
+An *invocation* is one launch of the Codex, Muse or Agy process.
 
 The native Codex argv was verified against `codex-cli 0.163.0`. It has no
 Autopilot-supplied session name or controller session ID, and it has no native
 `--max-budget-usd` or `--max-turns` flags, so Codex refuses `--max-turns` too
 (`--n-turns` still appears as prompt guidance). Muse has a native step cap but
-no budget flag. So with either harness:
+no budget flag. For all three supervised harnesses:
 
 - `--max-budget-usd` is an error. Autopilot does not pretend the shared
   `RunConfig` field becomes native enforcement. Instead, each invocation
@@ -207,7 +236,7 @@ no budget flag. So with either harness:
   fallback.
 - Each invocation reserves one unit of `--max-unpriced-dispatches-per-day`
   (default 5) before it launches, including an invocation that later exits
-  nonzero, times out, or produces malformed output. For Codex and Muse that
+  nonzero, times out, or produces malformed output. For supervised implementations that
   flag is the real daily dispatch cap. When it is reached the run stops as
   `UnpricedDispatchesExhausted`, paused rather than finished, before
   anything launches. The cap is checked and the unit reserved in one
@@ -223,7 +252,7 @@ no budget flag. So with either harness:
   leaves the winner's state as it is, and fails with "another run took over
   <issue>". It looks before reserving its unpriced unit, so it rarely spends
   one; only a takeover between that look and the claim does.
-- The ledger records no Codex or Muse dollars, so `--daily-budget-usd` does
+- The ledger records no Codex, Muse or Agy dollars, so `--daily-budget-usd` does
   not bound them by dollars. It can still stop one: if the day's other priced
   spend (priced reviews, `--advisor` calls, Claude IC runs) plus the $2.50
   ceiling exceeds `--daily-budget-usd`, the run pauses as
@@ -232,7 +261,7 @@ no budget flag. So with either harness:
   $2.50 is refused at startup, with a message that names it.
 
 Human output labels known spend and the unpriced dispatch count; JSON keeps
-each Codex or Muse dispatch's `total_cost_usd` as `null`, the run total as the
+each Codex, Muse or Agy dispatch's `total_cost_usd` as `null`, the run total as the
 known-dollar floor, and reports `unpriced_dispatches` separately. Unknown cost
 is never rendered as free.
 
@@ -304,20 +333,23 @@ is never rendered as free.
 Restart recovery and holds otherwise follow the section below; hold and reason
 messages name the harness or say "invocation".
 
-### Codex and Muse identity, restart recovery, and supervision limits
+### Supervised identity, restart recovery, and supervision limits
 
-Codex and Muse recover the same way, under each harness's own markers and
+Codex, Muse and Agy recover the same way, under each harness's own markers and
 records; where they differ, this section says so. Every `clear-dispatch`
-check here applies to both.
+check here applies to all three.
 
 Session identity differs by harness. Codex assigns its own thread ID, so a
 Codex session's identity comes only from the native JSONL
 `thread.started.thread_id`, and a resume uses that native UUID. Muse is
 handed the controller's UUID with `--session-id` (see Muse specifics), so a
 Muse session's identity is that UUID: only records on that session's stream
-(`stream.id`) count, and a resume passes the same UUID again. Persisted
-state also records its implementation harness; a state one harness wrote is
-never resumed by another.
+(`stream.id`) count, and a resume passes the same UUID again. Agy assigns
+a conversation UUID at `init`. Autopilot rejects a resume if its UUID differs
+from `--conversation`, even when every returned event agrees on that UUID.
+Recovery checks `init.model` against the original invocation's requested
+model in the supervisor exit record. Only the harness that owns the
+persisted state may resume it.
 
 Public `run` and `lead` revalidate that persisted owner and the invocation's
 liveness before provisioning or quarantining an issue worktree. Live or
@@ -345,8 +377,9 @@ finish or clear it, or release it with `clear-dispatch` (see *Human recovery
 paths*). The reverse is not covered: an ironmem from before Muse support cannot
 read a Muse dispatch state and skips it, so its queue does not count that slot
 and its `reconcile` reports the live Muse process as an orphan. Do not downgrade
-below this release while any Muse dispatch state exists; let it finish, or
-`clear-dispatch` it, first.
+below the version that supports each pending harness. For Agy, finish or
+safely clear pending dispatches with a version that understands its
+conversation identity and `--json-schema` marker before downgrading.
 
 Before spawn, Autopilot creates private schema, journal, final-message,
 stderr, exit, and process-identity artifacts under the repository's absolute
@@ -364,11 +397,11 @@ registry **and** the process table: `claude agents --json` never lists a
 running `claude -p` implementer, so a live Claude IC is also proved by a
 process naming it with `--name <ic>`, and it reads dead only when both
 sources read clean and neither names it. If `ps` is unavailable, Codex,
-Muse and Claude liveness all become unknown where the registry does not
+Muse, Agy and Claude liveness all become unknown where the registry does not
 already list the session; if the Claude registry source is unavailable,
 only Claude liveness does.
 
-The `codex` or `muse` binary is looked up on the absolute `PATH` entries only.
+The `codex`, `muse` or `agy` binary is looked up on the absolute `PATH` entries only.
 The harness runs in the issue worktree, so a relative entry such as `.` would
 find a file in the repository being worked on. The same holds for `claude`
 as the implementer and for the `codex` or `muse` reviewer, which runs in the
@@ -397,13 +430,13 @@ ironmem autopilot clear-dispatch owner/repo 364
 
 It refuses while a fresh process table shows anything that could be the
 issue's work: the invocation's marker, another Autopilot marker for the same
-issue, an ambiguous `codex exec` or `muse exec`, or the recorded root PID,
-process group, or a recorded descendant. Either counts as ambiguous only when
+issue, an ambiguous `codex exec`, `agy` or `muse exec`, or the recorded root PID,
+process group, or a recorded descendant. A command counts as ambiguous only when
 Autopilot cannot parse its options *and* one of its words is a `schema.json`
 path in Autopilot's invocation layout, which is the only shape an Autopilot
-marker takes; your own `codex exec` or `muse exec --output-schema` runs with
-other schema files never hold a dispatch. Once the supervisor has written its
-completion record, a recorded PID no longer counts: cleanup already proved
+marker takes. An unrelated schema path on `codex exec`, `muse exec` or
+`agy --json-schema` cannot by itself hold a dispatch. Once the supervisor
+has written its completion record, a recorded PID no longer counts: cleanup already proved
 that process gone, so the PID has been reused. The descendants alive at
 each `ps` sample (250 ms for the first minute, 1 second after that,
 and 2 seconds after five minutes) are recorded with their kernel birth, so
@@ -413,12 +446,12 @@ sample before the crash, or one that tool left running; that part of the
 confirmation is yours. A process-identity file that exists but cannot be
 read also refuses. It also refuses a finished invocation that is only
 waiting to be recorded (a Lead resuming the issue records it, as does
-`autopilot run <repo> <issue> --implementer <codex|muse> --model <model>
+`autopilot run <repo> <issue> --implementer <codex|muse|agy> --model <model>
 --title <title>`, with the harness that owns the state), unless lineage
 already holds that attempt, and it deletes nothing if the state changes while
 it checks. It deletes only the dispatch state; lineage, attempt counts, and
 the unpriced reservation stand, the artifacts stay on disk for inspection until retention pruning,
-and the next dispatch starts a fresh Codex thread or Muse session. A Claude
+and the next dispatch starts a fresh Codex thread, Agy conversation or Muse session. A Claude
 state clears only against a readable registry that does not list its
 session.
 
@@ -428,11 +461,11 @@ reached its attempt cap, once nothing of it is running and its last
 invocation is in lineage, so a crash between recording an outcome and
 clearing its state cannot hold a concurrency slot for ever.
 
-Direct native `codex` processes, and Muse's launcher (which `exec`s its
-versioned binary under the same PID), are the verified paths. Any other launcher
-wrapper is adopted conservatively after restart: a marker visible only on a
-different native child is not treated as proof that the recorded root is the
-invocation. The process tracker authenticates and cleans ordinary tool
+The tracker recognizes direct `codex` and `agy` processes and Muse's launcher
+(which `exec`s its versioned binary under the same PID). It also recognizes
+`sh` or `bash` running an `agy` script with the expected invocation arguments.
+For other wrappers, a marker visible only on a different native child cannot
+prove that the recorded root is the invocation after restart. The process tracker authenticates and cleans ordinary tool
 descendants, including observed `setsid` children (a tool is identified by
 its PID, parent and kernel birth, so changing its process group while it is
 being enrolled does not fail the invocation), but it is practical
@@ -587,6 +620,13 @@ Autopilot disagree about the socket.
 
 Verification records are intentionally separated:
 
+- On 2026-12-28, direct `agy` probes in a scratch repository verified the
+  stream format, model slug, schema path in `ps` and conversation resume with
+  `gemini-4-neon-low`. A timeout returned `SUCCESS` with a structured verdict
+  and `finished_reason: print_timeout`. The resumed turn completed successfully.
+  Public `run` and `lead` tests used a local stub. The probes did not exercise
+  a live Gemini implementation, tool cleanup or controller restart.
+
 - On 2026-10-22, native `codex-cli 0.163.0` new and resume **no-tools format
   probes** both exited 0, reused thread
   `01a16674-d173-7f53-b344-915194918f91`, and returned a valid `met` result.
@@ -723,9 +763,9 @@ model can quietly pass `-c commit.gpgsign=false`.
   Re-sign or drop them and push, or opt the branch out. If the identity cannot
   be read, every commit is the agent's. This relies on the implementer
   committing as you: two real Muse commits carried exactly the worktree's `git
-  var GIT_COMMITTER_IDENT` (measured 2026-10-27), and Codex, unmeasured,
-  inherits the same configuration. The stop names both identities, so a mismatch
-  shows. In a mixed range, where some flagged commits are the agent's and some a
+  var GIT_COMMITTER_IDENT` (measured 2026-10-27). Codex and Agy inherit the
+  same configuration, but their commit identities were not measured.
+  The stop names both identities, so a mismatch shows. In a mixed range, where some flagged commits are the agent's and some a
   collaborator's, the agent's failed attempt names all of them, the
   collaborator's included, since every one would ship unsigned.
 - **The repository's own signature programs never run.** `%G?` makes git run
@@ -755,7 +795,7 @@ full commit name, or one that is no longer an object `git log` can use), the
 attempt, so it costs the issue no attempt. An invalid policy or flag, a
 collaborator's commit, or a cut that is not a commit name would meet every later
 `met` too, so the run stops there with an error, before paying for another
-dispatch, and keeps a Codex or Muse invocation for recovery once it is fixed (do
+dispatch, and keeps a Codex, Muse or Agy invocation for recovery once it is fixed (do
 not `clear-dispatch` it). The error says what it keeps: Claude has no invocation
 to recover, and its session is resumed. Found at a run's start, before any
 dispatch, the same faults refuse the run. Any other such failure repeats through
@@ -1616,9 +1656,9 @@ typing the command.
   when it's off, refused, or fails.
 - The daily budget ceiling (`--daily-budget-usd`) tracks known-price IC
   dispatches and advisor calls in one shared dollar ledger — but **it does
-  not bound an unpriced reviewer, or a Codex or Muse implementer, by
-  dollars**. (A Codex or Muse dispatch can still pause when other priced
-  spend plus the $2.50 default ceiling exceeds it; see *Codex and Muse
+  not bound an unpriced reviewer, or a Codex, Muse or Agy implementer, by
+  dollars**. (A Codex, Muse or Agy dispatch can still pause when other priced
+  spend plus the $2.50 default ceiling exceeds it; see *Supervised
   implementation bounds and accounting*.) Muse and
   Codex reviewers report no `total_cost_usd`, so every reviewer invocation is
   banked as *unpriced* spend (`unpriced_review_count`) rather than added to
@@ -1701,16 +1741,16 @@ process group before the issue lock is released. After another push, run
   exclusivity runs the other way: `ask` moves an issue to `agent:blocked`,
   which clears `agent:exhausted`. Forgiving attempts and removing labels are
   separate acts, and only the first is what `retry` promises.
-- **A Codex or Muse hold** (a dispatch that restart recovery could not prove
+- **A Codex, Muse or Agy hold** (a dispatch that restart recovery could not prove
   finished) is released with `ironmem autopilot clear-dispatch owner/repo
   <issue>`, once you have stopped any Lead or `run` on the repo and confirmed
-  nothing is still working on the issue. *Codex and Muse identity, restart
+  nothing is still working on the issue. *Supervised identity, restart
   recovery, and supervision limits* has the checks it makes.
 - **An unreadable dispatch state** (deferred as `dispatch_state_unreadable`) is
   released with the same `ironmem autopilot clear-dispatch owner/repo <issue>`.
   Its harness is unknown, so it refuses while anything could be the issue's
   work: a process naming a path in the issue's Autopilot invocation directory,
-  an ambiguous `codex exec` or `muse exec`, a process table it cannot read, or
+  an ambiguous `codex exec`, `agy` or `muse exec`, a process table it cannot read, or
   the issue's Claude IC (`ic-<owner>-<repo>-<issue>`), either listed in Claude's
   registry or named with `--name` on a running process. An unreadable Claude
   registry alone does not refuse, since the process table settles a running

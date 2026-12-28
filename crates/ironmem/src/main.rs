@@ -375,14 +375,14 @@ enum AutopilotCmd {
         /// Committish new issue branches are cut from
         #[arg(long, default_value = "HEAD")]
         base: String,
-        /// Implementation harness: claude (default), codex or muse. The
+        /// Implementation harness: claude (default), codex, muse or agy. The
         /// reviewer is chosen separately (`autopilot review` / `advance
-        /// --reviewer`). Codex and Muse run unsandboxed as the operator,
+        /// --reviewer`). Codex, Muse and Agy run unsandboxed as the operator,
         /// with the operator's environment and credentials; only choose
         /// them for repositories trusted at that level.
         #[arg(long, default_value = "claude")]
         implementer: ironmem::autopilot::Implementer,
-        /// Model for the IC dispatch
+        /// Model for the IC dispatch (agy requires a gemini-* slug)
         #[arg(long)]
         model: Option<String>,
         /// Dispatch-time risk class, recorded for the Reviewer to compare against
@@ -393,11 +393,11 @@ enum AutopilotCmd {
         n_turns: Option<u32>,
         /// Hard --max-turns ceiling. Counts tool-call turns, not goal turns,
         /// so it must clear --n-turns times the per-goal-turn floor. Muse:
-        /// passed as --max-model-steps; Codex: unsupported
+        /// passed as --max-model-steps; Codex and Agy: unsupported
         #[arg(long)]
         max_turns: Option<u32>,
         /// Per-dispatch spend ceiling passed to `claude --max-budget-usd`.
-        /// Claude only: Codex and Muse refuse it; they report no cost, and
+        /// Claude only: Codex, Muse and Agy refuse it; they report no cost, and
         /// each of their invocations instead reserves one unpriced unit
         /// against --max-unpriced-dispatches-per-day before it launches
         #[arg(long)]
@@ -406,7 +406,7 @@ enum AutopilotCmd {
         /// its own, counted from the issue's first success
         #[arg(long)]
         attempt_cap: Option<u32>,
-        /// Daily ledger ceiling across all dispatches. Codex and Muse cost is
+        /// Daily ledger ceiling across all dispatches. Codex, Muse and Agy cost is
         /// unpriced, so the ledger records no dollars for them and their
         /// effective limit is --max-unpriced-dispatches-per-day; the ceiling
         /// still gates priced (Claude) dispatches, reviews and advisor calls
@@ -414,8 +414,8 @@ enum AutopilotCmd {
         #[arg(long)]
         daily_budget_usd: Option<f64>,
         /// How many unpriced IC dispatches may run today: timed-out Claude
-        /// dispatches and every Codex or Muse invocation (each reserves one
-        /// unit before launch). For Codex and Muse this is the daily dispatch
+        /// dispatches and every Codex, Muse or Agy invocation (each reserves one
+        /// unit before launch). For Codex, Muse and Agy this is the daily dispatch
         /// cap
         #[arg(long)]
         max_unpriced_dispatches_per_day: Option<u32>,
@@ -561,7 +561,7 @@ enum AutopilotCmd {
         json: bool,
     },
     /// Clear a held issue's dispatch state once no process could be its work
-    /// — the human recovery for a Codex or Muse invocation whose completion Autopilot
+    /// — the human recovery for a Codex, Muse or Agy invocation whose completion Autopilot
     /// cannot prove. Lineage, attempts and spend stand; artifacts are kept.
     ClearDispatch {
         /// Repo identity (e.g. "owner/repo")
@@ -652,9 +652,9 @@ enum AutopilotCmd {
         /// Directory that per-issue worktrees are created under
         #[arg(long)]
         worktree_root: Option<String>,
-        /// Implementation harness: claude (default), codex or muse. The
+        /// Implementation harness: claude (default), codex, muse or agy. The
         /// reviewer is chosen separately (`autopilot review` / `advance
-        /// --reviewer`). Codex and Muse run unsandboxed as the operator,
+        /// --reviewer`). Codex, Muse and Agy run unsandboxed as the operator,
         /// with the operator's environment and credentials; only choose
         /// them for repositories trusted at that level.
         #[arg(long, default_value = "claude")]
@@ -702,11 +702,11 @@ enum AutopilotCmd {
         n_turns: Option<u32>,
         /// Hard --max-turns ceiling. Counts tool-call turns, not goal turns,
         /// so it must clear --n-turns times the per-goal-turn floor. Muse:
-        /// passed as --max-model-steps; Codex: unsupported
+        /// passed as --max-model-steps; Codex and Agy: unsupported
         #[arg(long)]
         max_turns: Option<u32>,
         /// Per-dispatch spend ceiling passed to `claude --max-budget-usd`.
-        /// Claude only: Codex and Muse refuse it; they report no cost, and
+        /// Claude only: Codex, Muse and Agy refuse it; they report no cost, and
         /// each of their invocations instead reserves one unpriced unit
         /// against --max-unpriced-dispatches-per-day before it launches
         #[arg(long)]
@@ -715,7 +715,7 @@ enum AutopilotCmd {
         /// its own, counted from the issue's first success
         #[arg(long)]
         attempt_cap: Option<u32>,
-        /// Daily ledger ceiling across all dispatches. Codex and Muse cost is
+        /// Daily ledger ceiling across all dispatches. Codex, Muse and Agy cost is
         /// unpriced, so the ledger records no dollars for them and their
         /// effective limit is --max-unpriced-dispatches-per-day; the ceiling
         /// still gates priced (Claude) dispatches, reviews and advisor calls
@@ -723,8 +723,8 @@ enum AutopilotCmd {
         #[arg(long)]
         daily_budget_usd: Option<f64>,
         /// How many unpriced IC dispatches may run today: timed-out Claude
-        /// dispatches and every Codex or Muse invocation (each reserves one
-        /// unit before launch). For Codex and Muse this is the daily dispatch
+        /// dispatches and every Codex, Muse or Agy invocation (each reserves one
+        /// unit before launch). For Codex, Muse and Agy this is the daily dispatch
         /// cap
         #[arg(long)]
         max_unpriced_dispatches_per_day: Option<u32>,
@@ -1097,12 +1097,11 @@ fn resolve_implementation_model(
             l = implementer.label()
         )));
     }
-    // Only Codex lacks a native turn cap: Muse has --max-model-steps.
-    if implementer == ironmem::autopilot::Implementer::Codex && explicit_max_turns {
-        return Err(MemoryError::Validation(
-            "the Codex implementer does not support --max-turns: the native Codex CLI has no such flag; --n-turns remains prompt guidance"
-                .into(),
-        ));
+    use ironmem::autopilot::Implementer;
+    if matches!(implementer, Implementer::Codex | Implementer::Agy) && explicit_max_turns {
+        return Err(MemoryError::Validation(format!(
+            "the {l} implementer does not support --max-turns: the native {l} CLI has no such flag; --n-turns remains prompt guidance", l=implementer.label()
+        )));
     }
     let model = match model {
         Some(model) => model,
@@ -1129,7 +1128,9 @@ fn resolve_dispatcher(
         ironmem::autopilot::Implementer::Claude => {
             Box::new(ironmem::autopilot::run::ClaudeDispatcher::resolve()?)
         }
-        ironmem::autopilot::Implementer::Codex | ironmem::autopilot::Implementer::Muse => Box::new(
+        ironmem::autopilot::Implementer::Codex
+        | ironmem::autopilot::Implementer::Muse
+        | ironmem::autopilot::Implementer::Agy => Box::new(
             ironmem::autopilot::run::CliDispatcher::resolve(implementer)?,
         ),
     })

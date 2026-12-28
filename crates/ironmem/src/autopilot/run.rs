@@ -253,7 +253,14 @@ pub fn validate_implementation_model(
              whitespace and not start with '-'"
         )));
     }
+    if implementer == Implementer::Agy && !super::agy_dispatch::gemini_slug(model) {
+        return Err(MemoryError::Validation(
+            "the Agy implementer requires an explicit gemini-* slug from agy models".into(),
+        ));
+    }
     let foreign = match implementer {
+        Implementer::Agy => false,
+        _ if model.starts_with("gemini-") => true,
         Implementer::Claude => model.starts_with("gpt-") || model.starts_with("muse-"),
         Implementer::Codex => model.starts_with("claude-") || model.starts_with("muse-"),
         Implementer::Muse => model.starts_with("claude-") || model.starts_with("gpt-"),
@@ -2723,7 +2730,7 @@ fn kept_at_start(implementer: Implementer, state: Option<&DispatchState>) -> &'s
 /// ([`Implementer::rotates_session_after_verdict`]).
 fn kept_mid_run(implementer: Implementer) -> &'static str {
     match implementer {
-        Implementer::Codex | Implementer::Muse => {
+        Implementer::Codex | Implementer::Muse | Implementer::Agy => {
             "the finished invocation is kept, and the first run after the fix checks its met \
              again; do not clear-dispatch it"
         }
@@ -3613,7 +3620,7 @@ pub fn run_issue(
             // answers. Still held, the run parks again; gone, with the
             // provider really changed, the harness refuses to resume it and
             // the usual consecutive refusals rotate it.
-            if config.implementer.rotates_refused_session()
+            if config.implementer.rotates_session_on_model_change()
                 && !parked_in_use
                 && session_model
                     .as_deref()
@@ -3627,6 +3634,9 @@ pub fn run_issue(
                     config.implementer.label()
                 );
                 session_uuid = uuid::Uuid::new_v4().to_string();
+                if config.implementer.assigns_own_session_id() {
+                    native_session_id = None;
+                }
                 resuming = false;
                 resume_refusals = 0;
             }
@@ -9957,6 +9967,48 @@ sleep 0.5
         ));
         assert!(second.seen.is_empty(), "settled work must not be re-run");
         assert_eq!(run.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn agy_remediation_starts_fresh_then_resumes_its_own_conversation() {
+        let db = approved_db();
+        let (_dir, wt) = fixture_worktree();
+        let mut cfg = config();
+        cfg.implementer = Implementer::Agy;
+        cfg.model = "gemini-4-neon-low".into();
+        let mut first = cli_script(Implementer::Agy, vec![met()]);
+        run_issue(&db, &issue(), &brief(), &wt, &cfg, &mut first).unwrap();
+        remediate::arm_remediation(
+            &db,
+            &remediate::ArmRequest {
+                issue: &issue(),
+                pr_number: 42,
+                head_sha: "deadbeef",
+                findings: Some("bound the retry loop"),
+                attempt_cap: cfg.attempt_cap,
+                max_review_rounds: remediate::DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        )
+        .unwrap();
+        let id = "11111111-2222-3333-4444-666666666666";
+        let mut outcomes = vec![not_met(), met()];
+        for outcome in &mut outcomes {
+            outcome.native_session_id = Some(id.into());
+        }
+        let mut retry = cli_script(Implementer::Agy, outcomes);
+        let report = run_issue(&db, &issue(), &brief(), &wt, &cfg, &mut retry).unwrap();
+        assert!(matches!(report.terminal, TerminalReason::Met { .. }));
+        assert_eq!(report.unpriced_dispatches, 2);
+        assert!(retry.inner.seen[0]
+            .condition
+            .contains("bound the retry loop"));
+        assert!(matches!(
+            retry.inner.seen[0].session,
+            SessionMode::New { .. }
+        ));
+        assert!(
+            matches!(&retry.inner.seen[1].session, SessionMode::Resume { session_uuid } if session_uuid == id)
+        );
     }
 
     #[test]
