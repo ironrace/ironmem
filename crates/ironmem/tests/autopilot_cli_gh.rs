@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 mod autopilot_support;
-use autopilot_support::{executable, ironmem, REPO};
+use crate::autopilot_support::{executable, ironmem, REPO};
 
 #[test]
 fn interrupting_a_label_write_stops_gh_and_its_helper_before_exit() {

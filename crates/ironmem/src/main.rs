@@ -1,7 +1,7 @@
 #[cfg(unix)]
 mod cli_gh;
 #[cfg(unix)]
-use cli_gh::CliGh;
+use crate::cli_gh::CliGh;
 #[cfg(not(unix))]
 use ironmem::autopilot::gh::GhCli as CliGh;
 
