@@ -797,13 +797,10 @@ EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     "never pushing to the default branch`",
     "the router never applies them",
     "--reviewer codex",
-    "`gh label list --repo <owner>/<repo> --search \"agent:\" --limit 100 --json name -q '.[].name'`",
-    "`gh label list --repo <owner>/<repo> --search \"risk:\" --limit 100 --json name -q '.[].name'`",
     "When unsure between an envelope class and `logic`, the class is `logic`.",
     "If the issue fetch fails, or the result has no `labels` field, stop and report the failure; never route an issue whose labels were not read.",
     "Anything else — a non-zero exit, output that is not JSON, a `null` `gate_config`, another `state`, or a `gate_commands` that is missing, empty or has a blank entry — means not approved.",
     "A non-zero exit, a run that could not be made, output that is not JSON, or a report that is none of approved, pending or `null` is a failed read: the router reports it as one, naming the command and its error, never as a repo that is not onboarded and with no onboard fix line.",
-    "Use only its exit status, `gate_config` and `db`: the label requirements come from the two `gh label list` reads below, never from its `labels` section.",
     "Approved only when it exits 0 and its JSON `gate_config` is an object whose `state` is `\"approved\"`; keep that object's `gate_commands`.",
     "failed `status` read gets neither command: its fix line gives the command that was run, its exit status if it had one, and its error; for an `ironmem` that is missing or too old, it also says to install a current one.",
     "with the fix rule 1 gives for that state (not onboarded, pending, or a failed `status` read)",
@@ -811,8 +808,12 @@ EVALUATE_ISSUE_ROUTE_SNIPPETS = [
     # lost to a missing prerequisite or a failed read would leave no line in
     # *Why*.
     "When the remainder would meet rule 1 or rule 3 but for a prerequisite, a failed read included, keep the single verdict and add that rule's `Missing AUTOPILOT prerequisite:` or `Missing GOAL prerequisite:` line to *Why*.",
+    'Use the same status report for the gate and repository labels.',
+    'Require `labels.read == "ok"` and all three `labels.agent` flags to be true',
+    'Compare each entry in `labels.risk` with `risk:<expected class>` case-insensitively.',
+    'If `labels.read == "failed"`, report `labels.error` on its own `Missing AUTOPILOT prerequisite:` line and suggest rerunning `ironmem autopilot status <owner>/<repo> --json` after correcting the error.',
+    'A failed label read never warrants a label-creation command. Rule 3 (GOAL) still uses the gate independently.',
     "Never infer gate commands from the repo.",
-    "For both `gh label list` reads, a non-zero exit, an auth error or a rate limit is a failed read: it counts as not meeting the requirement, and the router reports it as a failed read, naming the command and its error, never as a missing label and with no label-creation fix line.",
     "Labels that could not be read count as not meeting this requirement.",
     "which must still be on the issue when `advance` runs",
     "once that dispatch has succeeded and pushed its branch",
@@ -3630,3 +3631,14 @@ def test_lint_rejects_failure_report_as_the_only_escape_hatch(tmp_path):
     assert r.returncode == 1
     assert ("docs/COLLAB.md: `failure_report` is no longer the only escape "
             "hatch") in r.stdout
+
+
+@pytest.mark.parametrize("rel", EVALUATE_ISSUE_SURFACES)
+@pytest.mark.parametrize("prefix", ["agent:", "risk:"])
+def test_router_rejects_fuzzy_label_lookup(tmp_path, rel, prefix):
+    fixture = copy_fixture(tmp_path)
+    surface = fixture / rel
+    surface.write_text(surface.read_text() + f'\ngh label list --repo owner/repo --search "{prefix}"\n')
+    result = run({"COLLAB_LINT_ROOT": str(fixture)})
+    assert result.returncode == 1
+    assert f"{rel}: forbidden label search" in result.stdout
