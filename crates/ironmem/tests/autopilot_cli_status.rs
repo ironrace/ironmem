@@ -459,7 +459,7 @@ fn read_only_open_preserves_unreachable_and_existing_file_errors() {
         Err(MemoryError::Db(_))
     ));
     drop(f.writable_db());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::File::open(&path).is_ok() {
         eprintln!("skipped: root can open mode 000 files and directories");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -471,7 +471,7 @@ fn read_only_open_preserves_unreachable_and_existing_file_errors() {
         matches!(result, Err(MemoryError::Db(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen))
     );
     let permissions = std::fs::metadata(f.root()).unwrap().permissions();
-    std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(f.root(), std::fs::Permissions::from_mode(0o000)).unwrap();
     let result = Database::open_read_only(&path);
     std::fs::set_permissions(f.root(), permissions).unwrap();
     assert!(
