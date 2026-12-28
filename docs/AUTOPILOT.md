@@ -156,9 +156,11 @@ ironmem autopilot run owner/repo 364 --title "..." --implementer agy --model gem
 ironmem autopilot lead --repo owner/repo=/path --implementer agy --model gemini-4-neon-low
 ```
 
-Only use trusted repositories and issue content. Agy runs as the operator with
-`--dangerously-skip-permissions`, including access to local credentials and
-configured tools. Use an external sandbox for confinement. `--no-server` keeps
+Only use trusted repositories and issue content. Agy runs as the operator.
+`--dangerously-skip-permissions` automatically approves tool requests with
+access to local credentials and configured tools. Autopilot still requires
+an approved repository gate, and PR approval rules still apply. Use an
+external sandbox for confinement. `--no-server` keeps
 the language server local to the supervised invocation. Autopilot sends one
 private JSONL user message on stdin with slash expansion disabled. The
 [headless protocol](https://antigravity.google/docs/cli/headless/) uses
@@ -327,9 +329,12 @@ Codex session's identity comes only from the native JSONL
 `thread.started.thread_id`, and a resume uses that native UUID. Muse is
 handed the controller's UUID with `--session-id` (see Muse specifics), so a
 Muse session's identity is that UUID: only records on that session's stream
-(`stream.id`) count, and a resume passes the same UUID again. Persisted
-state also records its implementation harness; a state one harness wrote is
-never resumed by another.
+(`stream.id`) count, and a resume passes the same UUID again. Agy assigns
+a conversation UUID at `init`. Autopilot rejects a resume if its UUID differs
+from `--conversation`, even when every returned event agrees on that UUID.
+Recovery checks `init.model` against the original invocation's requested
+model in the supervisor exit record. Only the harness that owns the
+persisted state may resume it.
 
 Public `run` and `lead` revalidate that persisted owner and the invocation's
 liveness before provisioning or quarantining an issue worktree. Live or
@@ -357,8 +362,9 @@ finish or clear it, or release it with `clear-dispatch` (see *Human recovery
 paths*). The reverse is not covered: an ironmem from before Muse support cannot
 read a Muse dispatch state and skips it, so its queue does not count that slot
 and its `reconcile` reports the live Muse process as an orphan. Do not downgrade
-below this release while any Muse dispatch state exists; let it finish, or
-`clear-dispatch` it, first.
+below the version that supports each pending harness. For Agy, finish or
+safely clear pending dispatches with a version that understands its
+conversation identity and `--json-schema` marker before downgrading.
 
 Before spawn, Autopilot creates private schema, journal, final-message,
 stderr, exit, and process-identity artifacts under the repository's absolute
@@ -413,9 +419,9 @@ issue, an ambiguous `codex exec`, `agy` or `muse exec`, or the recorded root PID
 process group, or a recorded descendant. A command counts as ambiguous only when
 Autopilot cannot parse its options *and* one of its words is a `schema.json`
 path in Autopilot's invocation layout, which is the only shape an Autopilot
-marker takes; your own `codex exec` or `muse exec --output-schema` runs with
-other schema files never hold a dispatch. Once the supervisor has written its
-completion record, a recorded PID no longer counts: cleanup already proved
+marker takes. An unrelated schema path on `codex exec`, `muse exec` or
+`agy --json-schema` cannot by itself hold a dispatch. Once the supervisor
+has written its completion record, a recorded PID no longer counts: cleanup already proved
 that process gone, so the PID has been reused. The descendants alive at
 each `ps` sample (250 ms for the first minute, 1 second after that,
 and 2 seconds after five minutes) are recorded with their kernel birth, so
@@ -425,7 +431,7 @@ sample before the crash, or one that tool left running; that part of the
 confirmation is yours. A process-identity file that exists but cannot be
 read also refuses. It also refuses a finished invocation that is only
 waiting to be recorded (a Lead resuming the issue records it, as does
-`autopilot run <repo> <issue> --implementer <codex|muse> --model <model>
+`autopilot run <repo> <issue> --implementer <codex|muse|agy> --model <model>
 --title <title>`, with the harness that owns the state), unless lineage
 already holds that attempt, and it deletes nothing if the state changes while
 it checks. It deletes only the dispatch state; lineage, attempt counts, and
@@ -440,11 +446,11 @@ reached its attempt cap, once nothing of it is running and its last
 invocation is in lineage, so a crash between recording an outcome and
 clearing its state cannot hold a concurrency slot for ever.
 
-Direct native `codex` and `agy` processes, and Muse's launcher (which `exec`s its
-versioned binary under the same PID), are the verified paths. Any other launcher
-wrapper is adopted conservatively after restart: a marker visible only on a
-different native child is not treated as proof that the recorded root is the
-invocation. The process tracker authenticates and cleans ordinary tool
+The tracker recognizes direct `codex` and `agy` processes and Muse's launcher
+(which `exec`s its versioned binary under the same PID). It also recognizes
+`sh` or `bash` running an `agy` script with the expected invocation arguments.
+For other wrappers, a marker visible only on a different native child cannot
+prove that the recorded root is the invocation after restart. The process tracker authenticates and cleans ordinary tool
 descendants, including observed `setsid` children (a tool is identified by
 its PID, parent and kernel birth, so changing its process group while it is
 being enrolled does not fail the invocation), but it is practical
@@ -599,6 +605,13 @@ Autopilot disagree about the socket.
 
 Verification records are intentionally separated:
 
+- On 2026-12-28, direct `agy` probes in a scratch repository verified the
+  stream format, model slug, schema path in `ps` and conversation resume with
+  `gemini-4-neon-low`. A timeout returned `SUCCESS` with a structured verdict
+  and `finished_reason: print_timeout`. The resumed turn completed successfully.
+  Public `run` and `lead` tests used a local stub. The probes did not exercise
+  a live Gemini implementation, tool cleanup or controller restart.
+
 - On 2026-10-22, native `codex-cli 0.163.0` new and resume **no-tools format
   probes** both exited 0, reused thread
   `01a16674-d173-7f53-b344-915194918f91`, and returned a valid `met` result.
@@ -735,9 +748,9 @@ model can quietly pass `-c commit.gpgsign=false`.
   Re-sign or drop them and push, or opt the branch out. If the identity cannot
   be read, every commit is the agent's. This relies on the implementer
   committing as you: two real Muse commits carried exactly the worktree's `git
-  var GIT_COMMITTER_IDENT` (measured 2026-10-27), and Codex, unmeasured,
-  inherits the same configuration. The stop names both identities, so a mismatch
-  shows. In a mixed range, where some flagged commits are the agent's and some a
+  var GIT_COMMITTER_IDENT` (measured 2026-10-27). Codex and Agy inherit the
+  same configuration, but their commit identities were not measured.
+  The stop names both identities, so a mismatch shows. In a mixed range, where some flagged commits are the agent's and some a
   collaborator's, the agent's failed attempt names all of them, the
   collaborator's included, since every one would ship unsigned.
 - **The repository's own signature programs never run.** `%G?` makes git run
