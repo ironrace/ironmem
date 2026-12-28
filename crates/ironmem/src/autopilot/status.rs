@@ -62,8 +62,8 @@ use crate::db::schema::Database;
 use crate::error::MemoryError;
 
 use super::gate_config::{
-    gate_config_key, get_gate_config_read_only, stored_gate_configs_read_only, BrokenGateConfig,
-    GateConfig, GateConfigState, StoredGateConfig, StoredGateConfigsError,
+    gate_config_key, get_gate_config_read_only, visit_gate_configs, BrokenGateConfig, GateConfig,
+    GateConfigState, StoredGateConfig, StoredGateConfigsError,
 };
 use super::gh::{repo_labels, GhCli, GhOutput, GhRunner};
 use super::labels::AgentLabel;
@@ -448,21 +448,6 @@ pub enum StatusError {
         rows: Vec<BrokenGateConfig>,
     },
 
-    /// No config is stored under the name asked about, and too many are
-    /// stored to compare each with it, so one under another spelling cannot
-    /// be ruled out. Listing more is #426.
-    #[error(
-        "'{asked}' has no gate config under that exact name, and {db} holds {limit} or more gate \
-         configs, more than `status` compares, so it cannot rule out one stored under another \
-         spelling of this name. If the repo is onboarded, ask with the exact name it was \
-         onboarded under: an exact name is read without comparing the others"
-    )]
-    TooManyStoredConfigs {
-        asked: RepoName,
-        db: DbPath,
-        limit: usize,
-    },
-
     /// No config is stored under the name asked about, and the database
     /// holds a gate config row whose id is not the id of the key in its
     /// `source_file`. A read by name finds a row by id alone, so which name
@@ -725,23 +710,9 @@ fn broken_under_another_name(asked: &RepoName, db: &DbPath, rows: &[BrokenGateCo
         });
         // Each remedy ends with the name to ask with afterwards.
         let remedy = match held {
-            Some(held) => match RepoName::parse(held) {
-                // The config is then stored under that name, and the name
-                // first asked about is refused again as another spelling of
-                // it.
-                Ok(held) => format!(
-                    "run `ironmem autopilot onboard {held} --path . --db {quoted_db}` from that \
-                     repo's checkout, then ask with `{held}`"
-                ),
-                // `onboard` takes names `status` refuses (#422). No command
-                // is printed for one, and `status` cannot be asked about it,
-                // so the name to ask with is the one first asked about.
-                Err(_) => format!(
-                    "run `ironmem autopilot onboard` with the name that config holds, {held:?}, \
-                     and `--db {quoted_db}` from that repo's checkout, then ask with `{asked}` \
-                     again ({held:?} is not a name `status` accepts, #422)"
-                ),
-            },
+            Some(held) => format!(
+                "run `ironmem autopilot onboard {held} --path . --db {quoted_db}` from that repo's checkout, then ask with `{held}`"
+            ),
             // A mismatched or unusable held name prevents onboarding the
             // original name too. Do not suggest a command that will refuse.
             None if row.repo().is_some() => format!(
@@ -866,7 +837,6 @@ impl From<StatusError> for MemoryError {
             | StatusError::StoredUnderAnotherName { .. }
             | StatusError::StoredUnderAnotherNamesKey { .. }
             | StatusError::KeyCollision { .. }
-            | StatusError::TooManyStoredConfigs { .. }
             | StatusError::MisfiledStoredConfig { .. } => MemoryError::Validation(message),
             StatusError::DatabaseNotFound { .. } => MemoryError::NotFound(message),
             StatusError::DbPathNotAbsolute { source, .. }
@@ -1171,14 +1141,28 @@ pub fn read_gate_config_status(
     // whether or not a database is there. Every error from here on names
     // this absolute path, as the report does.
     let db_path = absolute_db_path(db_path)?;
-    // A path that cannot be examined is left to the open, whose failure
-    // `why_not_opened` explains.
+    // Keep the specific directory diagnostic for this command.
     if std::fs::metadata(db_path.as_path()).is_ok_and(|found| found.is_dir()) {
         return Err(StatusError::DatabaseIsADirectory { db: db_path });
     }
     let db = match Database::open_read_only(db_path.as_path()) {
-        // `open_read_only` calls every `CannotOpen` "not found".
-        Err(MemoryError::NotFound(_)) => return Err(why_not_opened(&db_path, repo)),
+        Err(MemoryError::NotFound(_)) => {
+            return Err(StatusError::DatabaseNotFound {
+                db: db_path,
+                repo: repo.clone(),
+            })
+        }
+        Err(MemoryError::Io(source)) => {
+            return Err(StatusError::DatabaseUnreachable {
+                db: db_path,
+                source,
+            })
+        }
+        Err(MemoryError::Db(source))
+            if source.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+        {
+            return Err(StatusError::CannotOpen { db: db_path })
+        }
         other => other.map_err(|err| StatusError::from_read(&db_path, err))?,
     };
     let config = gate_config_status(&db, &db_path, repo)?;
@@ -1190,25 +1174,6 @@ pub fn read_gate_config_status(
         db: db_path,
         config,
     })
-}
-
-/// Why SQLite could not open the database at `db`, from what the filesystem
-/// says about it: only a path with nothing at it is "not found". A file that
-/// is there is a different problem, and so is a path that cannot be examined
-/// at all (a parent directory this user may not search, say), where whether a
-/// file is there is not known. `repo` is the repo asked about.
-fn why_not_opened(db: &DbPath, repo: &RepoName) -> StatusError {
-    let db = db.clone();
-    match std::fs::metadata(db.as_path()) {
-        Ok(_) => StatusError::CannotOpen { db },
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            StatusError::DatabaseNotFound {
-                db,
-                repo: repo.clone(),
-            }
-        }
-        Err(source) => StatusError::DatabaseUnreachable { db, source },
-    }
 }
 
 /// `db` as the report names it: absolute, so the report names one file
@@ -1249,7 +1214,7 @@ fn absolute_db_path(db: &Path) -> Result<DbPath, StatusError> {
 /// that can be asked with and before a row that does not parse.
 ///
 /// A listing that cannot show every such config is an error before any row
-/// is compared: one cut off at the row limit, and one that holds a row whose
+/// is compared: a listing that holds a row whose
 /// id is not the id of its key, which may be the row a read of another
 /// spelling returns.
 fn refuse_another_spelling(
@@ -1257,25 +1222,11 @@ fn refuse_another_spelling(
     db_path: &DbPath,
     repo: &RepoName,
 ) -> Result<(), StatusError> {
-    let stored = stored_gate_configs_read_only(db).map_err(|err| match err {
-        StoredGateConfigsError::Read(err) => StatusError::from_read(db_path, err),
-        StoredGateConfigsError::LimitReached { limit } => StatusError::TooManyStoredConfigs {
-            asked: repo.clone(),
-            db: db_path.clone(),
-            limit,
-        },
-        StoredGateConfigsError::Misfiled { id, source_file } => StatusError::MisfiledStoredConfig {
-            asked: repo.clone(),
-            db: db_path.clone(),
-            id,
-            source_file,
-        },
-    })?;
     let asked = repo.identity();
     let mut near: Vec<String> = Vec::new();
     let mut misplaced: Vec<MisplacedConfig> = Vec::new();
     let mut broken: Vec<BrokenGateConfig> = Vec::new();
-    for row in stored {
+    visit_gate_configs(db, |row| {
         match row {
             StoredGateConfig::Parsed {
                 repo: name,
@@ -1284,7 +1235,7 @@ fn refuse_another_spelling(
                 let may_be_the_repo = name != repo.as_str()
                     && RepoIdentity::of_stored(&name).is_some_and(|stored| asked.may_be(&stored));
                 if !may_be_the_repo {
-                    continue;
+                    return;
                 }
                 // Asking with a stored name reads the key of that name, so
                 // only a config under that key is a name to ask with.
@@ -1303,7 +1254,16 @@ fn refuse_another_spelling(
                 }
             }
         }
-    }
+    })
+    .map_err(|err| match err {
+        StoredGateConfigsError::Read(err) => StatusError::from_read(db_path, err),
+        StoredGateConfigsError::Misfiled { id, source_file } => StatusError::MisfiledStoredConfig {
+            asked: repo.clone(),
+            db: db_path.clone(),
+            id,
+            source_file,
+        },
+    })?;
     if !near.is_empty() {
         return Err(StatusError::StoredUnderAnotherName {
             asked: repo.clone(),
@@ -1660,7 +1620,7 @@ mod tests {
 
     #[test]
     fn a_label_list_that_may_be_cut_off_is_a_failed_read_with_no_variant_prefix() {
-        let names: Vec<String> = (0..1000).map(|n| format!("label-{n}")).collect();
+        let names: Vec<String> = (0..10001).map(|n| format!("label-{n}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let mut gh = ScriptedGh::new(vec![Ok(GhOutput::ok(&label_json(&names)))]);
 
@@ -1669,7 +1629,7 @@ mod tests {
         match status {
             LabelStatus::Failed { error } => {
                 assert!(
-                    error.starts_with("gh label list on owner/repo returned 1000 labels"),
+                    error.starts_with("gh label list on owner/repo returned 10001 labels"),
                     "{error}"
                 );
             }
@@ -2389,12 +2349,12 @@ mod tests {
 
     #[test]
     fn a_broken_row_that_holds_a_name_stored_under_the_asked_key_is_a_collision_too() {
-        // `onboard` stores any name `validate_repo` passes (#422), and each
+        // Legacy onboard accepted these names before #422. Each
         // of these is stored under `gate-config:owner-repo`, the key of
         // `owner/repo`. None has a `/`, and each still says the row is not
         // `owner/repo`'s.
         for held in ["owner-repo", "owner repo", "owner:repo", "owner@repo"] {
-            validate_repo(held).unwrap();
+            assert!(validate_repo(held).is_err());
             let (_dir, path) = db_with_raw_config(held, &no_gate(held));
 
             let err = read_gate_config_status(&path, &repo("owner/repo")).unwrap_err();
@@ -3037,13 +2997,13 @@ mod tests {
 
     #[test]
     fn a_broken_row_holding_a_name_status_refuses_is_not_told_to_read_a_name_off_its_key() {
-        // `onboard` takes `Owner-Repo` (#422) and stores it under
+        // Legacy onboard accepted `Owner-Repo` and stored it under
         // `gate-config:Owner-Repo`, which is also the key of `Owner/Repo`.
         // The row holds its name, so the key need not be read back into one:
         // read back, it gives `Owner/Repo`, and onboarding that name would
         // replace the row of `Owner-Repo`.
         let (_dir, path) = db_with_raw_config("Owner-Repo", &no_gate("Owner-Repo"));
-        validate_repo("Owner-Repo").unwrap();
+        assert!(validate_repo("Owner-Repo").is_err());
 
         // Asked by the name that shares the key, the row is another repo's.
         let err = read_gate_config_status(&path, &repo("Owner/Repo")).unwrap_err();
@@ -3067,29 +3027,11 @@ mod tests {
         assert!(!message.contains("`gate-config:` followed by"), "{message}");
         assert!(!message.contains("ask with that name"), "{message}");
         assert!(!message.contains("Owner/Repo"), "{message}");
-        let quoted = shell_quote(&path.display().to_string());
-        assert!(
-            message.ends_with(&format!(
-                "cannot be reported until that config is replaced: run `ironmem autopilot \
-                 onboard` with the name that config holds, \"Owner-Repo\", and `--db {quoted}` \
-                 from that repo's checkout, then ask with `owner/repo` again (\"Owner-Repo\" is \
-                 not a name `status` accepts, #422)"
-            )),
-            "{message}"
-        );
-
-        // What the message says to do, done: the row parses again under the
-        // name it holds, and the name first asked about is answered.
-        {
-            let db = Database::open(&path).unwrap();
-            propose_gate_config(&db, "Owner-Repo", vec!["cargo test".into()], vec![]).unwrap();
-        }
-        assert_eq!(
-            read_gate_config_status(&path, &repo("owner/repo"))
-                .unwrap()
-                .config,
-            None
-        );
+        assert!(message.contains("investigate and repair"), "{message}");
+        assert!(!message.contains("onboard Owner-Repo"), "{message}");
+        let db = Database::open(&path).unwrap();
+        assert!(propose_gate_config(&db, "Owner-Repo", vec!["cargo test".into()], vec![]).is_err());
+        assert!(read_gate_config_status(&path, &repo("owner/repo")).is_err());
     }
 
     #[test]
@@ -3319,47 +3261,25 @@ mod tests {
         ));
     }
 
-    // ── more stored configs than can be compared ────────────────────────
-
     #[test]
-    fn too_many_stored_configs_is_an_error_that_says_what_to_do() {
+    fn large_stores_still_detect_a_near_miss_and_answer_exact_names() {
         let (_dir, path) = on_disk_db();
         {
             let db = Database::open(&path).unwrap();
-            store_gate_configs(&db, 1000);
+            store_gate_configs(&db, 1001);
         }
-
-        let err = read_gate_config_status(&path, &repo("owner/repo")).unwrap_err();
-
-        match &err {
-            StatusError::TooManyStoredConfigs { asked, db, limit } => {
-                assert_eq!(asked.as_str(), "owner/repo");
-                assert_eq!(db.as_path(), path);
-                assert_eq!(*limit, 1000);
-            }
-            other => panic!("expected the limit, got {other:?}"),
-        }
-        let message = err.to_string();
-        assert!(message.contains("'owner/repo'"), "{message}");
-        assert!(
-            message.contains(&format!(
-                "{} holds 1000 or more gate configs",
-                path.display()
-            )),
-            "{message}"
-        );
-        assert!(
-            message.contains("ask with the exact name it was onboarded under"),
-            "{message}"
-        );
-        let shown = MemoryError::from(err);
-        assert!(matches!(shown, MemoryError::Validation(_)), "{shown:?}");
-        assert_eq!(shown.to_string(), format!("Validation error: {message}"));
-
-        // What the message tells the reader to do works: an exact name is
-        // read without the listing.
-        let read = read_gate_config_status(&path, &repo("many/repo-7")).unwrap();
-        assert!(read.config.is_some());
+        assert!(read_gate_config_status(&path, &repo("owner/repo"))
+            .unwrap()
+            .config
+            .is_none());
+        assert!(read_gate_config_status(&path, &repo("many/repo-7"))
+            .unwrap()
+            .config
+            .is_some());
+        assert!(matches!(
+            read_gate_config_status(&path, &repo("Many/repo-0")),
+            Err(StatusError::StoredUnderAnotherName { .. })
+        ));
     }
 
     /// A database holding a gate config for each of `stored`.

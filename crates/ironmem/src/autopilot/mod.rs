@@ -410,29 +410,11 @@ pub(crate) fn repo_slug(repo: &str) -> String {
         .collect()
 }
 
-/// Minimal validation for a repo identifier. Deliberately permissive on
-/// character set (repo strings such as `"owner/repo"` are expected and are
-/// never used as a drawer wing/room/logical-key literal directly — only
-/// [`repo_slug`]'s output is), but still rejects the empty/oversized/control
-/// character cases a malformed caller could otherwise persist.
+/// Share the CLI's exact repository-name policy with storage and dispatch.
 pub(crate) fn validate_repo(repo: &str) -> Result<(), MemoryError> {
-    let trimmed = repo.trim();
-    if trimmed.is_empty() {
-        return Err(MemoryError::Validation(
-            "repo must be a non-empty string".into(),
-        ));
-    }
-    if trimmed.chars().count() > 200 {
-        return Err(MemoryError::Validation(
-            "repo exceeds maximum length of 200".into(),
-        ));
-    }
-    if trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control()) {
-        return Err(MemoryError::Validation(
-            "repo contains control characters".into(),
-        ));
-    }
-    Ok(())
+    status::RepoName::parse(repo)
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 /// Shared between [`gate_config::propose_gate_config`]'s `Result`-returning

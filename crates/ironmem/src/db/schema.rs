@@ -130,22 +130,24 @@ impl Database {
     ///
     /// A missing file is handled by SQLite itself: opening with
     /// `SQLITE_OPEN_READ_ONLY` (and no `SQLITE_OPEN_CREATE`) errors with
-    /// `SQLITE_CANTOPEN` and creates nothing. That open error is mapped to the
-    /// same descriptive `db not found at <path>` message — no TOCTOU
-    /// `path.exists()` pre-check is performed.
+    /// `SQLITE_CANTOPEN` and creates nothing. Check metadata after that
+    /// failure only. Preserve the SQLite error for an existing path and the
+    /// filesystem error if we cannot determine whether the file exists.
     pub fn open_read_only(path: &Path) -> Result<ReadOnlyDb, MemoryError> {
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| match e {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code: rusqlite::ErrorCode::CannotOpen,
-                    ..
-                },
-                _,
-            ) => MemoryError::NotFound(format!("db not found at {}", path.display())),
+            error if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) => {
+                match std::fs::metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        MemoryError::NotFound(format!("db not found at {}", path.display()))
+                    }
+                    Err(e) => MemoryError::Io(e),
+                    Ok(_) => MemoryError::Db(error),
+                }
+            }
             other => MemoryError::Db(other),
         })?;
         conn.busy_timeout(Duration::from_secs(5))?;

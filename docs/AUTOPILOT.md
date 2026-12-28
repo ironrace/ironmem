@@ -903,7 +903,11 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   gives the limit and the name's length and does not repeat the name. The
   name is checked before the database is opened. A name that starts with `-`
   is exit 1 only when `--` comes before it; without `--` it is read as a
-  flag, a usage error.
+  flag, a usage error. All commands that take repository names use this
+  check, including onboarding and approval. Existing invalid names are
+  never renamed automatically. Verify the repository identity, back up
+  the store, and onboard and approve the canonical name in a separate
+  database if a legacy key collides. Use that database consistently.
 - **The database cannot be read.** A path with no file at it is
   `db not found at <path>`; the message points at `--db <path>` and
   `IRONMEM_DB_PATH`, and gives the command that creates a database Autopilot
@@ -936,7 +940,7 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   from the repo name with each `/` written as `-`, so two names that differ
   only in `/` versus `-` (`foo-bar/baz` and `foo/bar-baz`) share one key.
   Every other character that is not a letter, a digit, `.`, `_` or `-` is
-  written as `-` too, and `onboard` takes names `status` refuses (#422), so
+  written as `-` too, and older versions accepted names such as `owner-repo`, so
   `owner/repo` shares its key with an `owner-repo` that was onboarded. The
   `repo` the stored config still holds is what says whose it is. The error
   for a config under the asked name's key depends on that `repo`:
@@ -978,12 +982,7 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   a repo name stored under that key, it is `ironmem autopilot onboard <that
   name> --path . --db <db>`, run from that repo's checkout, then `status`
   with that name: the name first asked about would be refused again, as
-  another spelling of the stored one. For a config whose `repo` is stored
-  under that key and is a name `onboard` takes and `status` refuses
-  (`Owner-Repo`, asked about as `owner/repo`; #422), the error prints no
-  command line: it says to run `onboard` with that name and `--db <db>` from
-  that repo's checkout, then to ask with the name first asked about again,
-  because `status` cannot be asked about the other. If the row holds a `repo`
+  another spelling of the stored one. If the row holds a `repo`
   that cannot be used to replace it under that key, investigate and repair
   the row first. If it holds no `repo` string, use `onboard` with the name
   the repo was onboarded under, which the key gives only as `gate-config:`
@@ -1012,13 +1011,6 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   Neither error gives a command, and both show the `repo` with any control
   character in it escaped. A config under that key that does not parse and
   names another repo is refused the same way, as described above.
-- **1000 or more gate configs are stored and none is under the exact name.**
-  `status` compares fewer than that with the name, so it cannot rule out a
-  config stored under another spelling (#426). A repo asked about by the exact
-  name it was onboarded under is still answered. This error and the next are
-  raised before any stored config is compared with the name, so each is
-  reported in place of the two "another spelling" errors above, whatever
-  those would have named.
 - **A stored gate config is filed under an id that is not its key's, and none
   is under the exact name.** A config is found by an id made from its key,
   and its row also records the key. A row whose id is not the id of the key
@@ -1082,11 +1074,11 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   it is not onboarded; the error says so.
   A three-part name is read as `host/owner/name`. The characters a name may
   hold are listed under exit 1 above.
-- A pending config has `"approved_at": null`. Both fields are reported as
-  stored, and only a row edited by hand can have them disagree. Go by `state`
-  then, as the Lead does: the text report prints `approved: time not recorded`
-  for an approved config with no time, and a note under a pending config that
-  carries one.
+- A pending config must have `"approved_at": null`. An approved config
+  must carry a nonempty approval time. If these disagree, status exits 1
+  and dispatch refuses the config. Re-run `onboard`, check the proposal,
+  then run `approve`. For spelling checks, status streams configurations
+  from one SQLite cursor and retains only possible matches.
 - `manifest_warnings` lists the problems recorded on the proposal; read them
   before running `approve`. It is empty when there are none.
 - When the labels could not be read, `labels` is
@@ -1095,8 +1087,9 @@ Exit 1 has these causes. Every one but the last prints nothing on stdout.
   report when `gh` is missing, exits non-zero (authentication, a rate limit,
   an unknown repo), is killed by a signal, exits 0 without printing a label
   list (nothing at all, something that is not the expected JSON, or a label
-  with no name), or returns 1000 or more labels, a list long enough to have
-  been cut off (#426). It is also the report when `--path` is missing, is not
+  with no name), or returns more than 10,000 labels. The CLI asks for
+  one extra label to detect truncation while bounding API calls and
+  response size. Exactly 10,000 is a complete result. It is also the report when `--path` is missing, is not
   a directory or cannot be examined: `gh` is then not run, and the error says
   so. A `--path` that is a directory this user cannot enter is a failed read
   of another kind: `gh` is started there and the start fails, and the error

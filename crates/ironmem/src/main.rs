@@ -1770,6 +1770,42 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), MemoryError> {
+    if let Commands::Autopilot { cmd } = &cli.command {
+        use ironmem::autopilot::status::RepoName;
+        // Refuse invalid names before opening a writable database, provisioning
+        // a checkout or invoking GitHub. Keep exit 1 and status's diagnostic.
+        match cmd {
+            AutopilotCmd::Lead { repos, .. } | AutopilotCmd::Advance { repos, .. } => {
+                for spec in repos {
+                    if let Some((name, _)) = spec.split_once('=') {
+                        RepoName::parse(name)?;
+                    }
+                }
+            }
+            AutopilotCmd::Queue { repos, .. } => {
+                for name in repos {
+                    RepoName::parse(name)?;
+                }
+            }
+            AutopilotCmd::Reconcile { .. } | AutopilotCmd::Status { .. } => {}
+            AutopilotCmd::Onboard { repo, .. }
+            | AutopilotCmd::Approve { repo, .. }
+            | AutopilotCmd::Run { repo, .. }
+            | AutopilotCmd::Review { repo, .. }
+            | AutopilotCmd::Merge { repo, .. }
+            | AutopilotCmd::Exhaust { repo, .. }
+            | AutopilotCmd::ClearDispatch { repo, .. }
+            | AutopilotCmd::Retry { repo, .. }
+            | AutopilotCmd::Labels { repo, .. }
+            | AutopilotCmd::Supervise { repo, .. }
+            | AutopilotCmd::Advise { repo, .. }
+            | AutopilotCmd::Ask { repo, .. }
+            | AutopilotCmd::Remediate { repo, .. }
+            | AutopilotCmd::Timeout { repo, .. } => {
+                RepoName::parse(repo)?;
+            }
+        }
+    }
     match cli.command {
         Commands::Serve {
             db,

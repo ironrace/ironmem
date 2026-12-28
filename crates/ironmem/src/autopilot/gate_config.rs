@@ -8,7 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::drawers::Drawer;
 use crate::db::read_only::ReadOnlyDb;
 use crate::db::schema::Database;
 use crate::error::MemoryError;
@@ -170,6 +169,16 @@ impl TryFrom<GateConfigShadow> for GateConfig {
     fn try_from(raw: GateConfigShadow) -> Result<Self, Self::Error> {
         validate_gate_commands(&raw.gate_commands)?;
         validate_wall_clock_timeout(raw.wall_clock_timeout_secs)?;
+        let consistent = match raw.state {
+            GateConfigState::Pending => raw.approved_at.is_none(),
+            GateConfigState::Approved => raw
+                .approved_at
+                .as_deref()
+                .is_some_and(|at| !at.trim().is_empty()),
+        };
+        if !consistent {
+            return Err(format!("gate config for {:?} has inconsistent state and approved_at; run onboard then approve", raw.repo));
+        }
         Ok(Self {
             repo: raw.repo,
             state: raw.state,
@@ -214,18 +223,13 @@ fn validate_wall_clock_timeout(secs: Option<u64>) -> Result<(), String> {
 /// The logical-key prefix every gate config's key starts with.
 const GATE_CONFIG_KEY_PREFIX: &str = "gate-config:";
 
-/// The row limit [`stored_gate_configs_read_only`] asks for. A listing that
-/// reaches it may be incomplete, so it is an error: the most that is ever
-/// listed is one fewer.
-const STORED_GATE_CONFIG_LIMIT: usize = 1000;
-
 /// The logical key `repo`'s gate config is stored under. Every name that
 /// reduces to the same [`repo_slug`] has the same key.
 pub(super) fn gate_config_key(repo: &str) -> String {
     format!("{GATE_CONFIG_KEY_PREFIX}{}", repo_slug(repo))
 }
 
-/// One stored gate config, as [`stored_gate_configs_read_only`] lists it.
+/// One stored gate config, as [`visit_gate_configs`] lists it.
 #[derive(Debug)]
 pub(super) enum StoredGateConfig {
     /// A row that parses: the `repo` it holds and the key it is stored
@@ -292,15 +296,11 @@ impl BrokenGateConfig {
     }
 }
 
-/// Why [`stored_gate_configs_read_only`] could not list the stored configs.
+/// Why [`visit_gate_configs`] could not list the stored configs.
 #[derive(Debug)]
 pub(super) enum StoredGateConfigsError {
     /// The read failed.
     Read(MemoryError),
-    /// The listing reached [`STORED_GATE_CONFIG_LIMIT`] rows, so it may be
-    /// incomplete, and an incomplete list cannot show that no near-miss
-    /// exists.
-    LimitReached { limit: usize },
     /// A listed row's id is not the id of the key in its `source_file`. A
     /// read by name finds a row by id alone, so which name reads this row is
     /// not known, and a listing that left it out could not show that no
@@ -326,48 +326,64 @@ pub(super) enum StoredGateConfigsError {
 /// row filed under a key that is not a gate config's is passed over, and a
 /// row whose id and `source_file` disagree is
 /// [`StoredGateConfigsError::Misfiled`], which fails the listing.
-pub(super) fn stored_gate_configs_read_only(
+pub(super) fn visit_gate_configs(
     db: &ReadOnlyDb,
-) -> Result<Vec<StoredGateConfig>, StoredGateConfigsError> {
-    let source_prefix = format!(
+    mut visit: impl FnMut(StoredGateConfig),
+) -> Result<(), StoredGateConfigsError> {
+    let prefix = format!(
         "{}{GATE_CONFIG_KEY_PREFIX}",
         crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX
     );
-    let drawers = db
-        .get_drawers_by_source_prefix(
-            super::WING,
-            super::ROOM,
-            &source_prefix,
-            STORED_GATE_CONFIG_LIMIT,
-        )
+    // One cursor keeps a consistent SQLite snapshot. Never materialize
+    // embeddings or hold unrelated config bodies between iterations.
+    let invalid = db
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, source_file, content FROM drawers
+             WHERE wing=?1 AND room=?2 AND source_file LIKE ?3
+             ORDER BY filed_at DESC, id ASC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![
+                super::WING,
+                super::ROOM,
+                format!("{prefix}%")
+            ])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let source_file: String = row.get(1)?;
+                match Listed::of(&id, &source_file, &prefix) {
+                    Listed::GateConfig { slug } => {
+                        let content: String = row.get(2)?;
+                        visit(match parse_stored(slug, &content) {
+                            Ok(config) => StoredGateConfig::Parsed {
+                                repo: config.repo,
+                                storage_key: format!("{GATE_CONFIG_KEY_PREFIX}{slug}"),
+                            },
+                            Err(broken) => StoredGateConfig::Broken(broken),
+                        });
+                    }
+                    Listed::UnderAnotherKey => {}
+                    Listed::Misfiled => {
+                        return Ok(Some(StoredGateConfigsError::Misfiled { id, source_file }))
+                    }
+                }
+            }
+            Ok(None)
+        })
         .map_err(StoredGateConfigsError::Read)?;
-    if drawers.len() >= STORED_GATE_CONFIG_LIMIT {
-        return Err(StoredGateConfigsError::LimitReached {
-            limit: STORED_GATE_CONFIG_LIMIT,
-        });
+    match invalid {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    let mut stored = Vec::with_capacity(drawers.len());
-    for drawer in &drawers {
-        match Listed::of(drawer, &source_prefix) {
-            Listed::GateConfig { slug } => {
-                stored.push(match parse_stored(slug, &drawer.content) {
-                    Ok(config) => StoredGateConfig::Parsed {
-                        repo: config.repo,
-                        storage_key: format!("{GATE_CONFIG_KEY_PREFIX}{slug}"),
-                    },
-                    Err(broken) => StoredGateConfig::Broken(broken),
-                });
-            }
-            Listed::UnderAnotherKey => {}
-            Listed::Misfiled => {
-                return Err(StoredGateConfigsError::Misfiled {
-                    id: drawer.id.clone(),
-                    source_file: drawer.source_file.clone(),
-                });
-            }
-        }
-    }
-    Ok(stored)
+}
+
+#[cfg(test)]
+fn stored_gate_configs_read_only(
+    db: &ReadOnlyDb,
+) -> Result<Vec<StoredGateConfig>, StoredGateConfigsError> {
+    let mut rows = Vec::new();
+    visit_gate_configs(db, |row| rows.push(row))?;
+    Ok(rows)
 }
 
 /// What a row the listing query returned is, judged by its id, because a
@@ -391,8 +407,7 @@ enum Listed<'a> {
 impl<'a> Listed<'a> {
     /// Classify `drawer`, a row whose `source_file` starts with
     /// `source_prefix` in some letter case.
-    fn of(drawer: &'a Drawer, source_prefix: &str) -> Self {
-        let source = &drawer.source_file;
+    fn of(id: &str, source: &'a str, source_prefix: &str) -> Self {
         let has_the_prefix = source
             .get(..source_prefix.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(source_prefix));
@@ -400,13 +415,13 @@ impl<'a> Listed<'a> {
             return Self::Misfiled;
         }
         let slug = &source[source_prefix.len()..];
-        if drawer.id == logical_drawer_id(&format!("{GATE_CONFIG_KEY_PREFIX}{slug}")) {
+        if id == logical_drawer_id(&format!("{GATE_CONFIG_KEY_PREFIX}{slug}")) {
             return Self::GateConfig { slug };
         }
         // Not the gate-config key's id, so a key spelled in another letter
         // case is another key, with an id of its own.
         let spelled_key = source.strip_prefix(crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX);
-        if spelled_key.is_some_and(|key| drawer.id == logical_drawer_id(key)) {
+        if spelled_key.is_some_and(|key| id == logical_drawer_id(key)) {
             return Self::UnderAnotherKey;
         }
         Self::Misfiled
@@ -562,6 +577,7 @@ pub fn propose_gate_config(
 /// already approved. Errors if no config has ever been proposed — there is
 /// nothing for a human to be approving.
 pub fn approve_gate_config(db: &Database, repo: &str) -> Result<GateConfig, MemoryError> {
+    validate_repo(repo)?;
     db.with_immediate_transaction(|tx| {
         let key = gate_config_key(repo);
         let mut config = match read_current(db, &key)? {
@@ -644,6 +660,7 @@ pub fn wall_clock_timeout(db: &Database, repo: &str) -> Result<Option<u64>, Memo
 
 /// Read `repo`'s current gate config, whatever state it's in.
 pub fn get_gate_config(db: &Database, repo: &str) -> Result<Option<GateConfig>, MemoryError> {
+    validate_repo(repo)?;
     match read_current(db, &gate_config_key(repo))? {
         None => Ok(None),
         Some(drawer) => {
@@ -1443,42 +1460,28 @@ mod tests {
         let (_dir, path) = on_disk_db();
         {
             let db = Database::open(&path).unwrap();
-            testing::store_gate_configs(&db, STORED_GATE_CONFIG_LIMIT - 1);
+            testing::store_gate_configs(&db, 999);
         }
 
         let ro = Database::open_read_only(&path).unwrap();
         let (parsed, broken) = split(stored_gate_configs_read_only(&ro).unwrap());
 
-        assert_eq!(parsed.len(), STORED_GATE_CONFIG_LIMIT - 1);
+        assert_eq!(parsed.len(), 999);
         assert!(broken.is_empty(), "{broken:?}");
     }
 
     #[test]
-    fn a_listing_that_fills_the_limit_is_refused() {
-        // A listing cut off at the limit cannot show that no near-miss
-        // exists, and the query asks for no more rows than the limit, so the
-        // count can reach it and never pass it.
-        let (_dir, path) = on_disk_db();
-        {
-            let db = Database::open(&path).unwrap();
-            testing::store_gate_configs(&db, STORED_GATE_CONFIG_LIMIT);
-        }
-
-        let ro = Database::open_read_only(&path).unwrap();
-        let listed = stored_gate_configs_read_only(&ro);
-
-        assert!(
-            matches!(
-                listed,
-                Err(StoredGateConfigsError::LimitReached {
-                    limit: STORED_GATE_CONFIG_LIMIT
-                })
-            ),
-            "expected the limit, got {}",
-            match &listed {
-                Ok(rows) => format!("a listing of {} rows", rows.len()),
-                Err(err) => format!("{err:?}"),
+    fn listings_at_and_beyond_the_old_limit_are_complete() {
+        for count in [1000, 1001] {
+            let (_dir, path) = on_disk_db();
+            {
+                let db = Database::open(&path).unwrap();
+                testing::store_gate_configs(&db, count);
             }
-        );
+            let ro = Database::open_read_only(&path).unwrap();
+            let (parsed, broken) = split(stored_gate_configs_read_only(&ro).unwrap());
+            assert_eq!(parsed.len(), count);
+            assert!(broken.is_empty());
+        }
     }
 }
