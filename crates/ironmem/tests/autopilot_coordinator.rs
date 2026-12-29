@@ -684,6 +684,17 @@ fn missing_objects_explain_how_to_fetch_exact_shas_without_dispatch() {
             && message.contains(&head),
         "{message}"
     );
+    let out = f.command(true, &["--merge", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let problems = result["problems"].to_string();
+    assert!(
+        problems.contains("git fetch --no-tags REMOTE")
+            && problems.contains(&missing)
+            && problems.contains(&head),
+        "{problems}"
+    );
+    assert!(!f.bin.join("blocked").exists());
     assert!(f.log().is_empty());
 }
 
@@ -1317,6 +1328,34 @@ fn enforce_superseded_pass_and_unreadable_snapshot_never_authorize_merge() {
 }
 
 #[test]
+fn corrupt_review_logs_json_location_without_quoting_the_record() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let source = format!("logical:{}", f.latest().reviews[0]);
+    let changed = f
+        .database()
+        .with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE drawers SET content = ?1 WHERE source_file = ?2 AND superseded_by IS NULL",
+                [r#""private-review-payload""#, &source],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(changed, 1);
+    let output = f.merge_output(&[]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid Autopilot review evidence JSON") && stderr.contains("column"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-review-payload"));
+    let m: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(m["hold"], "missing_evidence");
+    assert!(!m.to_string().contains("private-review-payload"));
+}
+
+#[test]
 fn enforce_dangling_review_evidence_is_a_real_hold() {
     let f = Fixture::new("README.md");
     f.run(false, &[]);
@@ -1332,7 +1371,11 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     assert_eq!(a["merge"]["hold"], "missing_evidence");
     assert!(a["remediation"].is_null());
     assert_eq!(f.log(), "muse\n");
-    let m = f.merge(&[]);
+    let output = f.merge_output(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing review evidence"), "{stderr}");
+    assert!(output.status.success());
+    let m: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(m["hold"], "missing_evidence");
     assert_eq!(m["commented"], true);
     let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
@@ -1710,9 +1753,7 @@ fn enforce_deep_retires_closed_marker() {
         .contains("pr merge"));
 }
 
-#[test]
-fn enforce_moving_base_leaves_issue_ready_to_review_again() {
-    let f = Fixture::new("README.md");
+fn move_base_during_review(f: &Fixture) {
     git(&f.repo, &["commit", "--allow-empty", "-qm", "advance main"]);
     let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
     let body = fs::read_to_string(f.bin.join("snapshot"))
@@ -1723,6 +1764,12 @@ fn enforce_moving_base_leaves_issue_ready_to_review_again() {
     let mut reviewer = fs::read_to_string(&path).unwrap();
     reviewer.push_str("cat \"$dir/new_snapshot\" > \"$dir/snapshot\"\n");
     executable(&path, &reviewer);
+}
+
+#[test]
+fn enforce_moving_base_leaves_issue_ready_to_review_again() {
+    let f = Fixture::new("README.md");
+    move_base_during_review(&f);
     let out = f
         .command(true, &["--merge"])
         .arg("--json")
@@ -1874,4 +1921,37 @@ case "$1 $2" in"#,
     assert_eq!(cached["outcome"]["timed_out"], true);
     assert_eq!(cached["dispatched"], false);
     assert_eq!(f.log(), "hosted\nhosted\nhosted\n");
+}
+
+#[test]
+fn moving_base_does_not_spend_a_fix_round_before_remediation() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    move_base_during_review(&f);
+    let args = ["--merge", "--remediate", "--max-review-rounds", "2"];
+    let out = f.command(true, &args).arg("--json").output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(result["problems"].to_string().contains("base"), "{result}");
+    let issue = IssueRef::new(REPO, 17);
+    assert!(
+        ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
+            .unwrap()
+            .is_none()
+    );
+    let next = f.full(true, &args);
+    assert!(
+        ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
+            .unwrap()
+            .is_some(),
+        "{next}"
+    );
+    assert_eq!(
+        ironmem::autopilot::remediate::review_rounds(&f.database(), &issue, 42)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!f.bin.join("blocked").exists());
+    assert_eq!(f.log(), "muse\nmuse\n");
 }

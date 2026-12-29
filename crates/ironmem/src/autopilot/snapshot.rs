@@ -119,6 +119,19 @@ fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, 
 }
 
 impl Snapshot {
+    /// Check the live tip without copying Git objects again. Retargets and
+    /// head changes have their own dispositions in the final merge guards.
+    pub(super) fn base_advanced(
+        &self,
+        gh: &mut dyn GhRunner,
+        issue: &IssueRef,
+    ) -> Result<bool, Incomplete> {
+        let pr = read(gh, issue, self.key.pr)?.pr;
+        Ok(pr.base_ref_name == self.key.base_branch
+            && pr.head_ref_oid == self.key.head
+            && pr.base_ref.target.oid != self.key.base)
+    }
+
     /// Identity of the exact evidence reviewed.
     pub fn key(&self) -> &SnapshotKey {
         &self.key

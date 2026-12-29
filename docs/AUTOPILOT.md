@@ -1434,6 +1434,11 @@ stops arming fixes and holds the PR for a person instead.
   it was recorded without the commit it read. Each judged review counts
   separately, even at the same head: a manual re-review or a review after
   retargeting the base adds a round without requiring another fix dispatch.
+  Before recording a verdict, the coordinator checks whether the same base
+  branch advanced while the PR head stayed fixed. If so, the paid evidence
+  remains stored, but the stale verdict does not count. Retry with the new
+  base available locally. The final merge and remediation guards still
+  recheck the snapshot because the base can move again after this read.
 - **The limit.** `--max-review-rounds <N>` on `ironmem autopilot advance`.
   The default is 3 and the minimum is 1; `0` is refused. Only `advance` takes
   it, because only `advance` arms fixes; without `--remediate` it has no
@@ -1519,6 +1524,25 @@ Assert `--gate-green` only for a verified green head. Standalone merge needs the
 - A named test can reproduce a defect but cannot establish identical test source on the next head. For automatic replay supply a trusted temporary test such as `--focused-check '{"name":"rollover","file":{"path":"tests/rollover.rs","source":"#[test] fn rollover() { assert_eq!(days::across_midnight(), 1) }"}}'` for a project with that function. Autopilot creates the new file only in the private checkout. Check project code and test source before execution. A private checkout is not a sandbox for untrusted code.
 - `--remediate` prioritizes reproduced defects in the 1,200-character brief, including location, expected and observed results, check command and outcome. For oversized findings, use the brief’s `get_drawer({"id":"..."})` reference with the IronMem MCP server to read the scrubbed report. The ID is also available as `evidence.drawer_id` in JSON. The report omits temporary test source. Review reasons are capped at 4,000 characters and mark any truncation. Later reviewers see a quoted excerpt even without MCP. Hosted comments are included whole or omitted. When the report or brief marks hosted evidence as truncated, read the original review comments on the PR. Before arming a fix, Autopilot rechecks the open PR, branch, head and full snapshot under the issue lock. The original replayable check must pass on a later head. A missing artifact requires human review. Infrastructure failures and reviewer disagreements alone never request a fix.
 - The text report, `--json` evidence, stored assessment and merge record, and hold comment show tier reasons, actual and requested models, reviewed commits, verdicts, costs or unpriced status, findings, check results, missing work and decision. Hold comments are bounded. Use the stored assessment round for the full record. A satisfied evidence decision alone grants no merge authority.
+
+### Upgrading an existing review
+
+1. Before running `advance` or `review`, refresh the trusted checkout. For
+   scheduled runs, fetch from the operator-approved remote before each pass.
+   If an object is missing, use the two commit IDs printed in the error
+   with `git fetch --no-tags REMOTE BASE_SHA HEAD_SHA` in that checkout.
+   Replace `REMOTE` with the trusted remote. Autopilot does not choose a
+   network remote from the implementation checkout. Retry once both objects
+   are available.
+2. A legacy verdict alone cannot authorize a merge. Run a new review using
+   the same database and the intended policy. Allow for reviewer charges
+   and set up the required credentials and focused checks described above.
+   Restore a damaged evidence history from a verified backup before retrying.
+3. For standalone merge, reuse the same database, checkout, reviewer, models,
+   minimum tier, sensitive paths, focused checks, toolchain directory and
+   verification timeout. Keep repeated options in the original order.
+   Rehearse with `--dry-run` and inspect the evidence before requesting a real
+   merge. A human must merge Deep PRs on GitHub.
 
 ### Hold order and recovery
 
@@ -1816,8 +1840,9 @@ That holds only for an issue `advance` tracks: its repo's gate is approved
 and Autopilot has recorded a successful attempt on it. A PR prepared by hand
 and taken through `ironmem autopilot review` and `ironmem autopilot merge`
 has no recorded success, so `advance` skips it as `NoSuccessYet` whatever its
-labels. Its hold comment says so, and names the way back: re-run `ironmem
-autopilot merge … --gate-green` once the PR is approved.
+labels. After approval, repeat the standalone merge with the original
+checkout, database and review policy. Assert `--gate-green` only after
+verifying the gate on the current head.
 
 A human who **requests changes** is not an approval pending: GitHub then
 reports `CHANGES_REQUESTED`, nothing in Autopilot will make the change asked

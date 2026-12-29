@@ -1422,7 +1422,7 @@ fn advance_issue_with(
         };
         let mut done = match (reviewer.settings(), &snapshot) {
             (Some(settings), Some(snapshot)) => {
-                super::coordinator::run(db, snapshot, settings, &request)?
+                super::coordinator::run(db, gh_runner, snapshot, settings, &request)?
             }
             _ => review::review_pr(db, reviewer, &request)?,
         };

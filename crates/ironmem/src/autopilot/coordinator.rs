@@ -199,7 +199,7 @@ pub fn standalone(
         base_branch: &snapshot.key().base_branch,
         ..request.clone()
     };
-    run(db, &snapshot, settings, &request)
+    run(db, gh, &snapshot, settings, &request)
 }
 
 fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
@@ -527,6 +527,7 @@ fn escalate(
 
 pub(super) fn run(
     db: &Database,
+    gh: &mut dyn GhRunner,
     snapshot: &Snapshot,
     settings: &Settings,
     request: &ReviewRequest,
@@ -683,6 +684,18 @@ pub(super) fn run(
     }
     let a = latest(db, key)?;
     let decision = if settle {
+        // Settlement appends a judged review, which immediately affects
+        // the #404 round limit. Keep paid evidence but do not count a
+        // superseded base. initialize() retires it on the next snapshot.
+        if (!a.reviews.is_empty() || a.hosted.is_some())
+            && snapshot
+                .base_advanced(gh, request.issue)
+                .map_err(incomplete)?
+        {
+            return Err(MemoryError::NotReady(
+                "PR base changed during review. Retry for a fresh assessment".into(),
+            ));
+        }
         let (d, id) = evidence::settle_round(
             db,
             &a,

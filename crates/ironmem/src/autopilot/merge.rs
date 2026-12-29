@@ -694,7 +694,17 @@ type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
 /// so a transient failure cannot remove an issue from the ready queue.
 pub(super) fn read_evidence<T>(result: Result<T, MemoryError>) -> Result<Option<T>, MemoryError> {
     match result {
-        Err(MemoryError::Validation(_) | MemoryError::Json(_)) => Ok(None),
+        Err(MemoryError::Validation(reason)) => {
+            let detail = scrub_and_bound(&reason, MAX_LINEAGE_FIELD_CHARS);
+            tracing::warn!(reason = %detail.text, "invalid Autopilot review evidence");
+            Ok(None)
+        }
+        Err(MemoryError::Json(error)) => {
+            // Deserializer messages may quote untrusted record contents.
+            tracing::warn!(category = ?error.classify(), line = error.line(), column = error.column(),
+                "invalid Autopilot review evidence JSON");
+            Ok(None)
+        }
         other => other.map(Some),
     }
 }
@@ -1810,6 +1820,17 @@ fn hold_comment(
     } else {
         ("It", "it", "")
     };
+    // Show a template, never the operator's paths or inline test sources.
+    let resume_merge = || {
+        format!(
+            "After approval, repeat `ironmem autopilot merge {} {} --pr {} <original options>`. \
+Use the same `--db`, `--path`, `--reviewer`, `--model`, `--opus-model`, `--minimum-tier`, \
+`--sensitive-path`, `--focused-check`, `--toolchain-bin` and `--verification-timeout-secs` \
+settings as the review. Preserve the order of repeated options. Add `--gate-green` only \
+after verifying the gate on the current head. Rehearse with `--dry-run` first.",
+            request.issue.repo, request.issue.number, request.pr_number,
+        )
+    };
     let disposition = match disposition {
         HoldDisposition::StaysExhausted => format!(
             "The issue keeps `{}` and Autopilot will not retry it; a human must re-label it \
@@ -1831,12 +1852,9 @@ instead, label it `{blocked}`.",
             resume: ApprovalResume::Relabel,
         } => format!(
             "{still_open}Its labels were left as they are, and they do not queue it for \
-`ironmem autopilot advance`. Once the pull request is approved, re-run `ironmem autopilot \
-merge {repo} {issue} --pr {pr} --gate-green` (asserting the gate only if it is green), or \
-make `{ready}` its only `agent:*` label so the next `advance --merge` pass merges it.",
-            repo = request.issue.repo,
-            issue = request.issue.number,
-            pr = request.pr_number,
+`ironmem autopilot advance`. {resume} Alternatively, make `{ready}` its only `agent:*` label \
+so the next `advance --merge` pass can recheck it.",
+            resume = resume_merge(),
             ready = AgentLabel::Ready.as_str(),
         ),
         HoldDisposition::AwaitsApproval {
@@ -1844,12 +1862,8 @@ make `{ready}` its only `agent:*` label so the next `advance --merge` pass merge
         } => format!(
             "{still_open}Its labels were left as they are. `ironmem autopilot advance` will not \
 pick this issue up whatever its labels: Autopilot has no successful attempt on record for it, \
-or the repository's gate is not approved. Once the pull request is approved, re-run \
-`ironmem autopilot merge {repo} {issue} --pr {pr} --gate-green` (asserting the gate only if \
-it is green).",
-            repo = request.issue.repo,
-            issue = request.issue.number,
-            pr = request.pr_number,
+or the repository's gate is not approved. {resume}",
+            resume = resume_merge(),
         ),
         HoldDisposition::Blocked if hold == &MergeHold::MissingEvidence => format!(
             "{still_open}The issue is labeled `{}`. Check the reviewer settings and review the current snapshot. If saved evidence is unreadable, restore the complete evidence history from a verified backup. A push or label change cannot repair missing records. Once resolved, requeue with `{}`.",
@@ -4263,6 +4277,17 @@ mod tests {
                 resume: ApprovalResume::Relabel,
             },
         );
+        for option in [
+            "--path",
+            "--reviewer",
+            "--model",
+            "--minimum-tier",
+            "--focused-check",
+            "--gate-green",
+        ] {
+            assert!(body.contains(option), "{option} absent: {body}");
+        }
+        assert!(!body.contains("--pr 7 --gate-green`"), "{body}");
         assert!(!body.contains("all it needs"), "{body}");
         assert!(body.contains("ironmem autopilot merge"), "{body}");
         assert!(body.contains("agent:ready"), "{body}");
@@ -4287,9 +4312,20 @@ mod tests {
                 resume: ApprovalResume::MergeCommand,
             },
         );
+        for option in [
+            "--path",
+            "--reviewer",
+            "--model",
+            "--minimum-tier",
+            "--focused-check",
+            "--gate-green",
+        ] {
+            assert!(body.contains(option), "{option} absent: {body}");
+        }
+        assert!(!body.contains("--pr 7 --gate-green`"), "{body}");
         assert!(!body.contains("all it needs"), "{body}");
         assert!(
-            body.contains("ironmem autopilot merge owner/repo 42 --pr 7 --gate-green"),
+            body.contains("ironmem autopilot merge owner/repo 42 --pr 7"),
             "{body}"
         );
         assert!(body.contains("no successful attempt"), "{body}");
