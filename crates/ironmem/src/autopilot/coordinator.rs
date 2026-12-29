@@ -36,6 +36,17 @@ const PR_CHANGED: &str = "PR changed during review";
 const BASE_MOVED: &str = "PR base changed during review";
 const KEEPS_CHANGING: &str = "PR or its base changed during too many reviews in a row";
 
+/// A reviewer may have finished without its vote being saved.
+const REVIEW_INTERRUPTED: &str = "review interrupted";
+/// A check reproduced a defect and its result could not be saved.
+const LOST_REPRODUCTION: &str = "could not save a reproduction by";
+
+/// Whether this says evidence against the commit may have been lost. A new
+/// base or new issue text does not bring it back, so the commit is held.
+pub(super) fn lost_evidence(missing: &str) -> bool {
+    missing == REVIEW_INTERRUPTED || missing.starts_with(LOST_REPRODUCTION)
+}
+
 /// Whether this round's votes are about a PR that has since changed, or a base
 /// that is gone, so they can only hold.
 pub(super) fn outdated(a: &Assessment) -> bool {
@@ -554,6 +565,7 @@ fn runnable(check: &str) -> bool {
     !check.contains("[REDACTED")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify(
     db: &Database,
     repo: &str,
@@ -562,6 +574,7 @@ fn verify(
     settings: &Settings,
     reviews: &[ReviewEvidence],
     carried: &[Artifact],
+    ran: &mut bool,
 ) -> Result<(), MemoryError> {
     let key = &a.key;
     let mut extra = vec![];
@@ -636,7 +649,12 @@ fn verify(
     let total = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
     let started = std::time::Instant::now();
     let done = assessment::check_results(db, key, a.round)?;
-    let mut missing = vec![];
+    let mut missing = a
+        .missing_or_skipped
+        .iter()
+        .filter(|m| lost_evidence(m))
+        .cloned()
+        .collect::<Vec<_>>();
     if a.required_checks.is_empty()
         && evidence::required_evidence(a.tier, settings.selected()).focused_checks
     {
@@ -652,17 +670,31 @@ fn verify(
         };
         let bin = settings.toolchain_bin.as_deref().unwrap_or(Path::new(""));
         let expected = carried.iter().find(|artifact| artifact.check == check);
+        *ran = true;
         let verification =
             focused::verify_replay(snapshot, &gate, &check, bin, expected, remaining);
-        assessment::record_check(
-            db,
-            key,
-            a.round,
-            &CheckEvidence {
-                check,
-                verification,
-            },
-        )?;
+        let reproduced = verification.outcome == focused::Outcome::Reproduced;
+        let lost = format!("{LOST_REPRODUCTION} {}", check.name);
+        let evidence = CheckEvidence {
+            check,
+            verification,
+        };
+        if let Err(error) = assessment::record_check(db, key, a.round, &evidence) {
+            // The check may pass next time, which must not hide this defect.
+            if reproduced {
+                if !missing.contains(&lost) {
+                    missing.push(lost.clone());
+                }
+                if let Err(second) = assessment::mark_incomplete(db, key, a.round, missing) {
+                    tracing::error!(pr = key.pr, error = %second, "{lost}, and could not record that either");
+                }
+                return Err(MemoryError::NotReady(format!("{lost}: {error}")));
+            }
+            return Err(error);
+        }
+        if reproduced {
+            missing.retain(|m| *m != lost);
+        }
     }
     assessment::mark_incomplete(db, key, a.round, missing)
 }
@@ -685,7 +717,7 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
     let started = super::budget::batch_started(db, &batch.date, &batch.id)?;
     super::budget::release_unused_reviews(db, &batch.date, &batch.id)?;
     let missing = if started {
-        vec!["review interrupted".into()]
+        vec![REVIEW_INTERRUPTED.into()]
     } else {
         vec![]
     };
@@ -703,6 +735,7 @@ fn initialize(
     let key = snapshot.key();
     let previous = assessment::latest(db, &key.repo, key.issue, key.pr)?;
     let mut number = 1;
+    let mut lost = vec![];
     if let Some(a) = previous {
         let a = recover(db, a)?;
         if a.resumes(key) {
@@ -712,6 +745,15 @@ fn initialize(
             .round
             .checked_add(1)
             .ok_or_else(|| MemoryError::Validation("assessment round overflow".into()))?;
+        // Once a round has settled, a human has been told.
+        if a.key.same_commit(key) && !a.is_settled() {
+            lost.extend(
+                a.missing_or_skipped
+                    .iter()
+                    .filter(|m| lost_evidence(m))
+                    .cloned(),
+            );
+        }
         if matches!(a.state, State::Incomplete | State::DeferredBudget) {
             assessment::settle(db, &a, State::Held, assessment::SUPERSEDED.into())?;
         }
@@ -737,7 +779,7 @@ fn initialize(
             checks.push(check.clone());
         }
     }
-    let a = Assessment::new(
+    let mut a = Assessment::new(
         number,
         key.clone(),
         selection.tier(),
@@ -745,6 +787,7 @@ fn initialize(
         roles,
         checks,
     );
+    a.missing_or_skipped = lost;
     assessment::create(db, &a)?;
     Ok(a)
 }
@@ -790,6 +833,8 @@ struct Progress {
     refusal: Option<review::ReviewRefusal>,
     /// Whether this call started a reviewer, which may have been charged.
     launched: bool,
+    /// Whether this call ran a focused check.
+    checked: bool,
     settle: bool,
     /// The PR was found changed before the next reviewer started.
     stopped: Option<RetryReason>,
@@ -884,6 +929,7 @@ fn collect(
                 settings,
                 &reviews,
                 &history.replay(),
+                &mut p.checked,
             )?;
             break;
         }
@@ -910,10 +956,7 @@ fn collect(
         }
         // If a controller died between launch and saving evidence, never
         // infer that an already paid session is safe to launch again.
-        if a.missing_or_skipped
-            .iter()
-            .any(|m| m == "review interrupted")
-        {
+        if a.missing_or_skipped.iter().any(|m| lost_evidence(m)) {
             break;
         }
         // Do not pay for a review of a PR that has already moved on.
@@ -1126,6 +1169,7 @@ fn run_round(
         a,
         refusal: None,
         launched: false,
+        checked: false,
         stopped: None,
         saved: vec![],
         unsaved: vec![],
@@ -1246,6 +1290,7 @@ fn run_round(
         follow_up_truncated,
         round: Some(round),
         dispatched: Some(p.launched),
+        checked: p.checked,
         evidence: Some(report),
         assessment: Some(a),
     })

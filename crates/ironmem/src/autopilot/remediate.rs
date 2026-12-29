@@ -262,8 +262,8 @@ fn drop_base_only_repeats(
     pr_number: u64,
     rounds: &mut Vec<RecordedReviewSummary>,
 ) -> Result<(), MemoryError> {
-    use super::assessment;
-    use super::evidence::Decision;
+    use crate::autopilot::assessment;
+    use crate::autopilot::evidence::Decision;
     let mut repeats = Vec::new();
     let mut newer: Option<assessment::Assessment> = None;
     let mut index = 0;
@@ -489,9 +489,13 @@ pub(super) fn refresh_findings(
     let findings = findings
         .filter(|f| !f.trim().is_empty())
         .map(|f| scrub_and_bound(f, MAX_FINDINGS_CHARS).text);
-    let Some(mut fix) =
-        active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, Some(head_sha)))
-    else {
+    let Some(mut fix) = active_remediation(db, issue)?.filter(|fix| {
+        // Two repositories can share one key. See remediation_key().
+        fix.issue
+            .canonical()
+            .eq_ignore_ascii_case(&issue.canonical())
+            && fix.is_for(pr_number, Some(head_sha))
+    }) else {
         return Ok(armed);
     };
     if findings.is_none() || findings == fix.findings {
@@ -532,6 +536,24 @@ pub(super) fn withdraw_remediation(
         pr_number,
         head_sha: fix.head_sha,
     }))
+}
+
+/// End the fix of a PR that landed or closed for good. An unreadable record
+/// cannot be dispatched, so it is logged and must not keep the PR's label or
+/// watch for ever.
+pub(super) fn withdraw_for_ended_pr(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    match withdraw_remediation(db, issue, pr_number, None) {
+        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "cannot read the fix of a PR that ended");
+            Ok(())
+        }
+        result => result.map(drop),
+    }
 }
 
 /// The remediation currently in force on an issue, if any.
@@ -948,6 +970,47 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_repository_that_shares_the_key_cannot_refresh_or_withdraw_a_fix() {
+        let db = db();
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        assert_eq!(remediation_key(&ours), remediation_key(&theirs));
+        for owner in [&ours, &theirs] {
+            upsert_issue_status(
+                &db,
+                &IssueStatus {
+                    issue: owner.clone(),
+                    best_verdict: Some(AttemptOutcome::Success),
+                    best_commit_sha: Some(HEAD.into()),
+                    cumulative_attempt_n: 1,
+                },
+            )
+            .unwrap();
+        }
+        arm_remediation(
+            &db,
+            &ArmRequest {
+                issue: &ours,
+                pr_number: 12,
+                head_sha: HEAD,
+                findings: Some("our finding"),
+                attempt_cap: 5,
+                max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        )
+        .unwrap();
+        let armed = ArmOutcome::AlreadyArmed {
+            pr_number: 12,
+            head_sha: HEAD.into(),
+            dispatches_since: 0,
+        };
+        let result = refresh_findings(&db, &theirs, armed.clone(), Some("their finding"));
+        assert_eq!(result.unwrap(), armed);
+        assert_eq!(withdraw_remediation(&db, &theirs, 12, None).unwrap(), None);
+        let fix = get_remediation(&db, &ours).unwrap().unwrap();
+        assert_eq!(fix.findings.as_deref(), Some("our finding"));
     }
 
     #[test]

@@ -977,15 +977,7 @@ fn clear_if_landed(
         return Ok(false);
     }
     // Before the label, so a failure here is tried again on the next pass.
-    match remediate::withdraw_remediation(db, issue, pr, None) {
-        // An unreadable record cannot be dispatched, so it must not keep the
-        // label for ever.
-        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
-            let error = super::coordinator::without_record_contents(error);
-            tracing::warn!(issue = %issue.canonical(), %error, "cannot read the fix of a landed PR");
-        }
-        result => drop(result?),
-    }
+    remediate::withdraw_for_ended_pr(db, issue, pr)?;
     labels::apply_plan(
         gh,
         issue,
@@ -1236,10 +1228,8 @@ fn took_a_step(advanced: &Advanced) -> bool {
     // finish their round, bought nothing. Charging it would let a few such
     // issues starve every other PR.
     if advanced.review.as_ref().is_some_and(|r| {
-        // Focused checks can take twenty minutes, so those are charged.
-        r.retry.is_some()
-            && !r.dispatched()
-            && r.evidence.as_ref().is_none_or(|e| e.checks.is_empty())
+        // Focused checks can take twenty minutes, so running one is charged.
+        r.retry.is_some() && !r.dispatched() && !r.checked
     }) && advanced.merge.is_none()
     {
         return false;
@@ -1574,10 +1564,16 @@ fn carry_forward(
     // This branch now has another open PR, so the one that fix was for is
     // closed. `Found` means there is exactly one.
     if !config.dry_run && matches!(lookup, PrLookup::Found(_)) {
-        if let Some(fix) = remediate::get_remediation(db, &candidate.issue)?
-            .filter(|fix| fix.pr_number != pr_number)
-        {
-            end_fix(db, advanced, fix.pr_number, None, problems);
+        match remediate::get_remediation(db, &candidate.issue) {
+            Ok(Some(fix)) if fix.pr_number != pr_number => {
+                end_fix(db, advanced, fix.pr_number, None, problems);
+            }
+            Ok(_) => {}
+            // It cannot be dispatched, so it must not stop the review either.
+            Err(error) => problems.push(AdvanceProblem::new(
+                format!("read the fix for {}", candidate.issue.canonical()),
+                super::coordinator::without_record_contents(error),
+            )),
         }
     }
     // #408: post the follow-ups this PR is still owed at its current head —
@@ -1701,8 +1697,9 @@ fn carry_forward(
                 let decision = read.unwrap_or(super::evidence::Decision::Hold);
                 // An earlier review of this commit asked for a fix and nobody
                 // in this one does. A hold with an objection, or without any
-                // votes, does not answer the first review, and neither do votes from only
-                // some of the reviewers.
+                // votes, does not answer the first review. Neither do votes
+                // from only some of the reviewers, or any votes once a check
+                // has reproduced the defect.
                 obsolete_fix = !config.dry_run
                     && read.is_some()
                     && decision != super::evidence::Decision::Remediate
@@ -1710,7 +1707,8 @@ fn carry_forward(
                     && a.is_judged()
                     && super::assessment::review_results(db, &a.key, a.round)?
                         .iter()
-                        .all(|r| r.result.judgment.verdict == ReviewVerdict::Pass);
+                        .all(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+                    && !super::evidence::reproduced_at_head(db, &a.key, a.round)?;
                 if decision == super::evidence::Decision::Remediate {
                     remediation_assessment = Some((a, settings.selected()));
                 }
@@ -1729,9 +1727,6 @@ fn carry_forward(
             _ => return Ok(()),
         });
     }
-    if obsolete_fix {
-        end_fix(db, advanced, pr_number, Some(head_sha), problems);
-    }
     // The review says it has to run again, so nothing may act on it now, even
     // if its round was settled before the step that failed.
     if advanced.review.as_ref().is_some_and(|r| {
@@ -1740,6 +1735,9 @@ fn carry_forward(
             .is_some_and(|retry| retry.reason != review::RetryReason::PrNotOpen)
     }) {
         return Ok(());
+    }
+    if obsolete_fix {
+        end_fix(db, advanced, pr_number, Some(head_sha), problems);
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
@@ -2629,6 +2627,48 @@ mod tests {
             }),
         };
         assert!(!took_a_step(&advanced));
+    }
+
+    #[test]
+    fn only_a_retry_that_ran_something_uses_an_advance_slot() {
+        let issue = IssueRef::new(REPO, 7);
+        for (dispatched, checked) in [(false, false), (false, true), (true, false)] {
+            let outcome = review::ReviewOutcome::did_not_run();
+            let advanced = Advanced {
+                issue: issue.clone(),
+                dispatch_class: "documentation".into(),
+                step: AdvanceStep::Review {
+                    pr_number: 42,
+                    head_sha: "head".into(),
+                    base_branch: "main".into(),
+                    gate_green: true,
+                },
+                review: Some(PrReview {
+                    dispatched: Some(dispatched),
+                    checked,
+                    evidence: None,
+                    assessment: None,
+                    issue: issue.clone(),
+                    pr_number: 42,
+                    decision: review::decide_merge(true, "documentation", outcome.judgment()),
+                    outcome,
+                    record_drawer_id: None,
+                    refusal: None,
+                    retry: Some(review::Retry::new(
+                        review::RetryReason::SnapshotUnread,
+                        "read failed",
+                    )),
+                    follow_up_comment: None,
+                    follow_up_truncated: false,
+                    round: None,
+                }),
+                follow_up_retries: vec![],
+                remediation: None,
+                cleanup: None,
+                merge: None,
+            };
+            assert_eq!(took_a_step(&advanced), dispatched || checked);
+        }
     }
 
     /// Record the lineage success that makes an issue a candidate.

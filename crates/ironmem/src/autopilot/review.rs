@@ -2181,6 +2181,9 @@ pub struct PrReview {
     pub dispatched: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<super::evidence_report::Report>,
+    /// Whether this call ran a focused check, as against reporting saved ones.
+    #[serde(skip)]
+    pub checked: bool,
     /// Available to report builders. Never serialize raw paths or test source.
     #[serde(skip)]
     pub assessment: Option<super::assessment::Assessment>,
@@ -2962,6 +2965,7 @@ pub fn review_pr(
         return Ok(PrReview {
             assessment: None,
             dispatched: None,
+            checked: false,
             evidence: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
@@ -3118,6 +3122,7 @@ pub fn review_pr(
     Ok(PrReview {
         assessment: None,
         dispatched: None,
+        checked: false,
         evidence: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
@@ -4693,6 +4698,7 @@ not json at all
         PrReview {
             assessment: None,
             dispatched: None,
+            checked: false,
             evidence: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,

@@ -143,6 +143,38 @@ impl Report {
                 );
             }
         }
+        // Or it already did at an earlier head, where the round that reproduced
+        // it had no description of its own either. Follow the same artifact.
+        let current = assessment::check_results(db, &a.key, a.round)?;
+        for check in &mut report.checks {
+            if check.outcome != Outcome::Reproduced || !check.replayed_findings.is_empty() {
+                continue;
+            }
+            let Some(artifact) = current
+                .iter()
+                .find(|c| clean(&c.check.name) == check.name)
+                .and_then(|c| c.verification.artifact.as_ref())
+            else {
+                continue;
+            };
+            for (index, round) in history.iter().enumerate().rev() {
+                let Some(old) = round.iter().find(|c| {
+                    c.verification.outcome == Outcome::Reproduced
+                        && c.verification.artifact.as_ref() == Some(artifact)
+                }) else {
+                    continue;
+                };
+                check.replayed_findings.extend(
+                    evidence::unverified_findings(db, &old.verification.key, index as u64)?
+                        .into_iter()
+                        .map(|open| open.finding)
+                        .filter(|f| f.proposed_checks.contains(&old.check.name)),
+                );
+                if !check.replayed_findings.is_empty() {
+                    break;
+                }
+            }
+        }
         Ok((report, hold))
     }
 

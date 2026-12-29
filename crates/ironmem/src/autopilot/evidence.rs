@@ -552,6 +552,29 @@ pub(super) fn unverified_findings(
     Ok(open)
 }
 
+/// Whether a check reproduced a defect at this head in any round up to and
+/// including `through`. Only a new commit can fix that.
+pub(super) fn reproduced_at_head(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<bool, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    for round in 1..=through {
+        let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
+            continue;
+        };
+        if a.key.head == key.head
+            && assessment::check_results(db, &a.key, round)?
+                .iter()
+                .any(|c| c.verification.outcome == Outcome::Reproduced)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether every required vote is in and a reported defect is still
 /// unverified. Such a round holds for a human. A reproduced defect still goes
 /// to remediation.
@@ -585,6 +608,10 @@ pub(super) fn settle_round(
     let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
     let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
     let mut outcome = aggregate(&reviews, decision);
+    // It is about a PR that has since changed, so no pass may post it there.
+    if super::coordinator::outdated(supplied) {
+        outcome.follow_up = None;
+    }
     if let Some(hosted) = &supplied.hosted {
         outcome.reason = Some(hosted.reason.clone());
     }

@@ -365,9 +365,12 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.hosted.is_some()
         || a.active_batch.is_some()
         || !a.failures.is_empty()
-        || !a.missing_or_skipped.is_empty()
         || !a.reviews.is_empty()
         || !a.checks.is_empty()
+        // Only what an earlier round stored about lost evidence.
+        || a.missing_or_skipped
+            .iter()
+            .any(|m| !super::coordinator::lost_evidence(m) || clean(m) != *m)
         || a.key.repo.is_empty()
         || a.key.head.is_empty()
         || a.key.pr == 0

@@ -664,7 +664,7 @@ fn execute_live_once(
     gated_head: Option<&str>,
     ended: &std::cell::RefCell<Option<String>>,
 ) -> Result<MergeExecution, MemoryError> {
-    use super::snapshot::Live;
+    use crate::autopilot::snapshot::Live;
     use crate::autopilot::{assessment, coordinator, evidence};
     let no_longer_open = |head: &str| {
         *ended.borrow_mut() = Some(head.to_owned());
@@ -677,15 +677,9 @@ fn execute_live_once(
         let Some(a) = assessment::latest(db, &issue.repo, issue.number, request.pr_number)? else {
             return Ok((None, missing));
         };
-        // An unfinished review needs another run, not a human. Advance has
-        // just run it, so there only a round retired by a crash is refused.
-        // Anything else unfinished holds.
-        let unfinished = if advance_snapshot.is_some() {
-            a.is_superseded()
-        } else {
-            !a.is_settled()
-        };
-        if unfinished && request.round_limit.is_none() {
+        // An unfinished review needs another run, not a human. Under advance
+        // that is a PR that closed during its review and was then reopened.
+        if !a.is_settled() && request.round_limit.is_none() {
             return Err(MemoryError::NotReady(
                 "The last review was set aside before it finished. Review the PR again".into(),
             ));
@@ -869,7 +863,7 @@ fn execute_guarded(
     // nothing about that commit, so do not record one for it.
     let gated_head = gated_head.or(seen.as_deref());
     let other_commit = matches!(&outcome, MergeOutcome::AlreadyMerged { head_sha }
-        if gated_head.is_some_and(|head| !head.eq_ignore_ascii_case(head_sha)));
+        if gated_head.is_none_or(|head| !head.eq_ignore_ascii_case(head_sha)));
     let request = &MergeRequest {
         gate_green: request.gate_green && !other_commit,
         ..*request
@@ -2217,6 +2211,8 @@ pub(super) fn reconcile_deep(
         return Ok(None);
     }
     if pr.state.eq_ignore_ascii_case("closed") && !request.dry_run {
+        // First, so a failure here is tried again on the next pass.
+        super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)?;
         let key = deep_key(&request.issue.repo, request.issue.number, request.pr_number);
         db.delete_drawer(&super::logical_drawer_id(&key))?;
         return Ok(None);
