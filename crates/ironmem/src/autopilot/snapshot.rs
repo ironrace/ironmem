@@ -30,12 +30,23 @@ pub struct SnapshotKey {
 }
 
 impl SnapshotKey {
-    /// A base-only refresh must preserve the head, requirements and policy.
+    /// Whether the two differ, and only in the base tip or merge base. The
+    /// base branch, head, requirements and policy must all match.
     pub(super) fn only_base_changed(&self, live: &Self) -> bool {
         let mut updated = self.clone();
         updated.base.clone_from(&live.base);
         updated.merge_base.clone_from(&live.merge_base);
         self.base != live.base && &updated == live
+    }
+
+    /// Whether this is the same PR, base branch, requirements and policy,
+    /// whatever commits the base and head are at.
+    pub(super) fn only_commits_changed(&self, live: &Self) -> bool {
+        let mut updated = self.clone();
+        updated.base.clone_from(&live.base);
+        updated.merge_base.clone_from(&live.merge_base);
+        updated.head.clone_from(&live.head);
+        &updated == live
     }
 }
 

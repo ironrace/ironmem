@@ -1061,7 +1061,7 @@ fn advance_with(
             }
             Err(e) => problems.push(AdvanceProblem {
                 what: format!("advance {}", candidate.issue.canonical()),
-                detail: e.to_string(),
+                detail: super::coordinator::without_record_contents(e).to_string(),
             }),
         }
     }
@@ -1392,25 +1392,12 @@ fn advance_issue_with(
         )));
     }
 
-    // #408: post the follow-ups this PR is still owed at its current head —
-    // a post that failed, one a process that died after recording its review
-    // never made, and one recorded by the standalone `review` command, which
-    // posts nothing. Before this pass's own review, so that review's
-    // follow-up is posted once, inline, below and not here as well. Under the
-    // issue lock, so two controllers cannot both find one owed and post it
-    // twice. `--dry-run` posts nothing.
-    let follow_up_retries = if config.dry_run {
-        Vec::new()
-    } else {
-        retry_owed_follow_ups(db, gh_runner, candidate, &branch, pr_number, &head_sha)?
-    };
-
     let mut advanced = Advanced {
         issue: candidate.issue.clone(),
         dispatch_class: class,
         step,
         review: None,
-        follow_up_retries,
+        follow_up_retries: Vec::new(),
         remediation: None,
         merge: None,
         cleanup: None,
@@ -1442,7 +1429,7 @@ fn advance_issue_with(
         Err(error) if advanced.did_something() => {
             problems.push(AdvanceProblem {
                 what: format!("advance {}", candidate.issue.canonical()),
-                detail: error.to_string(),
+                detail: super::coordinator::without_record_contents(error).to_string(),
             });
             Ok(advanced)
         }
@@ -1450,7 +1437,8 @@ fn advance_issue_with(
     }
 }
 
-/// The open PR [`carry_forward`] acts on, as read under the issue lock.
+/// The open PR [`carry_forward`] acts on, as read just before the issue lock
+/// was taken. The merge guard reads it again.
 struct PullRequestStep<'a> {
     branch: &'a str,
     lookup: &'a PrLookup,
@@ -1485,6 +1473,25 @@ fn carry_forward(
         gate_green,
         mut issue_lock,
     } = pr;
+    // #408: post the follow-ups this PR is still owed at its current head —
+    // a post that failed, one a process that died after recording its review
+    // never made, and one recorded by the standalone `review` command, which
+    // posts nothing. Before this pass's own review, so that review's
+    // follow-up is posted once, inline, below and not here as well. Under the
+    // issue lock, so two controllers cannot both find one owed and post it
+    // twice. `--dry-run` posts nothing.
+    if !config.dry_run {
+        retry_owed_follow_ups(
+            db,
+            gh_runner,
+            candidate,
+            branch,
+            pr_number,
+            head_sha,
+            &mut advanced.follow_up_retries,
+        )?;
+    }
+
     if let AdvanceStep::Review { base_branch, .. } = &advanced.step {
         if config.dry_run {
             // A rehearsal does not spend money. Reviewing is the one paid
@@ -1796,9 +1803,12 @@ fn carry_forward(
                 // armed for, so do not leave it for the Lead to pay for.
                 // The review is stored: if it still applies, the next pass
                 // arms the same fix again.
-                if matches!(advanced.remediation, Some(ArmOutcome::Armed { .. })) {
-                    remediate::clear_remediation(db, &candidate.issue)?;
-                    advanced.remediation = None;
+                // Report both failures. The first one is the cause.
+                if let Err(e) = withdraw_new_fix(db, advanced) {
+                    problems.push(AdvanceProblem {
+                        what: format!("withdraw the fix for {}", candidate.issue.canonical()),
+                        detail: super::coordinator::without_record_contents(e).to_string(),
+                    });
                 }
                 return Err(error);
             }
@@ -1809,6 +1819,21 @@ fn carry_forward(
             UnconfiguredMerge::GuardChain => merge::exercise_guard_chain(db, gh_runner, &request)?,
         },
     };
+
+    // The PR can also close, merge or change between arming and the guard.
+    if execution.outcome.landed()
+        || matches!(
+            execution.outcome.hold(),
+            Some(
+                merge::MergeHold::PrNotOpen { .. }
+                    | merge::MergeHold::ReviewIsStale { .. }
+                    | merge::MergeHold::BaseBranchMismatch { .. }
+                    | merge::MergeHold::MissingEvidence
+            )
+        )
+    {
+        withdraw_new_fix(db, advanced)?;
+    }
 
     // Released before cleanup, which takes the same lock itself.
     drop(issue_lock.take());
@@ -1822,6 +1847,17 @@ fn carry_forward(
 
     advanced.merge = Some(execution);
     advanced.cleanup = cleanup;
+    Ok(())
+}
+
+/// Clear a fix this pass armed. One armed by an earlier pass is left alone:
+/// the Lead may already be working on it.
+fn withdraw_new_fix(db: &Database, advanced: &mut Advanced) -> Result<(), MemoryError> {
+    if matches!(advanced.remediation, Some(ArmOutcome::Armed { .. })) {
+        remediate::clear_remediation(db, &advanced.issue)?;
+        advanced.remediation = None;
+        tracing::info!(issue = %advanced.issue.canonical(), "withdrew a fix armed in this pass");
+    }
     Ok(())
 }
 
@@ -1849,10 +1885,11 @@ fn retry_owed_follow_ups(
     branch: &str,
     pr_number: u64,
     head_sha: &str,
-) -> Result<Vec<review::FollowUpRetry>, MemoryError> {
+    retries: &mut Vec<review::FollowUpRetry>,
+) -> Result<(), MemoryError> {
     let owed = review::unposted_follow_ups(db, &candidate.issue, pr_number, head_sha)?;
     if owed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     match gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, branch) {
         Ok(PrLookup::Found(pr))
@@ -1863,7 +1900,7 @@ fn retry_owed_follow_ups(
                 pr = pr_number,
                 "the PR is no longer at the head its owed follow-ups are about; posting none"
             );
-            return Ok(Vec::new());
+            return Ok(());
         }
         Err(e) => {
             let error =
@@ -1873,18 +1910,15 @@ fn retry_owed_follow_ups(
                 error = %error,
                 "autopilot could not re-read the PR before posting owed follow-ups"
             );
-            return Ok(owed
-                .into_iter()
-                .map(|owed| review::FollowUpRetry {
-                    review_drawer_id: owed.review_drawer_id,
-                    comment: review::FollowUpComment::Failed {
-                        error: error.clone(),
-                    },
-                })
-                .collect());
+            retries.extend(owed.into_iter().map(|owed| review::FollowUpRetry {
+                review_drawer_id: owed.review_drawer_id,
+                comment: review::FollowUpComment::Failed {
+                    error: error.clone(),
+                },
+            }));
+            return Ok(());
         }
     }
-    let mut retries = Vec::new();
     for owed in owed {
         if let Some(comment) = post_follow_up(
             db,
@@ -1902,7 +1936,7 @@ fn retry_owed_follow_ups(
             });
         }
     }
-    Ok(retries)
+    Ok(())
 }
 
 /// Post one judged review's follow-up as a PR comment, and record that it
@@ -5824,6 +5858,46 @@ skipped: {:?}",
         let (report, gh) = pass_with(&db, &mut ForbiddenReviewer, &cfg, Vec::new());
         assert!(pr_comments(&gh).is_empty(), "seen: {:?}", gh.seen);
         assert!(report.advanced[0].follow_up_retries.is_empty());
+    }
+
+    #[test]
+    fn a_posted_follow_up_is_reported_and_charged_when_the_next_one_fails() {
+        let db = approved_db();
+        record_success(&db, &issue(), Some(GREEN));
+        let (repo, roots) = checkout_with_worktree();
+        let cfg = config(roots.path(), repo.path());
+        let first = reviewed_with_follow_up(&db, GREEN, "rename x");
+        let second = reviewed_with_follow_up(&db, GREEN, "rename y");
+        // Both posts succeed. Recording the second one fails.
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON drawers
+                 WHEN NEW.source_file LIKE '%follow-up-posted:{second}%'
+                 BEGIN SELECT RAISE(ABORT, 'receipt failed'); END;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        let (report, gh) = pass_with(
+            &db,
+            &mut ForbiddenReviewer,
+            &cfg,
+            vec![ok(&pr_list_json(322, GREEN)), ok(""), ok("")],
+        );
+        assert_eq!(pr_comments(&gh).len(), 2, "seen: {:?}", gh.seen);
+        assert!(
+            report.problems[0].detail.contains("receipt failed"),
+            "{:?}",
+            report.problems
+        );
+        assert_eq!(
+            report.advanced[0].follow_up_retries,
+            [review::FollowUpRetry {
+                review_drawer_id: first,
+                comment: review::FollowUpComment::Posted,
+            }]
+        );
+        assert!(took_a_step(&report.advanced[0]));
     }
 
     #[test]

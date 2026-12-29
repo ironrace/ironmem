@@ -22,7 +22,8 @@ pub struct Report {
     pub round: u64,
     pub tier: Tier,
     pub reasons: Vec<Trigger>,
-    /// The selected reviewer, when the tier asks only Opus instead.
+    /// The selected reviewer, when Thorough asks only Opus instead. Never set
+    /// for Claude, which Opus is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced: Option<Slot>,
     pub reviewers: Vec<Reviewer>,
@@ -219,7 +220,9 @@ impl Report {
                 round: a.round,
                 tier: a.tier,
                 reasons,
-                replaced: (selected != Slot::Claude
+                replaced: (a.tier == Tier::Thorough
+                    && selected != Slot::Claude
+                    && a.required_roles.iter().any(|r| r.slot == Slot::Opus)
                     && !a.required_roles.iter().any(|r| r.slot == selected))
                 .then_some(selected),
                 reviewers,

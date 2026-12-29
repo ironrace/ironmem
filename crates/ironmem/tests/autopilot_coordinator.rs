@@ -1367,7 +1367,7 @@ fn corrupt_review_logs_json_location_without_quoting_the_record() {
         String::from_utf8_lossy(&review.stdout),
         String::from_utf8_lossy(&review.stderr)
     );
-    assert!(text.contains("invalid review evidence JSON"), "{text}");
+    assert!(text.contains("invalid stored record JSON"), "{text}");
     assert!(!text.contains("private-review-payload"), "{text}");
 }
 
@@ -2264,11 +2264,13 @@ fn a_partial_pass_does_not_erase_another_roles_objection() {
     let out = f.command(false, &[]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
     assert_eq!(f.latest().reviews.len(), 2);
+    // The first round's risk still asks for Opus, which is unavailable now.
     f.reviewer("muse", "documentation", "pass");
-    move_base_during_review(&f);
-    let out = f.command(false, &[]).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    f.run(false, &[]);
+    assert_eq!(f.latest().tier, Tier::Thorough);
     assert_eq!(f.latest().reviews.len(), 1);
+    snapshot_with_new_base(&f);
     capture_muse_prompt(&f);
     f.run(false, &[]);
     let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
@@ -2477,21 +2479,54 @@ fn a_pr_closed_during_the_remediation_recheck_is_not_armed() {
     assert!(!armed(&f), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
-#[test]
-fn a_finding_on_a_passing_vote_is_rechecked_after_a_base_retry() {
-    let f = Fixture::new("README.md");
-    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"fine","findings":[
+/// Muse passes but reports a defect without proposing a check for it.
+fn pass_with_unverified_finding(f: &Fixture, risk: &str) {
+    let reply = json!({"verdict":"pass","risk_class":risk,"reason":"fine","findings":[
         {"category":"correctness","location":"README.md:7","expected":"one day",
          "observed":"zero days","reproduction_steps":["cross midnight"],"proposed_checks":[]}]});
     let event =
         json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}});
     executable(
         &f.bin.join("muse"),
-        &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho '{event}'\n"),
+        &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho muse >> \"$dir/log\"\necho '{event}'\n"),
     );
-    move_base_during_review(&f);
-    let out = f.command(false, &[]).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+}
+
+#[test]
+fn an_unverified_finding_holds_for_a_human_even_when_the_base_moves() {
+    for after_settlement in [false, true] {
+        let f = Fixture::new("README.md");
+        pass_with_unverified_finding(&f, "documentation");
+        if after_settlement {
+            let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+            move_base_during_review(&f);
+            executable(&f.bin.join("muse"), &muse);
+            stub_pr_view(&f, r#"cat "$FIX/new_snapshot" > "$FIX/snapshot""#);
+        } else {
+            move_base_during_review(&f);
+        }
+        let step = f.full(true, &["--merge"]);
+        assert_eq!(f.latest().state, assessment::State::Held, "{step}");
+        assert!(step["merge"]["hold"].is_string(), "{step}");
+        assert!(f.bin.join("blocked").exists(), "{step}");
+        assert_eq!(f.log(), "muse\n");
+        assert!(!fs::read_to_string(f.bin.join("gh.log"))
+            .unwrap()
+            .contains("pr merge"));
+    }
+}
+
+#[test]
+fn a_finding_on_a_passing_vote_reaches_the_next_reviewer_after_a_base_move() {
+    let f = Fixture::new("README.md");
+    pass_with_unverified_finding(&f, "logic");
+    // Opus is still owed when the base moves, so the round is not judged.
+    f.run(
+        false,
+        &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+    );
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    snapshot_with_new_base(&f);
     f.reviewer("muse", "documentation", "pass");
     capture_muse_prompt(&f);
     f.run(false, &[]);
@@ -2499,6 +2534,123 @@ fn a_finding_on_a_passing_vote_is_rechecked_after_a_base_retry() {
     for item in ["README.md:7", "one day", "zero days", "cross midnight"] {
         assert!(prompt.contains(item), "missing {item}: {prompt}");
     }
+}
+
+#[test]
+fn a_fix_is_withdrawn_when_the_pr_changes_before_the_merge_guard() {
+    for (field, value) in [
+        ("state", "CLOSED"),
+        ("state", "MERGED"),
+        ("headRefOid", "dddddddddddddddddddddddddddddddddddddddd"),
+        ("baseRefName", "release"),
+    ] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        f.run(false, &[]);
+        let mut view: Value =
+            serde_json::from_str(&fs::read_to_string(f.bin.join("view")).unwrap()).unwrap();
+        view[field] = json!(value);
+        fs::write(f.bin.join("later_view"), view.to_string()).unwrap();
+        stub_pr_view(
+            &f,
+            r#"if [ -e "$FIX/viewed" ]; then cat "$FIX/later_view" > "$FIX/view"; fi; touch "$FIX/viewed""#,
+        );
+        let step = f.full(true, &["--merge", "--remediate"]);
+        assert!(!armed(&f), "{field}={value}: {step}");
+        assert!(step["remediation"].is_null(), "{field}={value}: {step}");
+    }
+}
+
+#[test]
+fn a_paid_review_is_reported_when_settling_it_fails() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    let conn = |sql: &str| {
+        drop(f.database());
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    conn(
+        "CREATE TRIGGER reject_settlement BEFORE INSERT ON drawers
+         WHEN NEW.source_file LIKE 'logical:assessment:v1:round:%'
+           AND json_extract(NEW.content, '$.state') IN ('held', 'complete')
+         BEGIN SELECT RAISE(ABORT, 'settlement failed'); END;",
+    );
+    let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+    assert!(
+        result["problems"].to_string().contains("settlement failed"),
+        "{result}"
+    );
+    let review = &result["advanced"][0]["review"];
+    assert_eq!(review["dispatched"], true, "{result}");
+    assert_eq!(
+        review["evidence"]["reviewers"][0]["reason"],
+        "muse independent"
+    );
+    assert!(!armed(&f));
+    conn("DROP TRIGGER reject_settlement");
+    f.full(true, &["--merge", "--remediate"]);
+    assert_eq!(f.log(), "muse\n");
+    assert!(armed(&f));
+}
+
+#[test]
+fn advance_does_not_print_the_contents_of_a_corrupt_review_record() {
+    let f = Fixture::new("README.md");
+    let review = f.run(false, &[]);
+    let id = review["record_drawer_id"].as_str().unwrap().to_owned();
+    let changed = f
+        .database()
+        .with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE drawers SET content = json_replace(content, '$.verdict', 'private-review-payload') WHERE id = ?1",
+                [&id],
+            )?)
+        })
+        .unwrap();
+    assert_eq!(changed, 1);
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"]
+            .to_string()
+            .contains("invalid stored record JSON"),
+        "{result}"
+    );
+    assert!(!result.to_string().contains("private-review-payload"));
+}
+
+#[test]
+fn a_deferred_round_still_prints_the_completed_objection() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "needs_changes");
+    let out = f
+        .command(
+            true,
+            &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+        )
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("the next reviewer was NOT dispatched"),
+        "{text}"
+    );
+    assert!(
+        text.contains("review reason (Muse): muse independent"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_mismatched_merge_reviewer_does_not_claim_opus_replaced_it() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let out = f.merge_output(&["--reviewer", "codex", "--dry-run"]);
+    let merge: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(merge["evidence"].is_object(), "{merge}");
+    assert!(merge["evidence"].get("replaced").is_none(), "{merge}");
 }
 
 #[test]
@@ -2634,4 +2786,101 @@ fn the_merge_recovery_options_exist() {
         );
     }
     assert!(advance.contains("--repo "));
+}
+
+#[test]
+fn an_interrupted_objection_and_its_risk_survive_a_new_head() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "security", "needs_changes");
+    // Leave the round without Opus's vote when the base moves.
+    f.run(
+        false,
+        &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+    );
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    assert_eq!(f.latest().tier, Tier::Deep);
+    snapshot_with_new_base(&f);
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "documentation", "pass");
+    }
+    f.push("more.md", "main");
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(f.latest().tier, Tier::Deep, "{step}");
+    assert_eq!(f.latest().reviews.len(), 2, "{step}");
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("muse independent"), "{prompt}");
+    assert!(step["merge"]["hold"].is_string(), "{step}");
+    // That round is judged, so the next one starts from its own diff.
+    f.push("again.md", "main");
+    f.run(false, &[]);
+    assert_ne!(f.latest().tier, Tier::Deep);
+}
+
+#[test]
+fn a_lower_risk_vote_on_a_retry_does_not_drop_the_tier() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "pass");
+    f.run(
+        false,
+        &["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"],
+    );
+    snapshot_with_new_base(&f);
+    f.reviewer("muse", "documentation", "pass");
+    f.run(false, &[]);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().tier, Tier::Thorough);
+    assert_eq!(f.log(), "muse\nmuse\nclaude\n");
+}
+
+#[test]
+fn a_hosted_objection_reaches_opus_after_a_riskier_push() {
+    let f = Fixture::new("README.md");
+    install_hosted_findings(&f);
+    move_base_during_review(&f);
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap();
+    let moving = gh.replace(
+        "echo gh >>",
+        r#"cat "$FIX/new_snapshot" > "$FIX/snapshot"; echo gh >>"#,
+    );
+    assert_ne!(gh, moving);
+    executable(&path, &moving);
+    let args = ["--reviewer", "codex-github"];
+    let out = f.command(false, &args).output().unwrap();
+    assert!(!out.status.success());
+    f.push("runtime.rs", "main");
+    f.run(false, &args);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(
+        prompt.contains("Recheck hosted Codex objection") && prompt.contains("Incorrect count"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn a_base_retry_posts_no_follow_up() {
+    let f = Fixture::new("README.md");
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"fine","findings":[
+        {"category":"other","location":"README.md:7","expected":"a clearer name",
+         "observed":"rename x","reproduction_steps":["read the line"],"proposed_checks":[]}]});
+    let event =
+        json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}});
+    executable(
+        &f.bin.join("muse"),
+        &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho '{event}'\n"),
+    );
+    move_base_during_review(&f);
+    let result = advance_with_problems(&f, &["--merge"]);
+    let review = &result["advanced"][0]["review"];
+    assert!(
+        review["outcome"]["follow_up"]
+            .as_str()
+            .unwrap()
+            .contains("rename x"),
+        "{result}"
+    );
+    assert!(review["follow_up_comment"].is_null());
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr comment"));
 }

@@ -469,6 +469,26 @@ pub(super) fn aggregate(
     }
 }
 
+/// Whether a reviewer reported a defect that no focused check confirmed or
+/// ruled out. Such a round holds for a human.
+pub(super) fn has_unverified_finding(
+    db: &crate::db::schema::Database,
+    a: &Assessment,
+    selected: Slot,
+) -> Result<bool, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    let reviews = assessment::review_results(db, &a.key, a.round)?;
+    let checks = assessment::check_results(db, &a.key, a.round)?;
+    Ok(reviews
+        .iter()
+        .flat_map(|r| &r.result.judgment.findings)
+        .any(|f| f.category != super::review::structured::Category::Other)
+        && matches!(
+            decide_detailed(a, selected, &reviews, &checks, &[]),
+            DecisionDetail::Hold(HoldReason::UnlinkedFinding | HoldReason::Inconclusive)
+        ))
+}
+
 pub(super) fn settle_round(
     db: &crate::db::schema::Database,
     supplied: &Assessment,

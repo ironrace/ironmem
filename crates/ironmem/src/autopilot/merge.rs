@@ -638,10 +638,20 @@ pub(super) fn execute_live(
         // could not be read. A verified mismatch below is a different case.
         let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
             .map_err(|err| MemoryError::NotReady(err.to_string()))?;
+        if !live.is_open() {
+            // It closed after the first read. The next run sees that state.
+            return Err(MemoryError::NotReady(
+                "PR closed during the merge check. Run the command again".into(),
+            ));
+        }
         if live.key() != &a.key {
             // Only advance can buy a replacement review next pass. A base
             // tip moving under that pass must not remove agent:ready.
-            if advance_snapshot == Some(&a.key) && a.key.only_base_changed(live.key()) {
+            // A finding nobody could verify still goes to a human.
+            if advance_snapshot == Some(&a.key)
+                && a.key.only_base_changed(live.key())
+                && !evidence::has_unverified_finding(db, &a, settings.selected())?
+            {
                 return Err(MemoryError::NotReady(
                     "PR base changed during review. Retry advance for a fresh assessment".into(),
                 ));

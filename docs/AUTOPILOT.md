@@ -1262,7 +1262,7 @@ A model override is not supported.
 ### What a later review round reads and may report (#403)
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
-For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
+For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. A round retired because the PR changed does not. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
 
 A review is a **later round** when the most recent judged review
 of the same PR has structured votes or a recorded risk class, it used the same base branch as the one now under review,
@@ -1366,9 +1366,9 @@ characters of it, on one line; `--json` carries up to 4,000. A successful
 post prints `follow-up: posted as a PR comment`.
 
 The text output also prints one `review reason (<reviewer>):` line for each
-reviewer that asked for changes. A hosted Codex objection, or a review with no
-verdict, prints a single `review reason:` line. Each quotes at most 300
-characters.
+reviewer that asked for changes. If there is none, a hosted Codex objection or
+a review with no verdict prints a single `review reason:` line. Each quotes at
+most 300 characters.
 
 #### When a follow-up is retried (#408)
 
@@ -1417,8 +1417,9 @@ window, and only there, a follow-up can appear twice.
 The standalone `ironmem autopilot review` command posts nothing itself; the
 next `advance` pass that finds the PR at the reviewed head posts its
 follow-up, as above. The exception is a review that must be retried because
-the base moved or the final GitHub read failed: it is not settled, so no
-follow-up is saved, and only the report shows it. It prints
+the base moved or the final GitHub read failed. Its follow-up is not saved for
+posting yet, so only the report shows it. After a failed read, running the
+review again on the same snapshot settles the saved votes and saves it. It prints
 the follow-up as a `follow-up (non-blocking):` entry, or as
 `outcome.follow_up` under `--json`, and under it a `follow-up was cut to
 4000 characters` line when the reviewer wrote more than that. In that text
@@ -1448,9 +1449,13 @@ stops arming fixes and holds the PR for a person instead.
   existing review counting and merge guards. A merged or closed PR reaches
   terminal reconciliation in `advance`.
 - **Base-only retry.** Autopilot stores the paid evidence and reports the
-  votes without counting a stale verdict or posting its follow-up. The next
-  local review receives each reviewer’s latest unanswered objection as context
-  only when the head, requirements, branch and policy still match. A retry
+  votes without counting a stale verdict or posting its follow-up. Until a
+  round is fully judged, each reviewer’s latest unanswered objection or
+  unverified finding goes to the next local review as context, and the review
+  tier does not drop below the risk those reviewers reported. Both survive a
+  new base or head, but not changed requirements, base branch or policy. If a
+  reviewer reported a finding that no check could verify, Autopilot holds the
+  PR for a human instead of retrying. A retry
   after a transient read failure reuses saved votes on the same snapshot.
   Standalone `review` prints the report and exits nonzero when the final
   base check requires a retry, including with `--json`.
@@ -1574,7 +1579,7 @@ Assert `--gate-green` only for a verified green head. Standalone merge needs the
 
 ### Hold order and recovery
 
-Autopilot first recognizes merged or closed PRs and enforces the review-round limit. Next it compares the latest assessment to the live snapshot and recomputes the evidence decision. A failed live snapshot read reports an error and leaves labels alone. If only the base tip moves during `advance`, the issue stays queued for a fresh assessment on the next pass. Changes to the base can require another paid review even at the same PR head. A stale head, retarget, missing or broken evidence reference, disagreement, skipped or inconclusive verification, or a Deep human requirement holds the PR. A real hold comments once and sets `agent:blocked`, preserving `agent:exhausted`. Re-adding only `agent:ready` at the same settled snapshot reuses that assessment, restores the hold without duplicate billing or comment, and does not consume another advance slot. Incomplete work may retry a missing role up to three times, counting the initial attempt. Completed roles are reused.
+Autopilot first recognizes merged or closed PRs and enforces the review-round limit. Next it compares the latest assessment to the live snapshot and recomputes the evidence decision. A failed live snapshot read reports an error and leaves labels alone. If only the base tip moves during `advance`, the issue stays queued for a fresh assessment on the next pass, unless a finding could not be verified. If a pass arms a fix and the merge guard then finds the PR changed, or cannot read it, the pass withdraws that fix. The next pass arms it again if the review still applies. An error late in a pass is listed in `problems`, and `advanced` still shows the review, follow-ups or fix completed before it. Changes to the base can require another paid review even at the same PR head. A stale head, retarget, missing or broken evidence reference, disagreement, skipped or inconclusive verification, or a Deep human requirement holds the PR. A real hold comments once and sets `agent:blocked`, preserving `agent:exhausted`. Re-adding only `agent:ready` at the same settled snapshot reuses that assessment, restores the hold without duplicate billing or comment, and does not consume another advance slot. Incomplete work may retry a missing role up to three times, counting the initial attempt. Completed roles are reused.
 
 If stored evidence is unreadable, a new push or label change cannot repair the missing records. Stop the affected automation and preserve the current database. Recover the complete review history from a verified backup that includes all recorded reproductions and check artifacts. Verify that history before requeuing. If no complete backup exists, keep automatic merging disabled for that PR and have a human review the full change and prior findings. Never delete the assessment to reset a failing check.
 

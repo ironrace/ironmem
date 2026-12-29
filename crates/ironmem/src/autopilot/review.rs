@@ -2436,7 +2436,8 @@ impl PrReview {
     /// comment and the `--json` report say it.
     ///
     /// The reason and the follow-up (#403) are the reviewer's text, already
-    /// scrubbed by [`review_pr`]. Here their control characters are dropped
+    /// scrubbed by [`review_pr`]. Here their control, bidirectional and
+    /// zero-width characters are dropped
     /// and their later lines are indented six spaces, past the report's own
     /// two-space fields, so no part of them reads as a report field or
     /// reaches the terminal as an escape sequence (`report_entry`). The
@@ -2525,6 +2526,15 @@ impl PrReview {
             // that refused the review is "retry when the day rolls over",
             // and the pass stops the issue here rather than letting the
             // merge report it as unreviewed.
+            // An earlier reviewer may already have voted this round.
+            Some(refusal)
+                if self
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|e| !e.reviewers.is_empty()) =>
+            {
+                format!("review: incomplete, the next reviewer was NOT dispatched ({refusal:?}) — the merge was not attempted")
+            }
             Some(refusal) => {
                 format!("review: NOT dispatched ({refusal:?}) — the merge was not attempted")
             }
@@ -2537,7 +2547,7 @@ impl PrReview {
             .flat_map(|e| &e.reviewers)
             .filter(|r| r.verdict == ReviewVerdict::NeedsChanges && !r.reason.is_empty())
             .collect::<Vec<_>>();
-        if self.refusal.is_none() && !objections.is_empty() {
+        if !objections.is_empty() {
             // One line each, so a long objection cannot hide another.
             for r in objections {
                 lines.push(format!(
@@ -2547,7 +2557,8 @@ impl PrReview {
                 ));
             }
         } else if self.refusal.is_none()
-            && ((self.outcome.verdict == Some(ReviewVerdict::NeedsChanges))
+            && ((self.outcome.verdict == Some(ReviewVerdict::NeedsChanges)
+                && self.evidence.as_ref().is_none_or(|e| e.hosted.is_some()))
                 || (self.round.is_none() && self.outcome.risk_class.is_none())
                 || self.assessment.as_ref().is_some_and(|a| {
                     !a.missing_or_skipped.is_empty()
