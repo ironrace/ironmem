@@ -940,7 +940,7 @@ fn live_pr(path: &std::path::Path, fixtures: &std::path::Path) -> String {
     git(path, &["commit", "-qam", "edit"]);
     let head = worktree::resolve_commit(path, "HEAD").unwrap();
     std::fs::write(fixtures.join("snapshot"),serde_json::json!({"data":{"repository":{
-        "pullRequest":{"baseRefName":"main","baseRef":{"target":{"oid":base}},"headRefOid":head},
+        "pullRequest":{"state":"OPEN","baseRefName":"main","baseRef":{"target":{"oid":base}},"headRefOid":head},
         "issue":{"title":"edit","body":"text"}
     }}}).to_string()).unwrap();
     head

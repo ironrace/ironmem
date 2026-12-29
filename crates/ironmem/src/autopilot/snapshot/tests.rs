@@ -16,7 +16,8 @@ impl GhRunner for Views {
         self.calls += 1;
         assert_eq!(&args[..2], ["api", "graphql"]);
         assert!(args[3].contains("baseRef { target { oid } }"));
-        let json = serde_json::json!({"data":{"repository":{"pullRequest":{"baseRefOid":"stale","baseRef":{"target":{"oid":self.base}},"baseRefName":self.branch,"headRefOid":self.head},"issue":{"title":"Fix typo","body":self.body}}}});
+        assert!(args[3].contains("state"));
+        let json = serde_json::json!({"data":{"repository":{"pullRequest":{"state":"OPEN","baseRefOid":"stale","baseRef":{"target":{"oid":self.base}},"baseRefName":self.branch,"headRefOid":self.head},"issue":{"title":"Fix typo","body":self.body}}}});
         Ok(GhOutput {
             stdout: json.to_string(),
             stderr: String::new(),
@@ -66,6 +67,26 @@ fn fixture() -> (TempDir, Views) {
 fn resolve(dir: &Path, views: &mut Views) -> Result<Snapshot, Incomplete> {
     Snapshot::resolve(views, dir, &IssueRef::new("org/repo", 1), 2, Tier::Standard)
 }
+#[test]
+fn only_a_tip_change_on_the_same_branch_and_head_is_a_base_retry() {
+    let (tmp, mut views) = fixture();
+    let snapshot = resolve(tmp.path(), &mut views).unwrap();
+    let issue = IssueRef::new("org/repo", 1);
+    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    views.base = "f".repeat(40);
+    assert!(snapshot.base_advanced(&mut views, &issue).unwrap());
+    views.body = "new requirements".into();
+    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    views.body.clear();
+    views.branch = "release".into();
+    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    views.branch = "main".into();
+    views.head = "a".repeat(40);
+    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    views.base.clear();
+    assert!(snapshot.base_advanced(&mut views, &issue).is_err());
+}
+
 #[test]
 fn pin_identity_and_raise_only() {
     let (tmp, mut views) = fixture();

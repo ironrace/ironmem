@@ -29,6 +29,16 @@ pub struct SnapshotKey {
     pub minimum: Tier,
 }
 
+impl SnapshotKey {
+    /// A base-only refresh must preserve the head, requirements and policy.
+    pub(super) fn only_base_changed(&self, live: &Self) -> bool {
+        let mut updated = self.clone();
+        updated.base.clone_from(&live.base);
+        updated.merge_base.clone_from(&live.merge_base);
+        self.base != live.base && &updated == live
+    }
+}
+
 #[derive(Debug)]
 /// A resolved PR and its private object repository, removed on drop.
 pub struct Snapshot {
@@ -60,6 +70,7 @@ pub enum Incomplete {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pr {
+    state: String,
     base_ref_name: String,
     base_ref: BaseRef,
     head_ref_oid: String,
@@ -68,6 +79,10 @@ struct Pr {
 struct Requirements {
     title: String,
     body: String,
+}
+
+fn requirements_digest(requirements: &str) -> String {
+    format!("{:x}", Sha256::digest(requirements.as_bytes()))
 }
 
 fn oid(id: &str) -> bool {
@@ -119,17 +134,31 @@ fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, 
 }
 
 impl Snapshot {
-    /// Check the live tip without copying Git objects again. Retargets and
-    /// head changes have their own dispositions in the final merge guards.
+    /// A human merge can itself move the base. Terminal PRs must reach
+    /// the reconciliation path in advance instead of scheduling a retry.
     pub(super) fn base_advanced(
         &self,
         gh: &mut dyn GhRunner,
         issue: &IssueRef,
     ) -> Result<bool, Incomplete> {
-        let pr = read(gh, issue, self.key.pr)?.pr;
-        Ok(pr.base_ref_name == self.key.base_branch
-            && pr.head_ref_oid == self.key.head
-            && pr.base_ref.target.oid != self.key.base)
+        let Repository { pr, issue: req } = read(gh, issue, self.key.pr)?;
+        match pr.state.as_str() {
+            "MERGED" | "CLOSED" => Ok(false),
+            "OPEN"
+                if oid(&pr.base_ref.target.oid)
+                    && oid(&pr.head_ref_oid)
+                    && !pr.base_ref_name.trim().is_empty() =>
+            {
+                let mut live = self.key.clone();
+                live.base_branch = pr.base_ref_name;
+                live.head = pr.head_ref_oid;
+                live.base = pr.base_ref.target.oid;
+                live.requirements_sha256 =
+                    requirements_digest(&format!("{}\n\n{}", req.title, req.body));
+                Ok(self.key.only_base_changed(&live))
+            }
+            _ => Err(Incomplete::Input("PR state or refs")),
+        }
     }
 
     /// Identity of the exact evidence reviewed.
@@ -254,7 +283,7 @@ impl Snapshot {
             base,
             head,
             merge_base,
-            requirements_sha256: format!("{:x}", Sha256::digest(requirements.as_bytes())),
+            requirements_sha256: requirements_digest(&requirements),
             policy_version: tier::POLICY_VERSION,
             policy_sha256,
             minimum,

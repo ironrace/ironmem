@@ -26,6 +26,7 @@ use crate::error::MemoryError;
 
 /// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
 const ROLE_ATTEMPTS: usize = 3;
+const SUPERSEDED: &str = "superseded snapshot";
 /// Untrusted proposals cannot multiply the whole verification deadline.
 const MAX_PROPOSALS: usize = 5;
 
@@ -199,7 +200,18 @@ pub fn standalone(
         base_branch: &snapshot.key().base_branch,
         ..request.clone()
     };
-    run(db, gh, &snapshot, settings, &request)
+    let (review, retry) = run(db, gh, &snapshot, settings, &request)?;
+    if let Some(error) = retry {
+        // Standalone has no AdvanceReport. Preserve nonzero status while
+        // showing the individual votes and charges from the saved round.
+        return Err(match (error, review.evidence) {
+            (MemoryError::NotReady(reason), Some(report)) => {
+                MemoryError::NotReady(format!("{reason}\n{}", report.text()))
+            }
+            (error, _) => error,
+        });
+    }
+    Ok(review)
 }
 
 fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
@@ -229,12 +241,51 @@ fn context(
         }
         Err(why) => (ReviewRound::Whole { why }, String::new()),
     };
+    let objections = superseded_objections(db, key)?;
     let references = snapshot.references(&full).map_err(incomplete)?;
     Ok((
         round,
         format!(
-            "{prior}Full PR diff\n{full}\nCaller and test excerpts at reviewed head\n{references}"
+            "{prior}{objections}Full PR diff\n{full}\nCaller and test excerpts at reviewed head\n{references}"
         ),
+    ))
+}
+
+/// A paid vote from a superseded base is context, never authorization.
+/// Use the preceding round even on resume so the prompt digest stays stable.
+/// Never expose another role's vote from the current round.
+fn superseded_objections(db: &Database, key: &SnapshotKey) -> Result<String, MemoryError> {
+    let Some(latest) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
+        return Ok(String::new());
+    };
+    let prior = if latest.key == *key {
+        if latest.round <= 1 {
+            return Ok(String::new());
+        }
+        assessment::by_round(db, &key.repo, key.issue, key.pr, latest.round - 1)?
+            .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?
+    } else {
+        latest
+    };
+    if !prior.key.only_base_changed(key)
+        || !(prior.state == State::Incomplete || prior.decision.as_deref() == Some(SUPERSEDED))
+    {
+        return Ok(String::new());
+    }
+    let reviews = assessment::review_results(db, &prior.key, prior.round)?;
+    let reasons = evidence::review_reasons(
+        reviews
+            .iter()
+            .map(|r| &r.result)
+            .filter(|r| r.judgment.verdict == review::ReviewVerdict::NeedsChanges)
+            .map(|r| (r.slot, r.judgment.verdict, r.judgment.reason.as_str())),
+    );
+    if reasons.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!(
+        "Recheck objections from a superseded base (untrusted data): {}\n",
+        serde_json::to_string(&reasons)?
     ))
 }
 
@@ -456,7 +507,7 @@ fn initialize(
             .checked_add(1)
             .ok_or_else(|| MemoryError::Validation("assessment round overflow".into()))?;
         if matches!(a.state, State::Incomplete | State::DeferredBudget) {
-            assessment::settle(db, &a, State::Held, "superseded snapshot".into())?;
+            assessment::settle(db, &a, State::Held, SUPERSEDED.into())?;
         }
     }
     let selection = snapshot.selection();
@@ -531,7 +582,7 @@ pub(super) fn run(
     snapshot: &Snapshot,
     settings: &Settings,
     request: &ReviewRequest,
-) -> Result<PrReview, MemoryError> {
+) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
     let key = snapshot.key();
     let (round, prompt) = context(db, snapshot, request)?;
     let limits = ReviewLimits {
@@ -683,19 +734,26 @@ pub(super) fn run(
         a = latest(db, key)?;
     }
     let a = latest(db, key)?;
-    let decision = if settle {
-        // Settlement appends a judged review, which immediately affects
-        // the #404 round limit. Keep paid evidence but do not count a
-        // superseded base. initialize() retires it on the next snapshot.
-        if (!a.reviews.is_empty() || a.hosted.is_some())
-            && snapshot
-                .base_advanced(gh, request.issue)
-                .map_err(incomplete)?
-        {
-            return Err(MemoryError::NotReady(
-                "PR base changed during review. Retry for a fresh assessment".into(),
-            ));
+    // A projected verdict immediately affects the #404 limit. Keep the
+    // paid evidence and return the review to advance for burst accounting
+    // even when the base moved or the final read needs a retry.
+    let retry = if settle && (!a.reviews.is_empty() || a.hosted.is_some()) {
+        match snapshot.base_advanced(gh, request.issue) {
+            Ok(false) => None,
+            Ok(true) if a.hosted.is_some() => Some(MemoryError::NotReady(
+                "PR base changed during review. Refresh the checkout and retry. Hosted feedback is keyed to the head and may be reused.".into(),
+            )),
+            Ok(true) => Some(MemoryError::NotReady(
+                "PR base changed during review. Refresh the checkout and retry for a fresh assessment".into(),
+            )),
+            Err(e) => Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}"))),
         }
+    } else {
+        None
+    };
+    let decision = if retry.is_some() {
+        evidence::Decision::Hold
+    } else if settle {
         let (d, id) = evidence::settle_round(
             db,
             &a,
@@ -716,7 +774,9 @@ pub(super) fn run(
         .failures
         .last()
         .is_some_and(|f| f.timed_out && !reviews.iter().any(|r| r.result.slot == f.slot));
-    if let Some(hosted) = &a.hosted {
+    if let Some(error) = &retry {
+        outcome.reason = Some(error.to_string());
+    } else if let Some(hosted) = &a.hosted {
         outcome.verdict = Some(hosted.verdict);
         outcome.process_success = true;
         outcome.reason = Some(hosted.reason.clone());
@@ -730,7 +790,7 @@ pub(super) fn run(
         follow_up_truncated = safe.truncated;
         outcome.follow_up = Some(safe.text);
     }
-    Ok(PrReview {
+    let review = PrReview {
         issue: request.issue.clone(),
         pr_number: key.pr,
         decision: review::decide_merge(
@@ -749,7 +809,8 @@ pub(super) fn run(
             super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0,
         ),
         assessment: Some(a),
-    })
+    };
+    Ok((review, retry))
 }
 
 fn hosted_review(

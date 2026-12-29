@@ -641,16 +641,10 @@ pub(super) fn execute_live(
         if live.key() != &a.key {
             // Only advance can buy a replacement review next pass. A base
             // tip moving under that pass must not remove agent:ready.
-            if advance_snapshot == Some(&a.key) && a.key.base != live.key().base {
-                let mut updated = a.key.clone();
-                updated.base.clone_from(&live.key().base);
-                updated.merge_base.clone_from(&live.key().merge_base);
-                if &updated == live.key() {
-                    return Err(MemoryError::NotReady(
-                        "PR base changed during review. Retry advance for a fresh assessment"
-                            .into(),
-                    ));
-                }
+            if advance_snapshot == Some(&a.key) && a.key.only_base_changed(live.key()) {
+                return Err(MemoryError::NotReady(
+                    "PR base changed during review. Retry advance for a fresh assessment".into(),
+                ));
             }
             return Ok((report, missing));
         }
@@ -692,16 +686,20 @@ type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
 
 /// Missing or inconsistent evidence is a hold. Preserve operational errors
 /// so a transient failure cannot remove an issue from the ready queue.
-pub(super) fn read_evidence<T>(result: Result<T, MemoryError>) -> Result<Option<T>, MemoryError> {
+pub(super) fn read_evidence<T>(
+    issue: &IssueRef,
+    pr: u64,
+    result: Result<T, MemoryError>,
+) -> Result<Option<T>, MemoryError> {
     match result {
         Err(MemoryError::Validation(reason)) => {
             let detail = scrub_and_bound(&reason, MAX_LINEAGE_FIELD_CHARS);
-            tracing::warn!(reason = %detail.text, "invalid Autopilot review evidence");
+            tracing::warn!(issue = %issue.canonical(), pr, reason = ?detail.text, "invalid Autopilot review evidence");
             Ok(None)
         }
         Err(MemoryError::Json(error)) => {
             // Deserializer messages may quote untrusted record contents.
-            tracing::warn!(category = ?error.classify(), line = error.line(), column = error.column(),
+            tracing::warn!(issue = %issue.canonical(), pr, category = ?error.classify(), line = error.line(), column = error.column(),
                 "invalid Autopilot review evidence JSON");
             Ok(None)
         }
@@ -718,8 +716,8 @@ fn execute_guarded(
     validate_repo(&request.issue.repo)?;
     let mut evidence = None;
     let (outcome, snapshot) = evaluate(db, gh_runner, request, |gh, pr| {
-        let (report, hold) =
-            read_evidence(guard(gh, pr))?.unwrap_or((None, Some(MergeHold::MissingEvidence)));
+        let (report, hold) = read_evidence(request.issue, request.pr_number, guard(gh, pr))?
+            .unwrap_or((None, Some(MergeHold::MissingEvidence)));
         evidence = report;
         Ok(hold)
     })?;
@@ -1824,9 +1822,10 @@ fn hold_comment(
     let resume_merge = || {
         format!(
             "After approval, repeat `ironmem autopilot merge {} {} --pr {} <original options>`. \
-Use the same `--db`, `--path`, `--reviewer`, `--model`, `--opus-model`, `--minimum-tier`, \
+Use the same `--db` and checkout (`--path` uses the path from `advance --repo`). Repeat the original \
+`--reviewer`, `--model`, `--opus-model`, `--minimum-tier`, \
 `--sensitive-path`, `--focused-check`, `--toolchain-bin` and `--verification-timeout-secs` \
-settings as the review. Preserve the order of repeated options. Add `--gate-green` only \
+settings. Preserve the order of repeated options and confirm `--strategy` and `--delete-branch` before merging. Add `--gate-green` only \
 after verifying the gate on the current head. Rehearse with `--dry-run` first.",
             request.issue.repo, request.issue.number, request.pr_number,
         )
@@ -4259,6 +4258,29 @@ mod tests {
         );
     }
 
+    fn assert_merge_recovery(body: &str) {
+        for option in [
+            "--db",
+            "--path",
+            "--repo",
+            "--dry-run",
+            "--strategy",
+            "--delete-branch",
+            "--sensitive-path",
+            "--opus-model",
+            "--toolchain-bin",
+            "--verification-timeout-secs",
+            "--reviewer",
+            "--model",
+            "--minimum-tier",
+            "--focused-check",
+            "--gate-green",
+        ] {
+            assert!(body.contains(option), "{option} absent: {body}");
+        }
+        assert!(!body.contains("--pr 7 --gate-green`"), "{body}");
+    }
+
     #[test]
     fn an_approval_hold_on_an_unqueued_issue_does_not_promise_advance_will_merge_it() {
         // No label is touched on an approval hold, so an issue `advance`
@@ -4277,17 +4299,7 @@ mod tests {
                 resume: ApprovalResume::Relabel,
             },
         );
-        for option in [
-            "--path",
-            "--reviewer",
-            "--model",
-            "--minimum-tier",
-            "--focused-check",
-            "--gate-green",
-        ] {
-            assert!(body.contains(option), "{option} absent: {body}");
-        }
-        assert!(!body.contains("--pr 7 --gate-green`"), "{body}");
+        assert_merge_recovery(&body);
         assert!(!body.contains("all it needs"), "{body}");
         assert!(body.contains("ironmem autopilot merge"), "{body}");
         assert!(body.contains("agent:ready"), "{body}");
@@ -4312,17 +4324,7 @@ mod tests {
                 resume: ApprovalResume::MergeCommand,
             },
         );
-        for option in [
-            "--path",
-            "--reviewer",
-            "--model",
-            "--minimum-tier",
-            "--focused-check",
-            "--gate-green",
-        ] {
-            assert!(body.contains(option), "{option} absent: {body}");
-        }
-        assert!(!body.contains("--pr 7 --gate-green`"), "{body}");
+        assert_merge_recovery(&body);
         assert!(!body.contains("all it needs"), "{body}");
         assert!(
             body.contains("ironmem autopilot merge owner/repo 42 --pr 7"),

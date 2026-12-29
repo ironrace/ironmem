@@ -1374,6 +1374,10 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     let output = f.merge_output(&[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("missing review evidence"), "{stderr}");
+    assert!(
+        stderr.contains("owner/repo#17") && stderr.contains("42"),
+        "{stderr}"
+    );
     assert!(output.status.success());
     let m: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(m["hold"], "missing_evidence");
@@ -1619,7 +1623,15 @@ fn enforce_reproduced_defect_outweighs_an_inconclusive_check_even_when_held() {
 
 #[test]
 fn enforce_revalidates_before_arming_after_review() {
-    for change in ["push", "merged", "closed", "requirements", "unreadable"] {
+    for change in [
+        "push",
+        "merged",
+        "closed",
+        "merged_moved",
+        "closed_moved",
+        "requirements",
+        "unreadable",
+    ] {
         let f = Fixture::new("README.md");
         f.reviewer("muse", "documentation", "needs_changes");
         let path = f.bin.join("muse");
@@ -1635,16 +1647,21 @@ fn enforce_revalidates_before_arming_after_review() {
                 .unwrap(),
                 &"a".repeat(40),
             ),
-            "merged" | "closed" => view.replace("OPEN", &change.to_uppercase()),
+            "merged" | "closed" | "merged_moved" | "closed_moved" => {
+                view.replace("OPEN", &change.trim_end_matches("_moved").to_uppercase())
+            }
             _ => view,
         };
         fs::write(f.bin.join("changed"), new_view).unwrap();
         fs::write(
             f.bin.join("changed_snapshot"),
             match change {
+                "merged_moved" | "closed_moved" => body
+                    .replace("OPEN", &change.trim_end_matches("_moved").to_uppercase())
+                    .replace(&f.base, &"b".repeat(40)),
                 "unreadable" => String::new(),
                 "requirements" => body.replace("text", "billing"),
-                _ => body,
+                _ => body.clone(),
             },
         )
         .unwrap();
@@ -1671,11 +1688,21 @@ fn enforce_revalidates_before_arming_after_review() {
         if change == "unreadable" {
             assert!(!result["problems"].as_array().unwrap().is_empty());
             assert!(!f.bin.join("blocked").exists());
+            assert!(result["advanced"][0]["merge"].is_null());
+            assert_eq!(f.latest().reviews.len(), 1);
+            fs::write(f.bin.join("snapshot"), body).unwrap();
+            let retry = f.full(true, &["--merge", "--remediate"]);
+            assert!(!retry["remediation"].is_null(), "{retry}");
+            assert_eq!(
+                f.log(),
+                "muse\n",
+                "a read failure must not rebill the reviewer"
+            );
         } else {
             assert_eq!(result["problems"], json!([]));
             assert_eq!(
                 result["advanced"][0]["merge"]["outcome"],
-                if change == "merged" {
+                if matches!(change, "merged" | "merged_moved") {
                     "already_merged"
                 } else {
                     "held"
@@ -1778,7 +1805,9 @@ fn enforce_moving_base_leaves_issue_ready_to_review_again() {
     assert!(out.status.success());
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(!f.bin.join("blocked").exists(), "{result}");
-    assert!(result["problems"].to_string().contains("base"));
+    assert!(result["problems"]
+        .to_string()
+        .contains("PR base changed during review"));
     assert!(!fs::read_to_string(f.bin.join("gh.log"))
         .unwrap()
         .contains("pr merge"));
@@ -1932,14 +1961,42 @@ fn moving_base_does_not_spend_a_fix_round_before_remediation() {
     let out = f.command(true, &args).arg("--json").output().unwrap();
     assert!(out.status.success());
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(result["problems"].to_string().contains("base"), "{result}");
+    assert!(
+        result["problems"]
+            .to_string()
+            .contains("PR base changed during review"),
+        "{result}"
+    );
+    assert_eq!(
+        result["advanced"][0]["review"]["evidence"]["reviewers"][0]["verdict"], "needs_changes",
+        "{result}"
+    );
+    assert_eq!(f.latest().reviews.len(), 1);
+    assert!(
+        review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .is_empty()
+    );
     let issue = IssueRef::new(REPO, 17);
     assert!(
         ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
             .unwrap()
             .is_none()
     );
+    let path = f.bin.join("muse");
+    let script = fs::read_to_string(&path).unwrap().replace(
+        "echo muse",
+        r#"while [ "$#" -gt 0 ] && [ "$1" != --prompt-file ]; do shift; done
+cat "$2" > "$dir/retry.prompt"
+echo muse"#,
+    );
+    executable(&path, &script);
     let next = f.full(true, &args);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    assert!(
+        prompt.contains("muse independent") && prompt.contains("superseded base"),
+        "{prompt}"
+    );
     assert!(
         ironmem::autopilot::remediate::get_remediation(&f.database(), &issue)
             .unwrap()
@@ -1954,4 +2011,32 @@ fn moving_base_does_not_spend_a_fix_round_before_remediation() {
     );
     assert!(!f.bin.join("blocked").exists());
     assert_eq!(f.log(), "muse\nmuse\n");
+}
+
+#[test]
+fn standalone_base_retry_keeps_the_vote_without_projecting_it() {
+    let f = Fixture::new("README.md");
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Review round 1") && stderr.contains("unpriced") && stderr.contains("pass"),
+        "{stderr}"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed during review"));
+    assert_eq!(f.latest().reviews.len(), 1);
+    let issue = IssueRef::new(REPO, 17);
+    assert!(review::reviews_for_issue(&f.database(), &issue)
+        .unwrap()
+        .is_empty());
+    let fresh = f.run(false, &[]);
+    assert_eq!(fresh["outcome"]["verdict"], "pass");
+    assert_eq!(f.log(), "muse\nmuse\n");
+    assert_eq!(
+        review::reviews_for_issue(&f.database(), &issue)
+            .unwrap()
+            .len(),
+        1
+    );
 }

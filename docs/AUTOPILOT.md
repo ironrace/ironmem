@@ -1434,11 +1434,19 @@ stops arming fixes and holds the PR for a person instead.
   it was recorded without the commit it read. Each judged review counts
   separately, even at the same head: a manual re-review or a review after
   retargeting the base adds a round without requiring another fix dispatch.
-  Before recording a verdict, the coordinator checks whether the same base
-  branch advanced while the PR head stayed fixed. If so, the paid evidence
-  remains stored, but the stale verdict does not count. Retry with the new
-  base available locally. The final merge and remediation guards still
-  recheck the snapshot because the base can move again after this read.
+  After review and focused checks, the coordinator checks for a base-only
+  change on an open PR. The head, base branch name and issue requirements
+  must still match. A push, retarget or requirements change follows the
+  existing review counting and merge guards. A merged or closed PR reaches
+  terminal reconciliation in `advance`.
+- **Base-only retry.** Autopilot stores the paid evidence and reports the
+  votes without counting a stale verdict or posting its follow-up. The next
+  local review receives the preceding round’s objections as context. Hosted
+  Codex feedback is keyed to the head and may be reused. Fetch the new base
+  before retrying. Each new snapshot can incur new charges under the existing
+  daily and per-pass limits, even at the same head. The remediation round
+  limit does not cap these retries. The final merge and remediation guards
+  still recheck the snapshot because the base can move again after this read.
 - **The limit.** `--max-review-rounds <N>` on `ironmem autopilot advance`.
   The default is 3 and the minimum is 1; `0` is refused. Only `advance` takes
   it, because only `advance` arms fixes; without `--remediate` it has no
@@ -1535,14 +1543,21 @@ Assert `--gate-green` only for a verified green head. Standalone merge needs the
    network remote from the implementation checkout. Retry once both objects
    are available.
 2. A legacy verdict alone cannot authorize a merge. Run a new review using
-   the same database and the intended policy. Allow for reviewer charges
+   the same database and the intended policy. Use standalone `review` for a
+   manually prepared PR. `advance` needs a ready issue, an approved gate and
+   a recorded successful attempt. Resolve any hold before requeuing a blocked
+   issue with `agent:ready`. Allow for reviewer charges
    and set up the required credentials and focused checks described above.
-   Restore a damaged evidence history from a verified backup before retrying.
-3. For standalone merge, reuse the same database, checkout, reviewer, models,
+   Read the local warnings for the issue, PR and validation error or JSON
+   location. Restore a damaged evidence history from a verified backup before
+   retrying.
+3. For standalone merge, set `--path` to the checkout mapped by `advance --repo`
+   or used by `review`. Reuse the same database, reviewer, models,
    minimum tier, sensitive paths, focused checks, toolchain directory and
    verification timeout. Keep repeated options in the original order.
    Rehearse with `--dry-run` and inspect the evidence before requesting a real
-   merge. A human must merge Deep PRs on GitHub.
+   merge. Check `--strategy` and `--delete-branch` before proceeding. A human
+   must merge Deep PRs on GitHub.
 
 ### Hold order and recovery
 

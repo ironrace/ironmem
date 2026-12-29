@@ -453,7 +453,7 @@ pub(super) fn review_snapshot_argv(
         [host, owner, name] => (Some(*host), *owner, *name),
         _ => return Err(MemoryError::Validation("expected [host/]owner/repo".into())),
     };
-    const QUERY: &str = "query($owner:String!, $name:String!, $pr:Int!, $issue:Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$pr) { baseRefName baseRef { target { oid } } headRefOid } issue(number:$issue) { title body } } }";
+    const QUERY: &str = "query($owner:String!, $name:String!, $pr:Int!, $issue:Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$pr) { state baseRefName baseRef { target { oid } } headRefOid } issue(number:$issue) { title body } } }";
     let mut args = vec![
         "api".into(),
         "graphql".into(),

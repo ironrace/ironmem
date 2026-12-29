@@ -728,7 +728,7 @@ fn next_step_for_snapshot(
         gate_green,
     };
     let assessment = if key.is_some() {
-        let Some(valid) = merge::read_evidence(assessment)? else {
+        let Some(valid) = merge::read_evidence(&candidate.issue, pr.number, assessment)? else {
             return Ok(merge_step());
         };
         valid
@@ -1031,7 +1031,15 @@ fn advance_with(
             });
             continue;
         }
-        match advance_issue_with(db, gh_runner, reviewer, &candidate, config, unconfigured) {
+        match advance_issue_with(
+            db,
+            gh_runner,
+            reviewer,
+            &candidate,
+            config,
+            unconfigured,
+            &mut problems,
+        ) {
             Ok(step) => {
                 if took_a_step(&step) {
                     carried += 1;
@@ -1244,6 +1252,7 @@ fn advance_issue_with(
     candidate: &Candidate,
     config: &AdvanceConfig,
     unconfigured: UnconfiguredMerge,
+    problems: &mut Vec<AdvanceProblem>,
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
@@ -1422,7 +1431,15 @@ fn advance_issue_with(
         };
         let mut done = match (reviewer.settings(), &snapshot) {
             (Some(settings), Some(snapshot)) => {
-                super::coordinator::run(db, gh_runner, snapshot, settings, &request)?
+                let (review, retry) =
+                    super::coordinator::run(db, gh_runner, snapshot, settings, &request)?;
+                if let Some(error) = retry {
+                    problems.push(AdvanceProblem {
+                        what: format!("advance {}", candidate.issue.canonical()),
+                        detail: error.to_string(),
+                    });
+                }
+                review
             }
             _ => review::review_pr(db, reviewer, &request)?,
         };
@@ -1465,12 +1482,11 @@ fn advance_issue_with(
     // An incomplete assessment cannot fall through to an older verdict.
     // For broken references, let the final merge guard record the hold.
     if let (Some(snapshot), Some(settings)) = (&snapshot, reviewer.settings()) {
-        let current = merge::read_evidence(super::assessment::latest(
-            db,
-            &candidate.issue.repo,
-            candidate.issue.number,
+        let current = merge::read_evidence(
+            &candidate.issue,
             pr_number,
-        ))?;
+            super::assessment::latest(db, &candidate.issue.repo, candidate.issue.number, pr_number),
+        )?;
         current_evidence = Some(match current {
             None => super::evidence::Decision::Hold,
             Some(Some(a))
@@ -1480,11 +1496,11 @@ fn advance_issue_with(
                         super::assessment::State::Complete | super::assessment::State::Held
                     ) =>
             {
-                let decision = merge::read_evidence(super::evidence::decide_stored(
-                    db,
-                    &a.key,
-                    settings.selected(),
-                ))?
+                let decision = merge::read_evidence(
+                    &candidate.issue,
+                    pr_number,
+                    super::evidence::decide_stored(db, &a.key, settings.selected()),
+                )?
                 .unwrap_or(super::evidence::Decision::Hold);
                 if decision == super::evidence::Decision::Remediate {
                     remediation_assessment = Some((a, settings.selected()));
@@ -2166,6 +2182,7 @@ mod tests {
             candidate,
             config,
             UnconfiguredMerge::GuardChain,
+            &mut vec![],
         )
     }
     use super::*;
