@@ -446,8 +446,9 @@ pub struct Advanced {
     /// JSON when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub follow_up_retries: Vec<review::FollowUpRetry>,
-    /// What rung 11 did about a `needs_changes` verdict. `None` when the
-    /// verdict was not `needs_changes`, or when `--remediate` is off.
+    /// What rung 11 did about a `needs_changes` verdict, or that it cleared a
+    /// fix that no longer applies, which does not need `--remediate`. `None`
+    /// when it did neither.
     pub remediation: Option<ArmOutcome>,
     pub merge: Option<MergeExecution>,
     pub cleanup: Option<Cleanup>,
@@ -761,7 +762,7 @@ fn next_step_for_snapshot(
             a.key.head.eq_ignore_ascii_case(&pr.head_sha)
                 && a.key.base_branch == pr.base_branch
                 && key.is_none_or(|k| *k == a.key)
-                && a.is_settled()
+                && a.is_final()
         }) {
             return Ok(merge_step());
         }
@@ -976,7 +977,15 @@ fn clear_if_landed(
         return Ok(false);
     }
     // Before the label, so a failure here is tried again on the next pass.
-    remediate::withdraw_remediation(db, issue, pr, None)?;
+    match remediate::withdraw_remediation(db, issue, pr, None) {
+        // An unreadable record cannot be dispatched, so it must not keep the
+        // label for ever.
+        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "cannot read the fix of a landed PR");
+        }
+        result => drop(result?),
+    }
     labels::apply_plan(
         gh,
         issue,
@@ -1020,7 +1029,15 @@ fn advance_with(
             }
         };
         for (issue, pr_number) in holds {
-            match reconcile_held(db, gh_runner, config, target, &issue, pr_number) {
+            match reconcile_held(
+                db,
+                gh_runner,
+                config,
+                target,
+                &issue,
+                pr_number,
+                &mut problems,
+            ) {
                 Ok(Some(step)) => advanced.push(step),
                 Ok(None) => {}
                 Err(e) => problems.push(AdvanceProblem::new(
@@ -1094,6 +1111,7 @@ fn reconcile_held(
     target: &super::lead::RepoTarget,
     issue: &IssueRef,
     pr_number: u64,
+    problems: &mut Vec<AdvanceProblem>,
 ) -> Result<Option<Advanced>, MemoryError> {
     let lock = if config.dry_run {
         None
@@ -1131,12 +1149,6 @@ fn reconcile_held(
         return Ok(None);
     };
     // This only answers for a landed PR, so nothing is left to fix.
-    let remediation = if request.dry_run {
-        None
-    } else {
-        remediate::withdraw_remediation(db, issue, pr_number, None)?
-    };
-    drop(lock);
     let candidate = Candidate {
         issue: issue.clone(),
         issue_title: String::new(),
@@ -1144,9 +1156,8 @@ fn reconcile_held(
         risk_label: None,
         green_commit_sha: Some(green),
     };
-    let cleanup = (!request.dry_run && gate_green && execution.label_error.is_none())
-        .then(|| clean_up(db, &candidate, config));
-    Ok(Some(Advanced {
+    let label_cleared = execution.label_error.is_none();
+    let mut advanced = Advanced {
         issue: issue.clone(),
         dispatch_class: "unclassified".into(),
         step: AdvanceStep::Merge {
@@ -1156,10 +1167,17 @@ fn reconcile_held(
         },
         review: None,
         follow_up_retries: vec![],
-        remediation,
+        remediation: None,
         merge: Some(execution),
-        cleanup,
-    }))
+        cleanup: None,
+    };
+    if !request.dry_run {
+        end_fix(db, &mut advanced, pr_number, None, problems);
+    }
+    drop(lock);
+    advanced.cleanup =
+        (!request.dry_run && gate_green && label_cleared).then(|| clean_up(db, &candidate, config));
+    Ok(Some(advanced))
 }
 
 /// Whether this pass actually carried the issue forward, as against
@@ -1217,11 +1235,12 @@ fn took_a_step(advanced: &Advanced) -> bool {
     // A pass that could only report saved votes again, because it could not
     // finish their round, bought nothing. Charging it would let a few such
     // issues starve every other PR.
-    if advanced
-        .review
-        .as_ref()
-        .is_some_and(|r| r.retry.is_some() && !r.dispatched())
-        && advanced.merge.is_none()
+    if advanced.review.as_ref().is_some_and(|r| {
+        // Focused checks can take twenty minutes, so those are charged.
+        r.retry.is_some()
+            && !r.dispatched()
+            && r.evidence.as_ref().is_none_or(|e| e.checks.is_empty())
+    }) && advanced.merge.is_none()
     {
         return false;
     }
@@ -1343,7 +1362,16 @@ fn advance_issue_with(
         // Each of these PRs closed or merged, perhaps between two passes.
         // Nobody should be paid to fix one.
         if !config.dry_run {
-            remediation = withdraw_fix_for_closed_prs(db, gh_runner, candidate, numbers)?;
+            match withdraw_fix_for_closed_prs(db, gh_runner, candidate, numbers) {
+                Ok(withdrawn) => remediation = withdrawn,
+                Err(error) => problems.push(AdvanceProblem::new(
+                    format!(
+                        "withdraw the fix for {}. It is still armed",
+                        candidate.issue.canonical()
+                    ),
+                    error,
+                )),
+            }
         }
     }
 
@@ -1483,7 +1511,7 @@ fn withdraw_fix_for_closed_prs(
     closed: &[u64],
 ) -> Result<Option<ArmOutcome>, MemoryError> {
     let armed_for_one = |db| -> Result<Option<u64>, MemoryError> {
-        Ok(remediate::get_remediation(db, &candidate.issue)?
+        Ok(remediate::active_remediation(db, &candidate.issue)?
             .map(|fix| fix.pr_number)
             .filter(|pr| closed.contains(pr)))
     };
@@ -1543,6 +1571,15 @@ fn carry_forward(
         gate_green,
         mut issue_lock,
     } = pr;
+    // This branch now has another open PR, so the one that fix was for is
+    // closed. `Found` means there is exactly one.
+    if !config.dry_run && matches!(lookup, PrLookup::Found(_)) {
+        if let Some(fix) = remediate::get_remediation(db, &candidate.issue)?
+            .filter(|fix| fix.pr_number != pr_number)
+        {
+            end_fix(db, advanced, fix.pr_number, None, problems);
+        }
+    }
     // #408: post the follow-ups this PR is still owed at its current head —
     // a post that failed, one a process that died after recording its review
     // never made, and one recorded by the standalone `review` command, which
@@ -1664,12 +1701,13 @@ fn carry_forward(
                 let decision = read.unwrap_or(super::evidence::Decision::Hold);
                 // An earlier review of this commit asked for a fix and nobody
                 // in this one does. A hold with an objection, or without any
-                // votes, does not answer the first review.
+                // votes, does not answer the first review, and neither do votes from only
+                // some of the reviewers.
                 obsolete_fix = !config.dry_run
                     && read.is_some()
                     && decision != super::evidence::Decision::Remediate
                     && a.hosted.is_none()
-                    && a.has_votes()
+                    && a.is_judged()
                     && super::assessment::review_results(db, &a.key, a.round)?
                         .iter()
                         .all(|r| r.result.judgment.verdict == ReviewVerdict::Pass);
@@ -1694,14 +1732,14 @@ fn carry_forward(
     if obsolete_fix {
         end_fix(db, advanced, pr_number, Some(head_sha), problems);
     }
-    // This branch now has another open PR, so the one that fix was for is
-    // closed. `Found` means there is exactly one.
-    if !config.dry_run && matches!(lookup, PrLookup::Found(_)) {
-        if let Some(fix) = remediate::get_remediation(db, &candidate.issue)?
-            .filter(|fix| fix.pr_number != pr_number)
-        {
-            end_fix(db, advanced, fix.pr_number, None, problems);
-        }
+    // The review says it has to run again, so nothing may act on it now, even
+    // if its round was settled before the step that failed.
+    if advanced.review.as_ref().is_some_and(|r| {
+        r.retry
+            .as_ref()
+            .is_some_and(|retry| retry.reason != review::RetryReason::PrNotOpen)
+    }) {
+        return Ok(());
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
@@ -1778,18 +1816,25 @@ fn carry_forward(
                     && pr.head_ref_oid == expected.key().head
                     && pr.base_ref_name == expected.key().base_branch
                     && pr.head_ref_name == branch
-                    && {
-                        // The PR can close between the two reads. A failed
-                        // read arms nothing, and the merge guard below reads
-                        // the PR again and says what is wrong.
-                        super::coordinator::resolve(
-                            gh_runner,
-                            &candidate.repo_path,
-                            &candidate.issue,
-                            pr_number,
-                            settings,
-                        )
-                        .is_ok_and(|live| live.is_open() && live.key() == expected.key())
+                    && match super::coordinator::resolve(
+                        gh_runner,
+                        &candidate.repo_path,
+                        &candidate.issue,
+                        pr_number,
+                        settings,
+                    ) {
+                        // The PR can close between the two reads.
+                        Ok(live) => live.is_open() && live.key() == expected.key(),
+                        // A merge can leave nothing to resolve. Otherwise stop
+                        // here: going on without the fix would hold the PR for
+                        // a human over a failed read.
+                        Err(error) => {
+                            let now = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
+                            if now.state.eq_ignore_ascii_case("open") {
+                                return Err(error);
+                            }
+                            false
+                        }
                     }
             }
             #[cfg(test)]

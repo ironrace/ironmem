@@ -77,9 +77,10 @@
 //! pushed a fix that went green. A failed remediation dispatch leaves
 //! `best_commit_sha` untouched (the no-downgrade rule), so the remediation
 //! stays in force and the next tick tries again, up to the cap.
-//! [`super::advance`] also ends one early, by deleting it, once its PR closes
-//! or merges, the merge guard cannot confirm it, or a newer review of the same
-//! commit no longer asks for a fix. This is rung
+//! [`super::advance`] also ends one early, by deleting it, once its PR closes,
+//! merges or is replaced, the merge guard cannot confirm a fix it has just
+//! armed or refreshed, or every reviewer in a newer review of the same commit
+//! passes it. This is rung
 //! 10's lesson 46 pointed at a different question: *the claim is about a
 //! commit, not about a branch or a flag.*
 //!
@@ -207,7 +208,8 @@ pub(crate) fn consecutive_needs_changes<'a>(
 }
 
 /// The rounds [`consecutive_needs_changes`] counts for this PR, read from
-/// storage, newest first.
+/// storage, newest first. A review repeated only because the base moved is
+/// counted once.
 ///
 /// `held_since` is the latest **real** round-limit hold recorded for this
 /// PR. That hold blocks the issue for a human, whose recovery is to re-label

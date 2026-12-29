@@ -428,7 +428,9 @@ enum AutopilotCmd {
     /// If a review that started cannot be settled, this prints the report with
     /// the reason under `retry` and exits nonzero. Run it again. That happens
     /// when the base moves, the PR changes before every reviewer has voted, or
-    /// a check, a GitHub read or a write then fails.
+    /// a check, a GitHub read or a write then fails. A reviewer that times out
+    /// or a budget that runs out is reported as an unfinished review with exit
+    /// status 0. Run that again too.
     Review {
         /// Path to the database
         #[arg(long)]
@@ -3251,7 +3253,8 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     dispatcher.as_mut(),
                     advisor.as_mut(),
                     &config,
-                )?;
+                )
+                .map_err(ironmem::autopilot::coordinator::without_record_contents)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);

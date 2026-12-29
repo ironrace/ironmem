@@ -2190,8 +2190,9 @@ pub struct PrReview {
     pub outcome: ReviewOutcome,
     pub decision: MergeDecision,
     /// The drawer id of the appended review record. `None` when the review
-    /// was refused before it ran (see [`PrReview::dispatched`]), must run
-    /// again (see [`PrReview::retry`]), or left the round unfinished.
+    /// was refused before it ran (see [`PrReview::dispatched`]) or left the
+    /// round unfinished. With [`PrReview::retry`] it is set only if the round
+    /// settled before the step that failed.
     pub record_drawer_id: Option<String>,
     /// Why no reviewer was launched, or `None` when one was.
     ///
@@ -2251,7 +2252,8 @@ pub enum RetryReason {
     PrNotOpen,
     /// The final GitHub read failed. The votes are saved.
     SnapshotUnread,
-    /// A step failed after a reviewer started. Any votes so far are saved.
+    /// A step failed after a reviewer started. Any votes so far are saved, but
+    /// if a reviewer may still have been running the next run holds.
     Interrupted,
     /// A finished vote could not be saved, so the next run may need a human.
     VoteNotSaved,
@@ -2264,7 +2266,7 @@ impl RetryReason {
             Self::PrChanged => "Retry on the current PR",
             Self::PrNotOpen => "The PR is no longer open",
             Self::SnapshotUnread => "Retry the snapshot check (votes saved)",
-            Self::Interrupted => "Retry to finish the round with any saved votes",
+            Self::Interrupted => "Run it again. It may hold for a human",
             Self::VoteNotSaved => "A vote could not be saved. The next run may hold for a human",
         }
     }

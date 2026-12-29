@@ -27,7 +27,8 @@ use crate::error::MemoryError;
 /// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
 const ROLE_ATTEMPTS: usize = 3;
 /// How many reviews in a row of one head may be set aside because the base
-/// moved or the issue was edited. The last one is settled as a hold, so a busy
+/// moved or the issue was edited. Any change under the last one counts, a push
+/// included. That one is settled as a hold, so a busy
 /// PR cannot spend the review budget without telling anyone.
 const MAX_SET_ASIDE: usize = 3;
 const CARRIED_TIER: &str = "carried from review round";
@@ -244,9 +245,8 @@ impl History {
     fn load(db: &Database, key: &SnapshotKey) -> Result<Option<Self>, MemoryError> {
         let current = match assessment::latest(db, &key.repo, key.issue, key.pr)? {
             None => 1,
-            Some(a) if a.key == *key && a.is_settled() => return Ok(None),
-            // A round retired by a crash has this key again. It is history.
-            Some(a) if a.key == *key && !a.is_superseded() => a.round,
+            Some(a) if a.key == *key && a.is_final() => return Ok(None),
+            Some(a) if a.resumes(key) => a.round,
             Some(a) => a.round.saturating_add(1),
         };
         let mut history = Self::default();
@@ -305,7 +305,7 @@ impl History {
 
     /// Reviews of this head, newest first and in a row, that never counted
     /// because the base moved or the issue was edited. Only such a change
-    /// starts another round before this one is judged, so a round needs no
+    /// starts another round before this one is settled, so a round needs no
     /// marker to say so. One can be missing if a write failed.
     fn set_aside(&self, key: &SnapshotKey) -> usize {
         self.rounds
@@ -313,7 +313,7 @@ impl History {
             .rev()
             .map(|(a, _)| a)
             .filter(|a| a.has_votes())
-            .take_while(|a| a.key.same_head(key) && !a.is_judged() && !kept_changing(a))
+            .take_while(|a| a.key.same_head(key) && !a.is_settled())
             .count()
     }
 
@@ -397,7 +397,14 @@ impl History {
         // a check from its name. Settlement independently revalidates the
         // history.
         let mut artifacts: Vec<Artifact> = vec![];
-        for r in evidence::replay_requirements(&self.checks).unwrap_or_default() {
+        let required = evidence::replay_requirements(&self.checks).unwrap_or_else(|error| {
+            tracing::warn!(
+                ?error,
+                "cannot replay earlier reproductions, so the review will hold"
+            );
+            vec![]
+        });
+        for r in required {
             if r.unresolved && !artifacts.iter().any(|old| old.check == r.check) {
                 artifacts.push(r.artifact);
             }
@@ -502,7 +509,13 @@ fn dispatch(
     let mut saved = 0;
     // Stop before paying for another reviewer if the PR has moved on or
     // cannot be read. The caller reads it again and reports which.
-    let proceed = || matches!(snapshot.live(gh, issue), Ok(Live::Unchanged));
+    let proceed = || match snapshot.live(gh, issue) {
+        Ok(live) => live == Live::Unchanged,
+        Err(error) => {
+            tracing::warn!(pr = key.pr, %error, "cannot recheck the PR before the next reviewer");
+            false
+        }
+    };
     let result = round::run_pending(db, &batch, &requests, limits, &mut out, proceed, |result| {
         let r = pending
             .iter()
@@ -535,6 +548,12 @@ fn dispatch(
     result.map(|()| out.failure)
 }
 
+/// A name that looks like a credential is stored redacted, so it can no longer
+/// be run. Its finding stays open and holds the PR.
+fn runnable(check: &str) -> bool {
+    !check.contains("[REDACTED")
+}
+
 fn verify(
     db: &Database,
     repo: &str,
@@ -551,6 +570,7 @@ fn verify(
         .flat_map(|r| &r.result.judgment.findings)
         .filter(|f| f.category != Category::Other)
         .flat_map(|f| &f.proposed_checks)
+        .filter(|name| runnable(name))
     {
         let check = Check {
             name: name.clone(),
@@ -592,6 +612,7 @@ fn verify(
         .into_iter()
         .filter(|open| open.round < a.round)
         .flat_map(|open| open.finding.proposed_checks)
+        .filter(|name| runnable(name))
     {
         let check = Check { name, file: None };
         if extra.len() < room
@@ -684,7 +705,7 @@ fn initialize(
     let mut number = 1;
     if let Some(a) = previous {
         let a = recover(db, a)?;
-        if a.key == *key && !a.is_superseded() {
+        if a.resumes(key) {
             return Ok(a);
         }
         number = a
@@ -1033,6 +1054,9 @@ fn before_settling(
         Some(reason) => reason,
         None if !p.settle || !p.a.has_votes() => return Ok(None),
         None => match snapshot.live(gh, request.issue) {
+            Ok(Live::NotOpen) => {
+                return retry(RetryReason::PrNotOpen, "The PR is no longer open".into())
+            }
             // Every vote is in, but for another commit or other requirements.
             // Settle that as a hold, so the verdict never counts.
             Ok(Live::Changed) => {
@@ -1044,8 +1068,11 @@ fn before_settling(
             }
             // A finding nobody could verify needs a human whether or not the
             // base moved, so settle the hold.
-            _ if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
-                return Ok(None)
+            live if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
+                if let Err(error) = live {
+                    tracing::warn!(pr = p.a.key.pr, %error, "holding for an unverified finding without rechecking the PR");
+                }
+                return Ok(None);
             }
             Ok(Live::BaseMoved) => RetryReason::BaseMoved,
             Ok(_) => return Ok(None),
@@ -1192,6 +1219,10 @@ fn run_round(
         outcome.timed_out = false;
     } else if !a.missing_or_skipped.is_empty() {
         outcome.reason = Some(a.missing_or_skipped.join("; "));
+    }
+    // It is about a PR that has since changed, so do not post it there.
+    if outdated(&a) {
+        outcome.follow_up = None;
     }
     let mut follow_up_truncated = false;
     if let Some(text) = outcome.follow_up.take() {

@@ -170,11 +170,24 @@ impl Assessment {
         !mutable(self) && !self.is_superseded()
     }
 
-    /// Whether it did so with a vote from every required role. A held round
+    /// Whether that decision still answers for this snapshot. A round held
+    /// only because the PR changed under it does not, if the PR changes back.
+    pub(super) fn is_final(&self) -> bool {
+        self.is_settled() && !super::coordinator::outdated(self)
+    }
+
+    /// Whether it is final with a vote from every required role. A held round
     /// can have votes from only some of them.
     pub(super) fn is_judged(&self) -> bool {
-        self.is_settled()
+        self.is_final()
             && (self.hosted.is_some() || self.reviews.len() >= self.required_roles.len())
+    }
+
+    /// Whether a review of `key` continues this round, or reports its result.
+    /// Otherwise it is history. That includes a round of the same snapshot
+    /// retired by a crash.
+    pub(super) fn resumes(&self, key: &SnapshotKey) -> bool {
+        self.key == *key && !self.is_superseded() && (!self.is_settled() || self.is_final())
     }
 
     pub(super) fn has_votes(&self) -> bool {
@@ -183,7 +196,15 @@ impl Assessment {
 }
 
 fn clean(text: &str) -> String {
-    super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
+    super::scrub::scrub_and_bound(&visible(text), super::lineage::MAX_LINEAGE_FIELD_CHARS).text
+}
+
+/// Drop hidden characters before scrubbing, which a secret split by one would
+/// get past, and before storing, so that no output needs to.
+fn visible(text: &str) -> String {
+    text.chars()
+        .filter(|c| !crate::sanitize::is_forgeable_invisible(*c))
+        .collect()
 }
 
 pub(super) fn hosted_notice(pr: u64) -> String {
@@ -193,7 +214,7 @@ pub(super) fn hosted_notice(pr: u64) -> String {
 // Hosted comments are flattened individually at collection. Preserve whole
 // comments that fit, even when an earlier one exceeds the entire allowance.
 pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
-    let (text, _) = super::scrub::scrub_secrets(reason);
+    let (text, _) = super::scrub::scrub_secrets(&visible(reason));
     if text.chars().count() <= limit {
         return text;
     }
@@ -224,7 +245,7 @@ pub(super) fn scrub_result(raw: &ReviewerResult) -> ReviewerResult {
     let mut result = raw.clone();
     result.actual_model = clean(&result.actual_model);
     let mut reason = super::scrub::scrub_and_bound(
-        &result.judgment.reason,
+        &visible(&result.judgment.reason),
         super::lineage::MAX_LINEAGE_FIELD_CHARS,
     );
     if reason.truncated {

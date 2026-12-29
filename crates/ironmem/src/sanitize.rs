@@ -171,7 +171,10 @@ pub fn is_forgeable_invisible(ch: char) -> bool {
         // Bidi embedding/override controls (LRE, RLE, PDF, LRO, RLO).
         | '\u{202A}'..='\u{202E}'
         // Word joiner, invisible operators, and the bidi isolates.
-        | '\u{2060}'..='\u{2069}'
+        // Then the deprecated format controls.
+        | '\u{2060}'..='\u{206F}'
+        // Variation selectors, which can also carry hidden data.
+        | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
         // Zero-width no-break space / BOM.
         | '\u{FEFF}'
         // Tag characters, which can spell out hidden text.
@@ -381,6 +384,9 @@ mod tests {
             '\u{00AD}',
             '\u{034F}',
             '\u{3164}',
+            '\u{206A}',
+            '\u{FE0F}',
+            '\u{E0100}',
             '\u{061C}',
             '\u{180E}',
             '\u{200D}',

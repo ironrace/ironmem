@@ -129,6 +129,20 @@ impl Report {
                 clean(&open.finding.location)
             ));
         }
+        // An earlier reviewer described this defect, and only now did its check
+        // reproduce it. The fix needs that description.
+        let described = evidence::unverified_findings(db, &a.key, a.round.saturating_sub(1))?;
+        for check in &mut report.checks {
+            if check.outcome == Outcome::Reproduced && check.replayed_findings.is_empty() {
+                check.replayed_findings.extend(
+                    described
+                        .iter()
+                        .map(|open| &open.finding)
+                        .filter(|f| f.proposed_checks.iter().any(|n| clean(n) == check.name))
+                        .cloned(),
+                );
+            }
+        }
         Ok((report, hold))
     }
 

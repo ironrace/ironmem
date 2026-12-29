@@ -611,7 +611,18 @@ pub(super) fn execute_live(
     advance_snapshot: Option<&super::snapshot::SnapshotKey>,
 ) -> Result<MergeExecution, MemoryError> {
     let ended = std::cell::RefCell::new(None);
-    let gated = advance_snapshot.map(|key| key.head.clone());
+    // Standalone, the gate was green for the commit that was reviewed. A
+    // landed PR is recorded even if its assessment cannot be read.
+    let reviewed_head = || {
+        let issue = request.issue;
+        crate::autopilot::assessment::latest(db, &issue.repo, issue.number, request.pr_number)
+            .ok()
+            .flatten()
+            .map(|a| a.key.head)
+    };
+    let gated = advance_snapshot
+        .map(|key| key.head.clone())
+        .or_else(reviewed_head);
     let result = execute_live_once(
         db,
         gh,
@@ -666,8 +677,9 @@ fn execute_live_once(
         let Some(a) = assessment::latest(db, &issue.repo, issue.number, request.pr_number)? else {
             return Ok((None, missing));
         };
-        // An unfinished review needs another run, not a human. Advance runs
-        // it itself, so there anything unfinished here is a hold.
+        // An unfinished review needs another run, not a human. Advance has
+        // just run it, so there only a round retired by a crash is refused.
+        // Anything else unfinished holds.
         let unfinished = if advance_snapshot.is_some() {
             a.is_superseded()
         } else {
@@ -2374,14 +2386,14 @@ impl RecordedMergeSummary {
     }
 }
 
-/// Records written before `replaced` existed lack it, so a report that
-/// differs only there is still the same one.
+/// Records written before `replaced` existed lack it, so a report that only
+/// adds it is still the same one.
 fn same_evidence(recorded: Option<&Report>, candidate: Option<&Report>) -> bool {
     match (recorded, candidate) {
         (Some(recorded), Some(candidate)) => {
             recorded
                 == &Report {
-                    replaced: recorded.replaced,
+                    replaced: recorded.replaced.and(candidate.replaced),
                     ..candidate.clone()
                 }
         }
