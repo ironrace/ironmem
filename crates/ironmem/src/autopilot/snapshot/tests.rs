@@ -74,27 +74,27 @@ fn only_a_tip_change_on_the_same_branch_and_head_is_a_base_retry() {
     let (tmp, mut views) = fixture();
     let snapshot = resolve(tmp.path(), &mut views).unwrap();
     let issue = IssueRef::new("org/repo", 1);
-    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    assert!(snapshot.live(&mut views, &issue).unwrap() != Live::BaseMoved);
     views.base = "f".repeat(40);
-    assert!(snapshot.base_advanced(&mut views, &issue).unwrap());
+    assert!(snapshot.live(&mut views, &issue).unwrap() == Live::BaseMoved);
     views.body = "new requirements".into();
-    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    assert!(snapshot.live(&mut views, &issue).unwrap() != Live::BaseMoved);
     views.body.clear();
     views.branch = "release".into();
-    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    assert!(snapshot.live(&mut views, &issue).unwrap() != Live::BaseMoved);
     views.branch = "main".into();
     views.head = "a".repeat(40);
-    assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+    assert!(snapshot.live(&mut views, &issue).unwrap() != Live::BaseMoved);
     views.base.clear();
-    assert!(snapshot.base_advanced(&mut views, &issue).is_err());
+    assert!(snapshot.live(&mut views, &issue).is_err());
     views.base = "deleted".into();
-    assert!(snapshot.base_advanced(&mut views, &issue).is_err());
+    assert!(snapshot.live(&mut views, &issue).is_err());
     for terminal in ["MERGED", "CLOSED"] {
         views.state = terminal;
-        assert!(!snapshot.base_advanced(&mut views, &issue).unwrap());
+        assert!(snapshot.live(&mut views, &issue).unwrap() != Live::BaseMoved);
     }
     views.state = "UNKNOWN";
-    assert!(snapshot.base_advanced(&mut views, &issue).is_err());
+    assert!(snapshot.live(&mut views, &issue).is_err());
 }
 
 #[test]

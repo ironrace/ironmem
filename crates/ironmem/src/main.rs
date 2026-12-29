@@ -425,9 +425,10 @@ enum AutopilotCmd {
     },
     /// Assess the full PR. Thorough requires Opus, Deep also requires an independent review and a human merge.
     ///
-    /// If the review cannot be settled, this prints the report with the reason
-    /// under `retry` and exits nonzero. Run it again. That happens when the PR
-    /// changes during the review, or a check, a GitHub read or a write fails.
+    /// If a review that started cannot be settled, this prints the report with
+    /// the reason under `retry` and exits nonzero. Run it again. That happens
+    /// when the base moves, the PR changes before every reviewer has voted, or
+    /// a check, a GitHub read or a write then fails.
     Review {
         /// Path to the database
         #[arg(long)]

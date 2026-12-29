@@ -27,15 +27,24 @@ use crate::error::MemoryError;
 /// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
 const ROLE_ATTEMPTS: usize = 3;
 /// How many reviews in a row of one head may be set aside because the base
-/// moved. The last one is settled as a hold, so a busy base cannot spend the
-/// review budget without telling anyone.
-const MAX_BASE_MOVES: usize = 3;
+/// moved or the issue was edited. The last one is settled as a hold, so a busy
+/// PR cannot spend the review budget without telling anyone.
+const MAX_SET_ASIDE: usize = 3;
+const CARRIED_TIER: &str = "carried from review round";
+const PR_CHANGED: &str = "PR changed during review";
 const BASE_MOVED: &str = "PR base changed during review";
-const BASE_KEEPS_MOVING: &str = "PR base changed during too many reviews in a row";
+const KEEPS_CHANGING: &str = "PR or its base changed during too many reviews in a row";
 
-/// Whether this round was settled as a hold because the base kept moving.
-pub(super) fn base_kept_moving(a: &Assessment) -> bool {
-    a.missing_or_skipped.iter().any(|m| m == BASE_KEEPS_MOVING)
+/// Whether this round's votes are about a PR that has since changed, or a base
+/// that is gone, so they can only hold.
+pub(super) fn outdated(a: &Assessment) -> bool {
+    kept_changing(a) || a.missing_or_skipped.iter().any(|m| m == PR_CHANGED)
+}
+
+/// Whether this round was settled as a hold because the PR kept changing
+/// under its reviewers.
+pub(super) fn kept_changing(a: &Assessment) -> bool {
+    a.missing_or_skipped.iter().any(|m| m == KEEPS_CHANGING)
 }
 
 /// Untrusted proposals cannot multiply the whole verification deadline.
@@ -259,24 +268,33 @@ impl History {
     ///
     /// Every round at this same head counts, with the tier it ran at, so
     /// moving the base any number of times or editing the issue never lowers
-    /// it. After a push, only the risk reported in rounds that were
+    /// it. If the review settings changed, only the risk its reviewers
+    /// reported or carried counts. After a push, only the risk reported in rounds that were
     /// interrupted since the last judged one still counts.
     fn tier_floor(&self, key: &SnapshotKey) -> Option<(Tier, u64)> {
         let mut floor: Option<(Tier, u64)> = None;
         let mut judged = false;
         for (a, votes) in self.rounds.iter().rev() {
-            let same_head = a.key.same_head(key);
+            let same_commit = a.key.same_commit(key);
             let in_scope = a.key.same_review_scope(key);
             judged |= in_scope && a.is_judged();
-            if !same_head && (judged || !in_scope) {
+            if !same_commit && (judged || !in_scope) {
                 continue;
             }
             let reported = votes
                 .iter()
                 .map(|v| reviewer_risk_floor(v.result.judgment.risk_class))
                 .max();
-            let ran_at = same_head.then_some(a.tier);
-            if let Some(tier) = reported.max(ran_at) {
+            // Other settings can have asked for more depth than these do, but
+            // risk that a reviewer reported earlier still applies.
+            let carried = a
+                .reasons
+                .iter()
+                .filter(|t| same_commit && t.rule.starts_with(CARRIED_TIER))
+                .map(|t| t.tier)
+                .max();
+            let ran_at = a.key.same_head(key).then_some(a.tier);
+            if let Some(tier) = reported.max(carried).max(ran_at) {
                 if floor.is_none_or(|(best, _)| tier > best) {
                     floor = Some((tier, a.round));
                 }
@@ -285,19 +303,17 @@ impl History {
         floor
     }
 
-    /// Reviews of this head, newest first and in a row, that a moving base
-    /// set aside.
-    fn base_moves(&self, key: &SnapshotKey) -> usize {
+    /// Reviews of this head, newest first and in a row, that never counted
+    /// because the base moved or the issue was edited. Only such a change
+    /// starts another round before this one is judged, so a round needs no
+    /// marker to say so. One can be missing if a write failed.
+    fn set_aside(&self, key: &SnapshotKey) -> usize {
         self.rounds
             .iter()
             .rev()
             .map(|(a, _)| a)
             .filter(|a| a.has_votes())
-            .take_while(|a| {
-                a.key.same_head(key)
-                    && !a.is_judged()
-                    && a.missing_or_skipped.iter().any(|m| m == BASE_MOVED)
-            })
+            .take_while(|a| a.key.same_head(key) && !a.is_judged() && !kept_changing(a))
             .count()
     }
 
@@ -442,9 +458,12 @@ fn role(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     db: &Database,
+    gh: &mut dyn GhRunner,
     snapshot: &Snapshot,
+    issue: &IssueRef,
     pending: &[&assessment::ReviewRequest],
     prompt: &str,
     limits: ReviewLimits,
@@ -481,7 +500,10 @@ fn dispatch(
     let batch = claim(db, &a)?;
     let mut out = round::Outcome::default();
     let mut saved = 0;
-    let result = round::run_pending(db, &batch, &requests, limits, &mut out, |result| {
+    // Stop before paying for another reviewer if the PR has moved on or
+    // cannot be read. The caller reads it again and reports which.
+    let proceed = || matches!(snapshot.live(gh, issue), Ok(Live::Unchanged));
+    let result = round::run_pending(db, &batch, &requests, limits, &mut out, proceed, |result| {
         let r = pending
             .iter()
             .find(|r| r.slot == result.slot)
@@ -507,12 +529,9 @@ fn dispatch(
         Ok(())
     });
     progress.launched |= out.launched;
-    progress.unsaved.extend(
-        out.evidence
-            .iter()
-            .skip(saved)
-            .map(assessment::scrub_result),
-    );
+    let mut votes = out.evidence.iter().map(assessment::scrub_result);
+    progress.saved.extend(votes.by_ref().take(saved));
+    progress.unsaved.extend(votes);
     result.map(|()| out.failure)
 }
 
@@ -551,13 +570,31 @@ fn verify(
     }
     // Give an earlier reviewer's open finding another chance to be settled by
     // the check it named. If there is no room, it stays open and holds the PR.
-    for name in evidence::unverified_findings(db, key, a.round)?
+    // Proposals saved before an interruption still take up room.
+    let room = MAX_PROPOSALS.saturating_sub(
+        a.required_checks
+            .iter()
+            .filter(|c| !settings.focused_checks.contains(c))
+            .filter(|c| !carried.iter().any(|artifact| artifact.check == **c))
+            .count(),
+    );
+    // When every reviewer wants changes, that decides it. An inconclusive
+    // extra check would only turn the fix into a hold.
+    let open = if reviews
+        .iter()
+        .any(|r| r.result.judgment.verdict == review::ReviewVerdict::Pass)
+    {
+        evidence::unverified_findings(db, key, a.round)?
+    } else {
+        vec![]
+    };
+    for name in open
         .into_iter()
         .filter(|open| open.round < a.round)
         .flat_map(|open| open.finding.proposed_checks)
     {
         let check = Check { name, file: None };
-        if extra.len() < MAX_PROPOSALS
+        if extra.len() < room
             && !a.required_checks.iter().any(|c| c.name == check.name)
             && !extra.contains(&check)
         {
@@ -661,7 +698,7 @@ fn initialize(
     let mut selection = snapshot.selection().clone();
     if let Some((tier, round)) = history.tier_floor(key) {
         if tier > selection.tier() {
-            selection.record(tier, &format!("carried from review round {round}"), &[]);
+            selection.record(tier, &format!("{CARRIED_TIER} {round}"), &[]);
         }
     }
     let roles = evidence::required_evidence(selection.tier(), settings.selected())
@@ -735,22 +772,25 @@ struct Progress {
     settle: bool,
     /// The PR was found changed before the next reviewer started.
     stopped: Option<RetryReason>,
-    /// Finished votes that could not be saved, already scrubbed.
+    /// Votes saved in this call, for the report if they cannot be read back.
+    saved: Vec<structured::ReviewerResult>,
+    /// Finished votes that could not be saved. Both lists are scrubbed.
     unsaved: Vec<structured::ReviewerResult>,
-    unsaved_hosted: Option<String>,
+    unsaved_hosted: Option<(review::ReviewVerdict, String)>,
 }
 
 impl Progress {
     fn interrupted(&self, error: MemoryError) -> Retry {
         let unsaved = !self.unsaved.is_empty() || self.unsaved_hosted.is_some();
-        Retry {
-            reason: if unsaved {
+        let error = without_record_contents(error).to_string();
+        Retry::new(
+            if unsaved {
                 RetryReason::VoteNotSaved
             } else {
                 RetryReason::Interrupted
             },
-            detail: without_record_contents(error).to_string(),
-        }
+            error,
+        )
     }
 
     fn paid(&self) -> bool {
@@ -905,7 +945,17 @@ fn collect(
                 Err(reason) => Some(round::Failure::Deferred(reason)),
             }
         } else {
-            dispatch(db, snapshot, &pending, prompt, limits, settings, p)?
+            dispatch(
+                db,
+                gh,
+                snapshot,
+                request.issue,
+                &pending,
+                prompt,
+                limits,
+                settings,
+                p,
+            )?
         };
         match failure {
             None => assessment::mark_incomplete(db, key, a.round, vec![])?,
@@ -960,10 +1010,12 @@ fn collect(
     Ok(())
 }
 
-/// Why a finished round must not be settled, if it must not. Settling a
-/// verdict counts it toward the #404 limit at once, so check the base first.
-/// If it moved, the votes stay in this round, no review drawer or follow-up
-/// is recorded, and the caller still gets the review to report and charge.
+/// Why this round must not be settled, if it must not. Settling a verdict
+/// counts it toward the #404 limit at once, so read the PR first. If it
+/// changed before every vote was in, or only its base moved, the votes stay in
+/// this round, no review drawer or follow-up is recorded, and the caller still
+/// gets the review to report and charge. The third such round in a row is
+/// settled as a hold instead.
 fn before_settling(
     db: &Database,
     gh: &mut dyn GhRunner,
@@ -973,41 +1025,54 @@ fn before_settling(
     history: &History,
     p: &mut Progress,
 ) -> Result<Option<Retry>, MemoryError> {
-    let retry = |reason, detail: String| Ok(Some(Retry { reason, detail }));
-    let base_moved = match p.stopped {
+    let retry = |reason, detail: String| Ok(Some(Retry::new(reason, detail)));
+    let reason = match p.stopped {
         Some(RetryReason::PrNotOpen) => {
             return retry(RetryReason::PrNotOpen, "The PR is no longer open".into())
         }
-        Some(RetryReason::BaseMoved) => true,
-        Some(reason) => return retry(reason, "The PR changed during review. Run it again".into()),
+        Some(reason) => reason,
         None if !p.settle || !p.a.has_votes() => return Ok(None),
-        // A finding nobody could verify needs a human whether or not the base
-        // moved, so settle the hold.
-        None if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
-            return Ok(None)
-        }
-        None => match snapshot.base_advanced(gh, request.issue) {
-            Ok(moved) => moved,
+        None => match snapshot.live(gh, request.issue) {
+            // Every vote is in, but for another commit or other requirements.
+            // Settle that as a hold, so the verdict never counts.
+            Ok(Live::Changed) => {
+                let mut missing = p.a.missing_or_skipped.clone();
+                missing.push(PR_CHANGED.into());
+                assessment::mark_incomplete(db, &p.a.key, p.a.round, missing)?;
+                p.a = latest(db, snapshot.key())?;
+                return Ok(None);
+            }
+            // A finding nobody could verify needs a human whether or not the
+            // base moved, so settle the hold.
+            _ if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
+                return Ok(None)
+            }
+            Ok(Live::BaseMoved) => RetryReason::BaseMoved,
+            Ok(_) => return Ok(None),
             Err(e) => return retry(
                 RetryReason::SnapshotUnread,
                 format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes."),
             ),
         },
     };
-    if !base_moved {
-        return Ok(None);
-    }
+    let marker = match reason {
+        RetryReason::BaseMoved => BASE_MOVED,
+        _ => PR_CHANGED,
+    };
     if p.a.has_votes() {
-        let last = history.base_moves(snapshot.key()) + 1 >= MAX_BASE_MOVES;
+        let last = history.set_aside(snapshot.key()) + 1 >= MAX_SET_ASIDE;
         let mut missing = p.a.missing_or_skipped.clone();
-        missing.retain(|m| m != BASE_MOVED);
-        missing.push(if last { BASE_KEEPS_MOVING } else { BASE_MOVED }.into());
+        missing.retain(|m| m != marker);
+        missing.push(if last { KEEPS_CHANGING } else { marker }.into());
         assessment::mark_incomplete(db, &p.a.key, p.a.round, missing)?;
         p.a = latest(db, snapshot.key())?;
         if last {
             p.settle = true;
             return Ok(None);
         }
+    }
+    if reason != RetryReason::BaseMoved {
+        return retry(reason, format!("{marker}. Run it again"));
     }
     let next = if p.a.hosted.is_some() {
         "Refresh the checkout and retry. Hosted feedback is keyed to the head and may be reused."
@@ -1035,6 +1100,7 @@ fn run_round(
         refusal: None,
         launched: false,
         stopped: None,
+        saved: vec![],
         unsaved: vec![],
         unsaved_hosted: None,
     };
@@ -1082,7 +1148,8 @@ fn run_round(
                 failed.detail = format!("{}. Then: {}", first.detail, failed.detail);
             }
             retry = Some(failed);
-            let report = super::evidence_report::Report::without_evidence(&p.a);
+            let mut report = super::evidence_report::Report::without_evidence(&p.a);
+            report.reviewers.extend(p.saved.drain(..).map(Into::into));
             (p.a.clone(), vec![], report)
         }
         Err(error) => return Err(error),
@@ -1092,6 +1159,11 @@ fn run_round(
             .skipped
             .push(format!("{:?} vote was not saved", vote.slot));
         report.reviewers.push(vote.clone().into());
+    }
+    if let Some((verdict, _)) = &p.unsaved_hosted {
+        report
+            .skipped
+            .push(format!("hosted Codex vote ({verdict:?}) was not saved"));
     }
     let mut outcome = evidence::aggregate(&reviews, decision);
     outcome.timed_out |= a
@@ -1110,11 +1182,11 @@ fn run_round(
         outcome.reason = outcome
             .reason
             .or_else(|| a.hosted.as_ref().map(|h| h.reason.clone()))
-            .or_else(|| p.unsaved_hosted.take())
-            .or_else(|| p.unsaved.first().map(|v| v.judgment.reason.clone()))
+            .or_else(|| p.unsaved_hosted.take().map(|(_, reason)| reason))
+            .or_else(|| report.reviewers.first().map(|v| v.reason.clone()))
             .or_else(|| Some(retry.detail.clone()));
     } else if let Some(hosted) = &a.hosted {
-        outcome.verdict = Some(hosted.verdict);
+        outcome.verdict = (!outdated(&a)).then_some(hosted.verdict);
         outcome.process_success = true;
         outcome.reason = Some(hosted.reason.clone());
         outcome.timed_out = false;
@@ -1177,10 +1249,12 @@ fn hosted_review(
     let (_, outcome) =
         review::github::review_with_timeout(&bin, &key.repo, key.pr, Some(&key.head), timeout);
     p.launched = true;
-    if outcome.judged() {
-        p.unsaved_hosted = outcome.reason.as_deref().map(|reason| {
-            assessment::hosted_reason(reason, key.pr, super::lineage::MAX_LINEAGE_FIELD_CHARS)
-        });
+    if let (true, Some(verdict), Some(reason)) =
+        (outcome.judged(), outcome.verdict, outcome.reason.as_deref())
+    {
+        let limit = super::lineage::MAX_LINEAGE_FIELD_CHARS;
+        let reason = assessment::hosted_reason(reason, key.pr, limit);
+        p.unsaved_hosted = Some((verdict, reason));
     }
     budget::settle_review(db, &date, &id, 0, ReviewCharge::Launched(None))?;
     Ok(Ok(outcome))

@@ -151,7 +151,7 @@ pub fn sanitize_harness(value: &str) -> String {
     }
 }
 
-/// Unicode `Cf` (format) characters that render as nothing but change how the
+/// Unicode characters, most of them `Cf` (format), that render as nothing but change how the
 /// surrounding text is displayed — zero-width joiners, bidi embedding/override
 /// controls, bidi isolates, and the zero-width no-break space / BOM. Neither
 /// `char::is_control` (`Cc` only) nor `char::is_whitespace` (`White_Space`
@@ -161,8 +161,11 @@ pub fn sanitize_harness(value: &str) -> String {
 /// whitespace have been collapsed.
 pub fn is_forgeable_invisible(ch: char) -> bool {
     matches!(ch,
-        // Soft hyphen, Arabic letter mark and Mongolian vowel separator.
-        '\u{00AD}' | '\u{061C}' | '\u{180E}'
+        // Soft hyphen, grapheme joiner, Arabic letter mark and Mongolian vowel
+        // separator.
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
+        // Hangul fillers, which are letters that render as nothing.
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
         // Zero-width space/non-joiner/joiner and the bidi marks.
         | '\u{200B}'..='\u{200F}'
         // Bidi embedding/override controls (LRE, RLE, PDF, LRO, RLO).
@@ -376,6 +379,8 @@ mod tests {
     fn hidden_format_characters_are_forgeable() {
         for ch in [
             '\u{00AD}',
+            '\u{034F}',
+            '\u{3164}',
             '\u{061C}',
             '\u{180E}',
             '\u{200D}',

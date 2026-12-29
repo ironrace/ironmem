@@ -336,6 +336,11 @@ fn derive_stored(
     if latest.as_ref() != Some(&current) {
         return Ok(Decision::Hold);
     }
+    // The PR changed under these votes and checks. Nothing they say can arm a
+    // fix or allow a merge.
+    if super::coordinator::outdated(&current) {
+        return Ok(Decision::Hold);
+    }
     let current_reproduced = checks.iter().any(|e| {
         e.verification.key == current.key
             && current.required_checks.contains(&e.check)
@@ -497,14 +502,24 @@ pub(super) fn open_findings<'a>(
         .filter(|f| !verified(f, checks))
 }
 
+/// One reproduction settles a finding. Ruling it out takes every check it
+/// names, since each may cover a different part of it.
 fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidence]) -> bool {
-    finding.proposed_checks.iter().any(|name| {
+    let outcome = |name: &String| {
         let mut named = checks.iter().filter(|c| c.check.name == *name);
-        matches!((named.next(), named.next()), (Some(c), None) if matches!(
-            c.verification.outcome,
-            Outcome::Reproduced | Outcome::NotReproduced
-        ))
-    })
+        match (named.next(), named.next()) {
+            (Some(c), None) => Some(&c.verification.outcome),
+            _ => None,
+        }
+    };
+    let names = &finding.proposed_checks;
+    names
+        .iter()
+        .any(|n| outcome(n) == Some(&Outcome::Reproduced))
+        || (!names.is_empty()
+            && names
+                .iter()
+                .all(|n| outcome(n) == Some(&Outcome::NotReproduced)))
 }
 
 /// Every defect a passing vote reported about this head, up to and including

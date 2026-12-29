@@ -89,7 +89,8 @@
 //! *reviewed commit*, which is the same dimension rung 10 keys its review
 //! trigger on and rung 6 keys its merge guard on. Re-running an advance pass
 //! over an issue whose remediation is already in force reports
-//! [`ArmOutcome::AlreadyArmed`] and writes nothing — the record would
+//! [`ArmOutcome::AlreadyArmed`] and writes nothing. Only [`refresh_findings`]
+//! changes it, and only its findings. The record would
 //! otherwise be rewritten on every pass, resetting the delivery depth and
 //! making "has this been dispatched yet?" unanswerable. Rung 9's lesson 41,
 //! whose sharper half is that the *failure* outcomes need covering too: a
@@ -243,56 +244,58 @@ pub fn review_rounds(
             .into_iter()
             .cloned()
             .collect();
-    for head in reviewed_again_on_a_new_base(db, issue, pr_number)? {
-        let same = |r: &RecordedReviewSummary| {
-            r.head_sha
-                .as_deref()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
-        };
-        if rounds.iter().filter(|r| same(r)).count() > 1 {
-            if let Some(oldest) = rounds.iter().rposition(same) {
-                rounds.remove(oldest);
-            }
-        }
-    }
+    drop_base_only_repeats(db, issue, pr_number, &mut rounds)?;
     Ok(rounds)
 }
 
-/// The head of each review that asked for changes and was followed by another
-/// that did, where only the base tip had moved. The base moved under the
-/// first one, so together they are one round of the fix loop, not two.
-fn reviewed_again_on_a_new_base(
+/// When the base moved under a review that asked for changes and the repeat
+/// asked for them again, the two are one round of the fix loop. Drop the older.
+///
+/// Every review that asked for changes settled one assessment, so the two
+/// lists are walked together from the newest. They part where the streak ends,
+/// or at reviews from before assessments existed, which are left as they are.
+fn drop_base_only_repeats(
     db: &Database,
     issue: &IssueRef,
     pr_number: u64,
-) -> Result<Vec<String>, MemoryError> {
+    rounds: &mut Vec<RecordedReviewSummary>,
+) -> Result<(), MemoryError> {
     use super::assessment;
-    let Some(latest) = assessment::latest(db, &issue.repo, issue.number, pr_number)? else {
-        return Ok(vec![]);
-    };
-    let asked_for_changes = format!("{:?}", super::evidence::Decision::Remediate);
-    let mut heads = Vec::new();
-    let mut previous: Option<assessment::Assessment> = None;
-    for round in 1..=latest.round {
-        let Some(current) = assessment::by_round(db, &issue.repo, issue.number, pr_number, round)?
-        else {
-            previous = None;
-            continue;
+    use super::evidence::Decision;
+    let mut repeats = Vec::new();
+    let mut newer: Option<assessment::Assessment> = None;
+    let mut index = 0;
+    let mut next = assessment::latest(db, &issue.repo, issue.number, pr_number)?;
+    while let Some(a) = next {
+        next = match a.round {
+            0 | 1 => None,
+            n => assessment::by_round(db, &issue.repo, issue.number, pr_number, n - 1)?,
         };
-        if !current.is_settled() {
+        if !a.is_settled() {
             continue;
         }
-        if previous.is_some_and(|p| {
-            p.key.only_base_changed(&current.key)
-                && [&p, &current]
-                    .iter()
-                    .all(|a| a.decision.as_ref() == Some(&asked_for_changes))
-        }) {
-            heads.push(current.key.head.clone());
+        if a.decision == Some(format!("{:?}", Decision::Hold)) {
+            newer = None;
+            continue;
         }
-        previous = Some(current);
+        let same_review = rounds.get(index).is_some_and(|r| {
+            r.head_sha
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&a.key.head))
+        });
+        if a.decision != Some(format!("{:?}", Decision::Remediate)) || !same_review {
+            break;
+        }
+        if newer.is_some_and(|newer| a.key.only_base_changed(&newer.key)) {
+            repeats.push(index);
+        }
+        newer = Some(a);
+        index += 1;
     }
-    Ok(heads)
+    for index in repeats.into_iter().rev() {
+        rounds.remove(index);
+    }
+    Ok(())
 }
 
 /// A reviewer's `needs_changes` verdict, armed for re-dispatch.
@@ -538,8 +541,9 @@ pub(super) fn withdraw_remediation(
 /// success has been re-opened"*, and every caller gets the same answer.
 ///
 /// A remediation is in force from the moment it is armed until the issue
-/// records a **newer success than the one it was armed against**. Nothing
-/// else ends it — not a failed dispatch (which leaves `best_commit_sha`
+/// records a **newer success than the one it was armed against**, or
+/// [`super::advance`] deletes it (see the module docs). Nothing else ends
+/// it — not a failed dispatch (which leaves `best_commit_sha`
 /// untouched by the no-downgrade rule, so the next tick tries again, against
 /// the remediation's own cap — see [`attempts_charged`]), and not the passage
 /// of time. The cap is what ends an unproductive one, and the
@@ -702,8 +706,8 @@ pub enum ArmOutcome {
     },
     /// A fix that no longer applies was cleared, so the Lead has nothing to
     /// dispatch. The PR closed, merged or changed before the merge guard
-    /// confirmed a new fix, or the latest review of this commit no longer
-    /// asks for one. From [`withdraw_remediation`].
+    /// confirmed a new fix, an earlier fix's PR closed or was replaced, or
+    /// every reviewer in the latest review of this commit passed it. From [`withdraw_remediation`].
     Withdrawn { pr_number: u64, head_sha: String },
     /// The remediation has spent its own cap — every round of it, since the
     /// issue first succeeded. **Nothing is written, deliberately** (an

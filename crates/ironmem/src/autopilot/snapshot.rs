@@ -51,6 +51,12 @@ impl SnapshotKey {
         self.same_head_policy(live, true)
     }
 
+    /// Whether this is the same PR head. The risk a reviewer found in a commit
+    /// does not depend on the review settings or the base branch.
+    pub(super) fn same_commit(&self, live: &Self) -> bool {
+        self.head == live.head
+    }
+
     fn same_head_policy(&self, live: &Self, same_head: bool) -> bool {
         if same_head && self.head != live.head {
             return false;
@@ -205,20 +211,9 @@ fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, 
 }
 
 impl Snapshot {
-    /// Whether an open PR's base tip moved while everything else that
-    /// identifies this snapshot stayed the same. `false` means nothing moved,
-    /// something other than the tip changed, or the PR is merged or closed.
-    /// A human merge can itself move the base. Terminal PRs must reach
-    /// the reconciliation path in advance instead of scheduling a retry.
-    pub(super) fn base_advanced(
-        &self,
-        gh: &mut dyn GhRunner,
-        issue: &IssueRef,
-    ) -> Result<bool, Incomplete> {
-        Ok(self.live(gh, issue)? == Live::BaseMoved)
-    }
-
-    /// Read the PR again and say how it compares with this snapshot.
+    /// Read the PR again and say how it compares with this snapshot. A human
+    /// merge can itself move the base, so a PR that is no longer open is
+    /// always [`Live::NotOpen`], never a reason to review it again.
     pub(super) fn live(&self, gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Live, Incomplete> {
         let Repository { pr, issue: req } = read(gh, issue, self.key.pr)?;
         if pr.parsed_state()? != PrState::Open {

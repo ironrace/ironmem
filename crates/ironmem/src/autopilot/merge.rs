@@ -27,7 +27,8 @@
 //! # Evidence and label order
 //!
 //! [`standalone`] and advance both check terminal PR state, then the
-//! round limit, then live identity and independent evidence. Missing,
+//! round limit, then live identity and independent evidence. The whole
+//! snapshot is compared once more right before the merge. Missing,
 //! inconclusive, conflicting or Deep evidence blocks the issue without
 //! another paid review of the same settled snapshot. Exhausted stays
 //! exhausted. The legacy [`execute_merge`] API has no checkout or policy
@@ -609,17 +610,39 @@ pub(super) fn execute_live(
     settings: &super::coordinator::Settings,
     advance_snapshot: Option<&super::snapshot::SnapshotKey>,
 ) -> Result<MergeExecution, MemoryError> {
-    let closed = std::cell::Cell::new(false);
-    let result = execute_live_once(db, gh, request, source, settings, advance_snapshot, &closed);
-    if result.is_ok() || !closed.get() {
+    let ended = std::cell::RefCell::new(None);
+    let gated = advance_snapshot.map(|key| key.head.clone());
+    let result = execute_live_once(
+        db,
+        gh,
+        request,
+        source,
+        settings,
+        advance_snapshot,
+        gated.as_deref(),
+        &ended,
+    );
+    let reviewed = ended.borrow().clone();
+    if result.is_ok() || reviewed.is_none() {
         return result;
     }
     // The PR closed or merged between two reads, so nothing was written yet.
     // Read it once more to record how it ended.
-    execute_live_once(db, gh, request, source, settings, advance_snapshot, &closed)
+    execute_live_once(
+        db,
+        gh,
+        request,
+        source,
+        settings,
+        advance_snapshot,
+        gated.as_deref().or(reviewed.as_deref()),
+        &ended,
+    )
 }
 
-/// `closed` is set when the PR stopped being open after the first read.
+/// `ended` is set to the head the first read saw if the PR stopped being open
+/// after it.
+#[allow(clippy::too_many_arguments)]
 fn execute_live_once(
     db: &Database,
     gh: &mut dyn GhRunner,
@@ -627,12 +650,13 @@ fn execute_live_once(
     source: &std::path::Path,
     settings: &super::coordinator::Settings,
     advance_snapshot: Option<&super::snapshot::SnapshotKey>,
-    closed: &std::cell::Cell<bool>,
+    gated_head: Option<&str>,
+    ended: &std::cell::RefCell<Option<String>>,
 ) -> Result<MergeExecution, MemoryError> {
     use super::snapshot::Live;
     use crate::autopilot::{assessment, coordinator, evidence};
-    let no_longer_open = || {
-        closed.set(true);
+    let no_longer_open = |head: &str| {
+        *ended.borrow_mut() = Some(head.to_owned());
         MemoryError::NotReady("The PR is no longer open. Run the command again".into())
     };
     let confirmed = std::cell::RefCell::new(None);
@@ -642,7 +666,14 @@ fn execute_live_once(
         let Some(a) = assessment::latest(db, &issue.repo, issue.number, request.pr_number)? else {
             return Ok((None, missing));
         };
-        if a.is_superseded() && request.round_limit.is_none() {
+        // An unfinished review needs another run, not a human. Advance runs
+        // it itself, so there anything unfinished here is a hold.
+        let unfinished = if advance_snapshot.is_some() {
+            a.is_superseded()
+        } else {
+            !a.is_settled()
+        };
+        if unfinished && request.round_limit.is_none() {
             return Err(MemoryError::NotReady(
                 "The last review was set aside before it finished. Review the PR again".into(),
             ));
@@ -676,9 +707,9 @@ fn execute_live_once(
         }
         // A finding nobody could verify goes to a human. Decide that before
         // the live read, which fails when a new base is not fetched yet.
-        // So does a base that keeps moving, whatever the votes were.
+        // So does a PR that keeps changing, whatever the votes were.
         if advance_snapshot == Some(&a.key)
-            && (coordinator::base_kept_moving(&a)
+            && (coordinator::kept_changing(&a)
                 || (hold.is_some()
                     && evidence::has_unverified_finding(db, &a, settings.selected())?))
         {
@@ -690,10 +721,20 @@ fn execute_live_once(
         }
         // Never remove a ready label because GitHub or the local source
         // could not be read. A verified mismatch below is a different case.
-        let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
-            .map_err(|err| MemoryError::NotReady(err.to_string()))?;
+        let live = match coordinator::resolve(gh, source, issue, request.pr_number, settings) {
+            Ok(live) => live,
+            Err(err) => {
+                // A merge can leave nothing to resolve: an empty diff, or a
+                // base that is gone or not fetched yet.
+                let now = gh::pr_snapshot(gh, &issue.repo, request.pr_number);
+                if now.is_ok_and(|now| !now.state.eq_ignore_ascii_case("open")) {
+                    return Err(no_longer_open(&pr.head_ref_oid));
+                }
+                return Err(MemoryError::NotReady(err.to_string()));
+            }
+        };
         if !live.is_open() {
-            return Err(no_longer_open());
+            return Err(no_longer_open(&pr.head_ref_oid));
         }
         if live.key() != &a.key {
             // Only advance can buy a replacement review next pass. A base
@@ -754,14 +795,13 @@ fn execute_live_once(
             .map_err(|e| MemoryError::NotReady(e.to_string()))?
         {
             Live::Unchanged => Ok(()),
-            Live::NotOpen => Err(no_longer_open()),
+            Live::NotOpen => Err(no_longer_open(&live.key().head)),
             Live::BaseMoved | Live::Changed => Err(MemoryError::NotReady(
                 "The PR changed just before the merge. Run the command again".into(),
             )),
         }
     };
-    let head = advance_snapshot.map(|key| key.head.as_str());
-    execute_guarded(db, gh, request, head, guard, confirm)
+    execute_guarded(db, gh, request, gated_head, guard, confirm)
 }
 
 type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
@@ -799,11 +839,13 @@ fn execute_guarded(
 ) -> Result<MergeExecution, MemoryError> {
     validate_repo(&request.issue.repo)?;
     let mut evidence = None;
+    let mut seen = None;
     let (outcome, snapshot) = evaluate(
         db,
         gh_runner,
         request,
         |gh, pr| {
+            seen = Some(pr.head_ref_oid.clone());
             let (report, hold) = read_evidence(request.issue, request.pr_number, guard(gh, pr))?
                 .unwrap_or((None, Some(MergeHold::MissingEvidence)));
             evidence = report;
@@ -813,6 +855,7 @@ fn execute_guarded(
     )?;
     // A person can land a commit the caller never read. Its gate result says
     // nothing about that commit, so do not record one for it.
+    let gated_head = gated_head.or(seen.as_deref());
     let other_commit = matches!(&outcome, MergeOutcome::AlreadyMerged { head_sha }
         if gated_head.is_some_and(|head| !head.eq_ignore_ascii_case(head_sha)));
     let request = &MergeRequest {

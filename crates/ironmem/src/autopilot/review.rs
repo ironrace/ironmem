@@ -2200,8 +2200,8 @@ pub struct PrReview {
     /// decision. This field exists so a Lead can tell "retry when the day
     /// rolls over" from "something is broken".
     pub refusal: Option<ReviewRefusal>,
-    /// Why this review settled nothing and must run again, if it must. It
-    /// never authorizes a merge.
+    /// Why this review has to run again, if it does. It never authorizes a
+    /// merge, even if its round was settled before a later step failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
     /// Whether the review's non-empty `follow_up` reached the PR as a
@@ -2230,18 +2230,28 @@ pub struct Retry {
     pub detail: String,
 }
 
+impl Retry {
+    /// `detail` can quote `gh`, and is printed as it is.
+    pub(super) fn new(reason: RetryReason, detail: impl AsRef<str>) -> Self {
+        Self {
+            reason,
+            detail: one_line(detail.as_ref(), MAX_LINEAGE_FIELD_CHARS),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryReason {
     /// The base moved. The next review gets a fresh assessment.
     BaseMoved,
-    /// The head, base branch or requirements changed.
+    /// The head, base branch or requirements changed before every vote was in.
     PrChanged,
     /// The PR closed or merged.
     PrNotOpen,
     /// The final GitHub read failed. The votes are saved.
     SnapshotUnread,
-    /// A later step failed after the votes were saved.
+    /// A step failed after a reviewer started. Any votes so far are saved.
     Interrupted,
     /// A finished vote could not be saved, so the next run may need a human.
     VoteNotSaved,
@@ -2254,7 +2264,7 @@ impl RetryReason {
             Self::PrChanged => "Retry on the current PR",
             Self::PrNotOpen => "The PR is no longer open",
             Self::SnapshotUnread => "Retry the snapshot check (votes saved)",
-            Self::Interrupted => "Retry to finish the round with the saved votes",
+            Self::Interrupted => "Retry to finish the round with any saved votes",
             Self::VoteNotSaved => "A vote could not be saved. The next run may hold for a human",
         }
     }
@@ -2606,11 +2616,9 @@ impl PrReview {
                 ));
             }
             // An objection does not explain why another reviewer is missing.
-            if let Some(a) = self
-                .assessment
-                .as_ref()
-                .filter(|a| self.refusal.is_none() && !a.missing_or_skipped.is_empty())
-            {
+            if let Some(a) = self.assessment.as_ref().filter(|a| {
+                self.refusal.is_none() && self.retry.is_none() && !a.missing_or_skipped.is_empty()
+            }) {
                 lines.push(format!(
                     "review incomplete: {}",
                     one_line(
@@ -2634,6 +2642,12 @@ impl PrReview {
                     one_line(reason, MAX_ADVANCE_LINE_ERROR_CHARS)
                 ));
             }
+        }
+        if let Some(retry) = &self.retry {
+            lines.push(format!(
+                "review incomplete: {}",
+                one_line(&retry.detail, MAX_ADVANCE_LINE_ERROR_CHARS)
+            ));
         }
         if let Some(round) = &self.round {
             lines.push(format!("round: {}", round.describe()));

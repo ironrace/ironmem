@@ -92,6 +92,7 @@ fn run_in(
         limits,
         (path, today, None),
         &mut out,
+        || true,
         |_| Ok(()),
     )?;
     Ok(out)
@@ -99,12 +100,15 @@ fn run_in(
 
 // Persist each completed session before the next one can incur a charge.
 // `out` stays accurate on an error, so the caller can report what it paid for.
+// `proceed` is asked before every session after the first. On `false` the rest
+// stay pending and their reservations are released.
 pub(crate) fn run_pending(
     db: &Database,
     batch: &crate::autopilot::assessment::ReviewBatch,
     requests: &[Request<'_>],
     limits: ReviewLimits,
     out: &mut Outcome,
+    proceed: impl FnMut() -> bool,
     save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
 ) -> Result<(), MemoryError> {
     let plan = match requests {
@@ -125,6 +129,7 @@ pub(crate) fn run_pending(
             Some(batch.date.as_str()),
         ),
         out,
+        proceed,
         save,
     )
 }
@@ -138,6 +143,7 @@ fn execute(
     limits: ReviewLimits,
     (path, today, reserved_date): (&std::ffi::OsStr, impl Fn() -> String, Option<&str>),
     out: &mut Outcome,
+    mut proceed: impl FnMut() -> bool,
     mut save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
 ) -> Result<(), MemoryError> {
     let invalid = || MemoryError::Validation("inconsistent review plan or evidence".into());
@@ -186,6 +192,9 @@ fn execute(
 
     let launches = (|| -> Result<(), MemoryError> {
         for (index, (role, prepared)) in roles.into_iter().zip(ready).enumerate() {
+            if index > 0 && !proceed() {
+                break;
+            }
             if today() != date {
                 out.failure = Some(Failure::Deferred(ReviewRefusal::ReservationExpired));
                 break;
@@ -212,17 +221,19 @@ fn execute(
                 }
             };
             out.launched = true;
-            budget::settle_review(db, &date, id, index, ReviewCharge::Launched(attempt.cost))?;
-            match attempt.result {
+            let failure = match attempt.result {
                 Ok(result) => {
                     out.evidence.push(result);
-                    save(&out.evidence[out.evidence.len() - 1])?;
+                    None
                 }
-                Err(error) => {
-                    out.failure = Some(Failure::Launched(role, error));
-                    break;
-                }
+                Err(error) => Some(Failure::Launched(role, error)),
+            };
+            budget::settle_review(db, &date, id, index, ReviewCharge::Launched(attempt.cost))?;
+            if failure.is_some() {
+                out.failure = failure;
+                break;
             }
+            save(&out.evidence[out.evidence.len() - 1])?;
         }
         Ok(())
     })();

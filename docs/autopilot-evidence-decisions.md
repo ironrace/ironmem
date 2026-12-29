@@ -13,6 +13,7 @@ Review, advance and standalone merge use the [same evidence rules](AUTOPILOT.md#
 | Unanimous needs_changes, check passes | Remediate | No: a check cannot overrule the verdict |
 | Pass with correctness or security finding and no identifiable check | Hold | Yes: a pass no longer clears the finding by itself |
 | Such a finding from an earlier review of the same head, still not settled by its check | Hold | Yes: a later pass does not clear it |
+| Any votes and checks, when the PR changed after the last vote or changed under three reviews in a row | Hold | Yes: they are about a PR that is gone |
 | Pass, all required checks pass and findings are linked to checks | Satisfied | No, if existing merge gates also pass |
 | Pass with only nonblocking Other observations and complete evidence | Satisfied | No, if existing merge gates also pass |
 | Deep evidence otherwise complete | Hold for human | Yes: human approval is mandatory |
