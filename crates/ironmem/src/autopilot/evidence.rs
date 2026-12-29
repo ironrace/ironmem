@@ -469,8 +469,9 @@ pub(super) fn aggregate(
     }
 }
 
-/// Whether a reviewer reported a defect that no focused check confirmed or
-/// ruled out. Such a round holds for a human.
+/// Whether a passing vote reported a defect that no focused check confirmed
+/// or ruled out, once every required vote is in. Such a round holds for a
+/// human. A reproduced defect still goes to remediation.
 pub(super) fn has_unverified_finding(
     db: &crate::db::schema::Database,
     a: &Assessment,
@@ -479,14 +480,21 @@ pub(super) fn has_unverified_finding(
     use crate::autopilot::assessment;
     let reviews = assessment::review_results(db, &a.key, a.round)?;
     let checks = assessment::check_results(db, &a.key, a.round)?;
-    Ok(reviews
-        .iter()
-        .flat_map(|r| &r.result.judgment.findings)
-        .any(|f| f.category != super::review::structured::Category::Other)
-        && matches!(
-            decide_detailed(a, selected, &reviews, &checks, &[]),
-            DecisionDetail::Hold(HoldReason::UnlinkedFinding | HoldReason::Inconclusive)
+    let verified = |name: &String| {
+        let mut named = checks.iter().filter(|c| c.check.name == *name);
+        matches!((named.next(), named.next()), (Some(c), None) if matches!(
+            c.verification.outcome,
+            Outcome::Reproduced | Outcome::NotReproduced
         ))
+    };
+    Ok(reviews.len() == a.required_roles.len()
+        && reviews
+            .iter()
+            .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+            .flat_map(|r| &r.result.judgment.findings)
+            .filter(|f| f.category != super::review::structured::Category::Other)
+            .any(|f| !f.proposed_checks.iter().any(verified))
+        && decide_detailed(a, selected, &reviews, &checks, &[]) != DecisionDetail::Remediate)
 }
 
 pub(super) fn settle_round(

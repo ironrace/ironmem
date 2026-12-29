@@ -1006,7 +1006,7 @@ fn advance_with(
             Err(e) => {
                 problems.push(AdvanceProblem {
                     what: format!("list Deep holds for {}", target.repo),
-                    detail: e.to_string(),
+                    detail: super::coordinator::without_record_contents(e).to_string(),
                 });
                 continue;
             }
@@ -1017,7 +1017,7 @@ fn advance_with(
                 Ok(None) => {}
                 Err(e) => problems.push(AdvanceProblem {
                     what: format!("reconcile {}", issue.canonical()),
-                    detail: e.to_string(),
+                    detail: super::coordinator::without_record_contents(e).to_string(),
                 }),
             }
         }
@@ -1550,9 +1550,9 @@ fn carry_forward(
                 .assessment
                 .as_ref()
                 .is_some_and(|a| !a.reviews.is_empty());
-        let mut posted = Ok(None);
+        let mut receipt = Ok(());
         if (done.dispatched() && done.outcome.judged()) || projected_votes {
-            posted = post_follow_up(
+            (done.follow_up_comment, receipt) = post_follow_up(
                 db,
                 gh_runner,
                 &candidate.issue.repo,
@@ -1564,9 +1564,8 @@ fn carry_forward(
             );
         }
         // Keep the review even if recording its follow-up failed.
-        let posted = posted.map(|comment| done.follow_up_comment = comment);
         advanced.review = Some(done);
-        posted?;
+        receipt?;
     }
 
     // Only a settled assessment can reach the merge guards. A hold
@@ -1776,7 +1775,7 @@ fn carry_forward(
     // worktree and so must stay behind `--merge`. `request_dry_run` is what
     // `execute_merge` is told, and differs only by letting a round-limited
     // request reach the real hold.
-    let merges_rehearsed = config.dry_run || !config.merge || remediation_in_force;
+    let mut merges_rehearsed = config.dry_run || !config.merge || remediation_in_force;
     let request_dry_run =
         config.dry_run || remediation_in_force || (!config.merge && round_limit.is_none());
     let request = MergeRequest {
@@ -1788,7 +1787,7 @@ fn carry_forward(
         dry_run: request_dry_run,
         round_limit,
     };
-    let execution = match reviewer.settings() {
+    let mut execution = match reviewer.settings() {
         Some(settings) => match merge::execute_live(
             db,
             gh_runner,
@@ -1832,7 +1831,42 @@ fn carry_forward(
             )
         )
     {
+        let withdrawn = matches!(advanced.remediation, Some(ArmOutcome::Armed { .. }));
+        // Keep the guard's answer in the report even if this write fails.
+        advanced.merge = Some(execution.clone());
         withdraw_new_fix(db, advanced)?;
+        // Nobody should fix a PR that is no longer open, whichever pass
+        // armed the fix.
+        if (execution.outcome.landed()
+            || matches!(
+                execution.outcome.hold(),
+                Some(merge::MergeHold::PrNotOpen { .. })
+            ))
+            && matches!(advanced.remediation, Some(ArmOutcome::AlreadyArmed { .. }))
+        {
+            remediate::clear_remediation(db, &candidate.issue)?;
+            advanced.remediation = None;
+        }
+        // Only that fix made this a rehearsal. The PR has landed, so finish
+        // the bookkeeping for it. There is nothing left to merge.
+        if let (true, true, Some(settings)) = (
+            withdrawn && execution.outcome.landed(),
+            config.merge && !config.dry_run,
+            reviewer.settings(),
+        ) {
+            merges_rehearsed = false;
+            execution = merge::execute_live(
+                db,
+                gh_runner,
+                &MergeRequest {
+                    dry_run: false,
+                    ..request
+                },
+                &candidate.repo_path,
+                settings,
+                snapshot.as_ref().map(|s| s.key()),
+            )?;
+        }
     }
 
     // Released before cleanup, which takes the same lock itself.
@@ -1920,7 +1954,7 @@ fn retry_owed_follow_ups(
         }
     }
     for owed in owed {
-        if let Some(comment) = post_follow_up(
+        let (comment, receipt) = post_follow_up(
             db,
             gh_runner,
             &candidate.issue.repo,
@@ -1929,12 +1963,14 @@ fn retry_owed_follow_ups(
             Some(&owed.review_drawer_id),
             Some(&owed.text),
             owed.truncated,
-        )? {
+        );
+        if let Some(comment) = comment {
             retries.push(review::FollowUpRetry {
                 review_drawer_id: owed.review_drawer_id,
                 comment,
             });
         }
+        receipt?;
     }
     Ok(())
 }
@@ -1946,7 +1982,8 @@ fn retry_owed_follow_ups(
 /// the follow-up unrecorded, and the next pass posts it again: a duplicate
 /// comment, in exactly that window, is the price of never losing one. The
 /// other order would lose the follow-up whenever the post failed after the
-/// record was written. A record that fails to write is an error, so the pass
+/// record was written. A record that fails to write is an error, returned
+/// beside the comment because the comment is already on the PR. The pass
 /// reports the issue as a problem: the next pass will post that comment
 /// again, and a warning alone would let it repeat unseen.
 ///
@@ -1963,18 +2000,18 @@ fn post_follow_up(
     review_drawer_id: Option<&str>,
     follow_up: Option<&str>,
     already_cut: bool,
-) -> Result<Option<review::FollowUpComment>, MemoryError> {
+) -> (Option<review::FollowUpComment>, Result<(), MemoryError>) {
     let Some(body) =
         review::render_follow_up_comment(pr_number, Some(head_sha), follow_up, already_cut)
     else {
-        return Ok(None);
+        return (None, Ok(()));
     };
     match gh::comment_on_pr(gh_runner, repo, pr_number, &body) {
         Ok(()) => {
-            if let Some(id) = review_drawer_id {
-                review::record_follow_up_posted(db, id)?;
-            }
-            Ok(Some(review::FollowUpComment::Posted))
+            let receipt = review_drawer_id.map_or(Ok(()), |id| {
+                review::record_follow_up_posted(db, id).map(|_| ())
+            });
+            (Some(review::FollowUpComment::Posted), receipt)
         }
         Err(e) => {
             // `gh`'s stderr can quote the body it refused.
@@ -1982,7 +2019,7 @@ fn post_follow_up(
                 super::scrub::scrub_and_bound(&e.to_string(), lineage::MAX_LINEAGE_FIELD_CHARS)
                     .text;
             tracing::warn!(error = %error, "autopilot could not post a review follow-up");
-            Ok(Some(review::FollowUpComment::Failed { error }))
+            (Some(review::FollowUpComment::Failed { error }), Ok(()))
         }
     }
 }
@@ -5861,7 +5898,7 @@ skipped: {:?}",
     }
 
     #[test]
-    fn a_posted_follow_up_is_reported_and_charged_when_the_next_one_fails() {
+    fn posted_follow_ups_are_reported_and_charged_when_a_receipt_fails() {
         let db = approved_db();
         record_success(&db, &issue(), Some(GREEN));
         let (repo, roots) = checkout_with_worktree();
@@ -5892,10 +5929,10 @@ skipped: {:?}",
         );
         assert_eq!(
             report.advanced[0].follow_up_retries,
-            [review::FollowUpRetry {
-                review_drawer_id: first,
+            [first, second].map(|review_drawer_id| review::FollowUpRetry {
+                review_drawer_id,
                 comment: review::FollowUpComment::Posted,
-            }]
+            })
         );
         assert!(took_a_step(&report.advanced[0]));
     }

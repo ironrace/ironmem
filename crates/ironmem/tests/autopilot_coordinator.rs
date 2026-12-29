@@ -2480,10 +2480,10 @@ fn a_pr_closed_during_the_remediation_recheck_is_not_armed() {
 }
 
 /// Muse passes but reports a defect without proposing a check for it.
-fn pass_with_unverified_finding(f: &Fixture, risk: &str) {
+fn pass_with_unverified_finding(f: &Fixture, risk: &str, checks: &[&str]) {
     let reply = json!({"verdict":"pass","risk_class":risk,"reason":"fine","findings":[
         {"category":"correctness","location":"README.md:7","expected":"one day",
-         "observed":"zero days","reproduction_steps":["cross midnight"],"proposed_checks":[]}]});
+         "observed":"zero days","reproduction_steps":["cross midnight"],"proposed_checks":checks}]});
     let event =
         json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}});
     executable(
@@ -2494,16 +2494,28 @@ fn pass_with_unverified_finding(f: &Fixture, risk: &str) {
 
 #[test]
 fn an_unverified_finding_holds_for_a_human_even_when_the_base_moves() {
-    for after_settlement in [false, true] {
+    let too_many = ["a", "b", "c", "d", "e", "f"];
+    for (after_settlement, fetched, checks) in [
+        (false, true, &[][..]),
+        (false, true, &too_many[..]),
+        (true, true, &[][..]),
+        (true, false, &[][..]),
+    ] {
         let f = Fixture::new("README.md");
-        pass_with_unverified_finding(&f, "documentation");
+        pass_with_unverified_finding(&f, "documentation", checks);
+        let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+        move_base_during_review(&f);
+        if !fetched {
+            let path = f.bin.join("new_snapshot");
+            let mut body: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] =
+                json!("a".repeat(40));
+            fs::write(&path, body.to_string()).unwrap();
+        }
         if after_settlement {
-            let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
-            move_base_during_review(&f);
             executable(&f.bin.join("muse"), &muse);
             stub_pr_view(&f, r#"cat "$FIX/new_snapshot" > "$FIX/snapshot""#);
-        } else {
-            move_base_during_review(&f);
         }
         let step = f.full(true, &["--merge"]);
         assert_eq!(f.latest().state, assessment::State::Held, "{step}");
@@ -2519,7 +2531,7 @@ fn an_unverified_finding_holds_for_a_human_even_when_the_base_moves() {
 #[test]
 fn a_finding_on_a_passing_vote_reaches_the_next_reviewer_after_a_base_move() {
     let f = Fixture::new("README.md");
-    pass_with_unverified_finding(&f, "logic");
+    pass_with_unverified_finding(&f, "logic", &[]);
     // Opus is still owed when the base moves, so the round is not judged.
     f.run(
         false,
@@ -2558,6 +2570,12 @@ fn a_fix_is_withdrawn_when_the_pr_changes_before_the_merge_guard() {
         let step = f.full(true, &["--merge", "--remediate"]);
         assert!(!armed(&f), "{field}={value}: {step}");
         assert!(step["remediation"].is_null(), "{field}={value}: {step}");
+        // A human merged it, so the pass also finishes the clean-up.
+        assert_eq!(step["cleanup"].is_object(), value == "MERGED", "{step}");
+        if value == "MERGED" {
+            assert_eq!(step["merge"]["rehearsed"], false, "{step}");
+            assert_eq!(step["cleanup"]["worktree"]["outcome"], "removed", "{step}");
+        }
     }
 }
 
@@ -2651,6 +2669,16 @@ fn a_mismatched_merge_reviewer_does_not_claim_opus_replaced_it() {
     let merge: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(merge["evidence"].is_object(), "{merge}");
     assert!(merge["evidence"].get("replaced").is_none(), "{merge}");
+    // Muse was the selected reviewer here, so Codex was not replaced.
+    let f = Fixture::new("runtime.rs");
+    f.run(false, &[]);
+    let replaced = |args: &[&str]| {
+        let out = f.merge_output(args);
+        let merge: Value = serde_json::from_slice(&out.stdout).unwrap();
+        merge["evidence"]["replaced"].clone()
+    };
+    assert!(replaced(&["--reviewer", "codex", "--dry-run"]).is_null());
+    assert_eq!(replaced(&["--dry-run"]), "muse");
 }
 
 #[test]
@@ -2883,4 +2911,106 @@ fn a_base_retry_posts_no_follow_up() {
     assert!(!fs::read_to_string(f.bin.join("gh.log"))
         .unwrap()
         .contains("pr comment"));
+}
+
+#[test]
+fn a_paid_review_is_reported_when_recording_its_check_fails() {
+    let f = Fixture::new("README.md");
+    let conn = |sql: &str| {
+        drop(f.database());
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    };
+    conn(
+        "CREATE TRIGGER reject_check BEFORE INSERT ON drawers
+         WHEN json_extract(NEW.content, '$.verification') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'check record failed'); END;",
+    );
+    let check = f.check();
+    let args = [&["--merge"][..], &check[..]].concat();
+    let result = advance_with_problems(&f, &args);
+    assert!(
+        result["problems"]
+            .to_string()
+            .contains("check record failed"),
+        "{result}"
+    );
+    let review = &result["advanced"][0]["review"];
+    assert_eq!(review["dispatched"], true, "{result}");
+    assert_eq!(f.latest().state, assessment::State::Incomplete);
+    conn("DROP TRIGGER reject_check");
+    f.full(true, &args);
+    assert_eq!(f.log(), "muse\n");
+}
+
+#[test]
+fn hosted_codex_starts_at_the_tier_an_interrupted_opus_vote_asked_for() {
+    let f = Fixture::new("runtime.rs");
+    f.reviewer("claude", "logic", "needs_changes");
+    let claude = f.bin.join("claude");
+    let script = fs::read_to_string(&claude).unwrap();
+    snapshot_with_new_base(&f);
+    fs::copy(f.bin.join("snapshot"), f.bin.join("new_snapshot")).unwrap();
+    f.publish("main");
+    executable(
+        &claude,
+        &format!("{script}cat \"$dir/new_snapshot\" > \"$dir/snapshot\"\n"),
+    );
+    let args = ["--reviewer", "codex-github"];
+    let out = f.command(false, &args).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("PR base changed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The next push leaves only a documentation change.
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    git(&path, &["rm", "-q", "runtime.rs"]);
+    f.reviewer("claude", "documentation", "pass");
+    f.push("README.md", "main");
+    f.run(false, &args);
+    assert_eq!(f.latest().tier, Tier::Thorough);
+    assert_eq!(f.latest().required_roles.len(), 1);
+    assert_eq!(f.latest().reviews.len(), 1, "{:?}", f.latest());
+    assert_eq!(f.log(), "claude\nclaude\n");
+}
+
+#[test]
+fn a_settled_objection_reaches_the_next_reviewer_when_only_the_base_moves() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Complete);
+    snapshot_with_new_base(&f);
+    f.reviewer("muse", "documentation", "pass");
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    assert_eq!(f.latest().round, 2);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    assert!(prompt.contains("muse independent"), "{prompt}");
+}
+
+#[test]
+fn a_fix_from_an_earlier_pass_ends_only_when_the_pr_is_no_longer_open() {
+    for state in ["CLOSED", "OPEN"] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        let args = ["--merge", "--remediate"];
+        f.full(true, &args);
+        assert!(armed(&f));
+        let view = fs::read_to_string(f.bin.join("view")).unwrap();
+        fs::write(
+            f.bin.join("later_view"),
+            view.replace(r#""state":"OPEN""#, &format!(r#""state":"{state}""#)),
+        )
+        .unwrap();
+        stub_pr_view(
+            &f,
+            r#"if [ -e "$FIX/viewed" ]; then cat "$FIX/later_view" > "$FIX/view"; fi; touch "$FIX/viewed""#,
+        );
+        f.full(true, &args);
+        assert_eq!(armed(&f), state == "OPEN");
+    }
 }

@@ -19,7 +19,7 @@ use crate::autopilot::review::{
     PrReview, ReviewOutcome, ReviewRequest, ReviewRound, ReviewerKind,
 };
 use crate::autopilot::snapshot::{Snapshot, SnapshotKey};
-use crate::autopilot::tier::{reviewer_risk_floor, Tier};
+use crate::autopilot::tier::{reviewer_risk_floor, Selection, Tier};
 use crate::autopilot::{evidence, gate_config, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
@@ -255,11 +255,12 @@ fn context(
 /// The rounds before this one that hold votes but were never fully judged,
 /// newest first, back to the last judged round. The base or the head may have
 /// moved since. Their votes are context, never evidence for a new round.
-fn unjudged_rounds(
+/// The second value is that judged round, if there is one.
+fn rounds_since_judged(
     db: &Database,
     key: &SnapshotKey,
     mut number: u64,
-) -> Result<Vec<Assessment>, MemoryError> {
+) -> Result<(Vec<Assessment>, Option<Assessment>), MemoryError> {
     let mut rounds = Vec::new();
     while number > 0 {
         let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
@@ -277,11 +278,11 @@ fn unjudged_rounds(
             && !matches!(prior.state, State::Incomplete | State::DeferredBudget)
             && !superseded(&prior)
         {
-            break;
+            return Ok((rounds, Some(prior)));
         }
         rounds.push(prior);
     }
-    Ok(rounds)
+    Ok((rounds, None))
 }
 
 /// Look behind the current round even on resume. Never expose one role's
@@ -308,7 +309,11 @@ fn superseded_objections(
     // A partial retry supersedes only the roles that actually voted.
     let mut seen = Vec::new();
     let mut objections = String::new();
-    for prior in unjudged_rounds(db, key, number)? {
+    let (mut rounds, judged) = rounds_since_judged(db, key, number)?;
+    // Later-round context covers a judged round only once the head moves. At
+    // the same head, a new base would otherwise lose its objections.
+    rounds.extend(judged.filter(|a| a.key.head == key.head));
+    for prior in rounds {
         if let Some(hosted) = &prior.hosted {
             if !seen.contains(&Slot::Codex) {
                 seen.push(Slot::Codex);
@@ -557,6 +562,25 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
     latest(db, &a.key)
 }
 
+/// An interrupted round can have found more risk than round `number` has.
+/// Keep its tier until a round is fully judged.
+fn carry_risk(
+    db: &Database,
+    key: &SnapshotKey,
+    number: u64,
+    selection: &mut Selection,
+) -> Result<(), MemoryError> {
+    for prior in rounds_since_judged(db, key, number - 1)?.0 {
+        for vote in assessment::review_results(db, &prior.key, prior.round)? {
+            let risk = vote.result.judgment.risk_class;
+            if reviewer_risk_floor(risk) > selection.tier() {
+                selection.reviewer_risk(risk);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn initialize(
     db: &Database,
     snapshot: &Snapshot,
@@ -579,7 +603,10 @@ fn initialize(
             assessment::settle(db, &a, State::Held, SUPERSEDED.into())?;
         }
     }
-    let selection = snapshot.selection();
+    let mut selection = snapshot.selection().clone();
+    if settings.reviewer == ReviewerKind::CodexGithub {
+        carry_risk(db, key, number, &mut selection)?;
+    }
     let roles = evidence::required_evidence(selection.tier(), settings.selected())
         .slots
         .into_iter()
@@ -618,18 +645,11 @@ fn escalate(
     for r in reviews {
         selection.reviewer_risk(r.result.judgment.risk_class);
     }
-    // An interrupted round can have found more risk than this one. Keep its
-    // tier until a round is fully judged. The selected reviewer still votes
-    // first, except hosted Codex, whose vote alone would settle the round.
+    // The selected reviewer votes first, then an interrupted round's risk
+    // applies. Hosted Codex's vote would settle the round, so for it the
+    // risk applies from the start. See initialize().
     if !reviews.is_empty() || settings.reviewer == ReviewerKind::CodexGithub {
-        for prior in unjudged_rounds(db, &a.key, a.round - 1)? {
-            for vote in assessment::review_results(db, &prior.key, prior.round)? {
-                let risk = vote.result.judgment.risk_class;
-                if reviewer_risk_floor(risk) > selection.tier() {
-                    selection.reviewer_risk(risk);
-                }
-            }
-        }
+        carry_risk(db, &a.key, a.round, &mut selection)?;
     }
     let extra = evidence::required_evidence(selection.tier(), settings.selected())
         .slots
@@ -703,6 +723,7 @@ fn run_round(
     let mut dispatched = false;
     let mut drawer = None;
     let mut settle = true;
+    let mut unverified = None;
     if matches!(a.state, State::Complete | State::Held) {
         settle = false;
     }
@@ -718,7 +739,10 @@ fn run_round(
             .filter(|r| !reviews.iter().any(|e| e.request == **r))
             .collect::<Vec<_>>();
         if pending.is_empty() {
-            verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)?;
+            // The votes are saved and may be paid for, so still report them.
+            unverified = verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)
+                .err()
+                .map(without_record_contents);
             break;
         }
         // A restart can observe the last committed failure before settlement.
@@ -787,7 +811,15 @@ fn run_round(
                 Err(reason) => Some(round::Failure::Deferred(reason)),
             }
         } else {
-            let out = dispatch(db, snapshot, &a, &pending, &prompt, limits, settings)?;
+            let out = match dispatch(db, snapshot, &a, &pending, &prompt, limits, settings) {
+                Ok(out) => out,
+                // An earlier reviewer this round may be paid for. Report it.
+                Err(error) if !reviews.is_empty() => {
+                    unverified = Some(without_record_contents(error));
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             dispatched |= !out.evidence.is_empty()
                 || matches!(out.failure, Some(round::Failure::Launched(..)));
             out.failure
@@ -849,7 +881,10 @@ fn run_round(
     let mut retry_label = "Retry with a fresh assessment on the new base";
     // A finding nobody could verify needs a human whether or not the base
     // moved. A retry could lose it to a clean second vote, so settle the hold.
-    let mut retry = if settle
+    let mut retry = if unverified.is_some() {
+        retry_label = "Retry to finish checking the saved votes";
+        unverified
+    } else if settle
         && (!a.reviews.is_empty() || a.hosted.is_some())
         && !evidence::has_unverified_finding(db, &a, settings.selected())?
     {

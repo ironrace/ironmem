@@ -1262,7 +1262,8 @@ A model override is not supported.
 ### What a later review round reads and may report (#403)
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
-For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. A round retired because the PR changed does not. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
+For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
+A round retired because the PR changed is not a judged round.
 
 A review is a **later round** when the most recent judged review
 of the same PR has structured votes or a recorded risk class, it used the same base branch as the one now under review,
@@ -1417,8 +1418,8 @@ window, and only there, a follow-up can appear twice.
 The standalone `ironmem autopilot review` command posts nothing itself; the
 next `advance` pass that finds the PR at the reviewed head posts its
 follow-up, as above. The exception is a review that must be retried because
-the base moved or the final GitHub read failed. Its follow-up is not saved for
-posting yet, so only the report shows it. After a failed read, running the
+the base moved, the final GitHub read failed or a result could not be saved. Its follow-up is not saved for
+posting yet, so only the report shows it. After a failed read or save, running the
 review again on the same snapshot settles the saved votes and saves it. It prints
 the follow-up as a `follow-up (non-blocking):` entry, or as
 `outcome.follow_up` under `--json`, and under it a `follow-up was cut to
@@ -1454,8 +1455,9 @@ stops arming fixes and holds the PR for a person instead.
   unverified finding goes to the next local review as context, and the review
   tier does not drop below the risk those reviewers reported. Both survive a
   new base or head, but not changed requirements, base branch or policy. If a
-  reviewer reported a finding that no check could verify, Autopilot holds the
-  PR for a human instead of retrying. A retry
+  passing vote reported a finding that no check confirmed or ruled out,
+  Autopilot holds the PR for a human instead of retrying. A check is matched to
+  a finding by name only (#491). A retry
   after a transient read failure reuses saved votes on the same snapshot.
   Standalone `review` prints the report and exits nonzero when the final
   base check requires a retry, including with `--json`.

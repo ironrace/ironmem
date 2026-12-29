@@ -593,6 +593,7 @@ pub fn standalone(
 ) -> Result<MergeExecution, MemoryError> {
     let _lock = super::issue_lock::lock_for_run(source, request.issue)?;
     execute_live(db, gh, request, source, settings, None)
+        .map_err(super::coordinator::without_record_contents)
 }
 
 pub(super) fn execute_live(
@@ -611,8 +612,11 @@ pub(super) fn execute_live(
             return Ok((None, missing));
         };
         let decision = evidence::decide_stored(db, &a.key, settings.selected())?;
-        let (report, hold) = Report::load(db, &a, settings.selected(), decision)?;
-        let report = Some(report);
+        let (mut report, hold) = Report::load(db, &a, settings.selected(), decision)?;
+        // Say which reviewer Opus replaced only once the settings are known
+        // to be the ones this assessment ran under.
+        let replaced = report.replaced.take();
+        let mut report = Some(report);
         if request.round_limit.is_some() {
             return Ok((report, None));
         }
@@ -634,6 +638,14 @@ pub(super) fn execute_live(
                 }),
             ));
         }
+        // A finding nobody could verify goes to a human. Decide that before
+        // the live read, which fails when a new base is not fetched yet.
+        if advance_snapshot == Some(&a.key)
+            && hold.is_some()
+            && evidence::has_unverified_finding(db, &a, settings.selected())?
+        {
+            return Ok((report, hold));
+        }
         // Never remove a ready label because GitHub or the local source
         // could not be read. A verified mismatch below is a different case.
         let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
@@ -641,22 +653,21 @@ pub(super) fn execute_live(
         if !live.is_open() {
             // It closed after the first read. The next run sees that state.
             return Err(MemoryError::NotReady(
-                "PR closed during the merge check. Run the command again".into(),
+                "The PR is no longer open. Run the command again".into(),
             ));
         }
         if live.key() != &a.key {
             // Only advance can buy a replacement review next pass. A base
             // tip moving under that pass must not remove agent:ready.
-            // A finding nobody could verify still goes to a human.
-            if advance_snapshot == Some(&a.key)
-                && a.key.only_base_changed(live.key())
-                && !evidence::has_unverified_finding(db, &a, settings.selected())?
-            {
+            if advance_snapshot == Some(&a.key) && a.key.only_base_changed(live.key()) {
                 return Err(MemoryError::NotReady(
                     "PR base changed during review. Retry advance for a fresh assessment".into(),
                 ));
             }
             return Ok((report, missing));
+        }
+        if let Some(report) = &mut report {
+            report.replaced = replaced;
         }
         let reviews = assessment::review_results(db, &a.key, a.round)?;
         let mut selection = live.selection().clone();
