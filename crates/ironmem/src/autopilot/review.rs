@@ -2189,8 +2189,9 @@ pub struct PrReview {
     pub pr_number: u64,
     pub outcome: ReviewOutcome,
     pub decision: MergeDecision,
-    /// The drawer id of the appended review record, or `None` when the
-    /// review was refused before it ran (see [`PrReview::dispatched`]).
+    /// The drawer id of the appended review record. `None` when the review
+    /// was refused before it ran (see [`PrReview::dispatched`]), must run
+    /// again (see [`PrReview::retry`]), or left the round unfinished.
     pub record_drawer_id: Option<String>,
     /// Why no reviewer was launched, or `None` when one was.
     ///
@@ -2199,6 +2200,10 @@ pub struct PrReview {
     /// decision. This field exists so a Lead can tell "retry when the day
     /// rolls over" from "something is broken".
     pub refusal: Option<ReviewRefusal>,
+    /// Why this review settled nothing and must run again, if it must. It
+    /// never authorizes a merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
     /// Whether the review's non-empty `follow_up` reached the PR as a
     /// comment (#403). `None` when there was nothing to post, or when the
     /// caller does not post — only [`super::advance`] does. Set by the
@@ -2216,6 +2221,43 @@ pub struct PrReview {
     /// ceiling refused the review before a prompt was chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub round: Option<ReviewRound>,
+}
+
+/// A review that was reported but not settled. See [`PrReview::retry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Retry {
+    pub reason: RetryReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryReason {
+    /// The base moved. The next review gets a fresh assessment.
+    BaseMoved,
+    /// The head, base branch or requirements changed.
+    PrChanged,
+    /// The PR closed or merged.
+    PrNotOpen,
+    /// The final GitHub read failed. The votes are saved.
+    SnapshotUnread,
+    /// A later step failed after the votes were saved.
+    Interrupted,
+    /// A finished vote could not be saved, so the next run may need a human.
+    VoteNotSaved,
+}
+
+impl RetryReason {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BaseMoved => "Retry with a fresh assessment on the new base",
+            Self::PrChanged => "Retry on the current PR",
+            Self::PrNotOpen => "The PR is no longer open",
+            Self::SnapshotUnread => "Retry the snapshot check (votes saved)",
+            Self::Interrupted => "Retry to finish the round with the saved votes",
+            Self::VoteNotSaved => "A vote could not be saved. The next run may hold for a human",
+        }
+    }
 }
 
 /// Which prompt a review was rendered with (#403).
@@ -2444,9 +2486,9 @@ impl PrReview {
     /// standalone command posts no comment, so without `--json` this entry
     /// is where the person who ran it sees the follow-up; it is also stored
     /// in the review's drawer, and the next `advance` pass that finds the PR
-    /// at this head posts it (#408). A review that must be retried because
-    /// the base moved or the final GitHub read failed has no drawer yet, so
-    /// its follow-up is only in this report.
+    /// at this head posts it (#408). A review that must run again
+    /// ([`PrReview::retry`]) has no drawer yet, so its follow-up is only in
+    /// this report.
     pub fn text_report(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -2457,7 +2499,12 @@ impl PrReview {
             self.pr_number
         );
         if let Some(refusal) = &self.refusal {
-            let _ = writeln!(out, "  reviewer: not dispatched ({refusal:?})");
+            let which = if self.has_votes() {
+                "the next reviewer was"
+            } else {
+                "reviewer:"
+            };
+            let _ = writeln!(out, "  {which} not dispatched ({refusal:?})");
         } else if self.outcome.timed_out {
             let _ = writeln!(out, "  reviewer: timed out");
         }
@@ -2501,6 +2548,13 @@ impl PrReview {
         out
     }
 
+    /// Whether an earlier reviewer already voted in this round.
+    fn has_votes(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|e| !e.reviewers.is_empty())
+    }
+
     /// The lines `ironmem autopilot advance` prints for this review without
     /// `--json`, unindented: the verdict and decision (or why no reviewer
     /// ran), which prompt the reviewer was given (#403: the whole PR and
@@ -2527,12 +2581,7 @@ impl PrReview {
             // and the pass stops the issue here rather than letting the
             // merge report it as unreviewed.
             // An earlier reviewer may already have voted this round.
-            Some(refusal)
-                if self
-                    .evidence
-                    .as_ref()
-                    .is_some_and(|e| !e.reviewers.is_empty()) =>
-            {
+            Some(refusal) if self.has_votes() => {
                 format!("review: incomplete, the next reviewer was NOT dispatched ({refusal:?}) — the merge was not attempted")
             }
             Some(refusal) => {
@@ -2905,6 +2954,7 @@ pub fn review_pr(
             record_drawer_id: None,
             refusal: Some(refusal),
             follow_up_comment: None,
+            retry: None,
             follow_up_truncated: false,
             round: None,
         });
@@ -3060,6 +3110,7 @@ pub fn review_pr(
         record_drawer_id: Some(recorded.drawer_id),
         refusal: None,
         follow_up_comment: None,
+        retry: None,
         follow_up_truncated,
         round,
     })
@@ -4634,6 +4685,7 @@ not json at all
             record_drawer_id: Some("drawer-1".into()),
             refusal: None,
             follow_up_comment: None,
+            retry: None,
             follow_up_truncated: false,
             round: None,
         }

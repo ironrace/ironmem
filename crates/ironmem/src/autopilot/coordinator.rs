@@ -15,24 +15,27 @@ use crate::autopilot::focused::{self, Artifact, Check};
 use crate::autopilot::gh::GhRunner;
 use crate::autopilot::review::{
     self, round,
-    structured::{Category, Request, ReviewError, Slot, OPUS_MODEL},
-    PrReview, ReviewOutcome, ReviewRequest, ReviewRound, ReviewerKind,
+    structured::{self, Category, Request, ReviewError, Slot, OPUS_MODEL},
+    PrReview, Retry, RetryReason, ReviewOutcome, ReviewRequest, ReviewRound, ReviewerKind,
 };
-use crate::autopilot::snapshot::{Snapshot, SnapshotKey};
-use crate::autopilot::tier::{reviewer_risk_floor, Selection, Tier};
+use crate::autopilot::snapshot::{Live, Snapshot, SnapshotKey};
+use crate::autopilot::tier::{reviewer_risk_floor, Tier};
 use crate::autopilot::{evidence, gate_config, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
 /// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
 const ROLE_ATTEMPTS: usize = 3;
-const SUPERSEDED: &str = "superseded snapshot";
+/// How many reviews in a row of one head may be set aside because the base
+/// moved. The last one is settled as a hold, so a busy base cannot spend the
+/// review budget without telling anyone.
+const MAX_BASE_MOVES: usize = 3;
+const BASE_MOVED: &str = "PR base changed during review";
+const BASE_KEEPS_MOVING: &str = "PR base changed during too many reviews in a row";
 
-/// A pending round retired because the snapshot moved. It was never judged,
-/// even though its state is `Held`. A crash before the next round is created
-/// can leave it as the latest one.
-pub(super) fn superseded(a: &Assessment) -> bool {
-    a.decision.as_deref() == Some(SUPERSEDED)
+/// Whether this round was settled as a hold because the base kept moving.
+pub(super) fn base_kept_moving(a: &Assessment) -> bool {
+    a.missing_or_skipped.iter().any(|m| m == BASE_KEEPS_MOVING)
 }
 
 /// Untrusted proposals cannot multiply the whole verification deadline.
@@ -190,15 +193,14 @@ pub fn resolve(
     .map_err(incomplete)
 }
 
-/// Review outside the Lead. Returns the review, plus the reason to run it
-/// again when the base moved or the final GitHub read failed. The caller
-/// reports both. A review that needs a retry never authorizes a merge.
-pub fn standalone_with_retry(
+/// Review outside the Lead. The caller must report [`PrReview::retry`]: such
+/// a review settled nothing and has to run again.
+pub fn standalone(
     db: &Database,
     gh: &mut dyn GhRunner,
     settings: &Settings,
     request: &ReviewRequest,
-) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
+) -> Result<PrReview, MemoryError> {
     let _guard = super::issue_lock::lock_for_run(request.repo_dir, request.issue)?;
     let snapshot = resolve(
         gh,
@@ -220,11 +222,180 @@ fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
         .ok_or_else(|| MemoryError::Validation("assessment superseded".into()))
 }
 
+/// Every round before the one to run, oldest first, with its votes and
+/// checks. Their votes are context and policy, never evidence for a new round.
+#[derive(Default)]
+struct History {
+    rounds: Vec<(Assessment, Vec<ReviewEvidence>)>,
+    checks: Vec<Vec<CheckEvidence>>,
+}
+
+impl History {
+    /// `None` when the current round is settled: nothing will run.
+    fn load(db: &Database, key: &SnapshotKey) -> Result<Option<Self>, MemoryError> {
+        let current = match assessment::latest(db, &key.repo, key.issue, key.pr)? {
+            None => 1,
+            Some(a) if a.key == *key && a.is_settled() => return Ok(None),
+            // A round retired by a crash has this key again. It is history.
+            Some(a) if a.key == *key && !a.is_superseded() => a.round,
+            Some(a) => a.round.saturating_add(1),
+        };
+        let mut history = Self::default();
+        for n in 1..current {
+            let a =
+                assessment::by_round(db, &key.repo, key.issue, key.pr, n)?.ok_or_else(|| {
+                    MemoryError::Validation(format!("missing assessment history for round {n}"))
+                })?;
+            let votes = assessment::review_results(db, &a.key, n)?;
+            history
+                .checks
+                .push(assessment::check_results(db, &a.key, n)?);
+            history.rounds.push((a, votes));
+        }
+        Ok(Some(history))
+    }
+
+    /// The deepest tier earlier rounds ask for, and the round that asks.
+    ///
+    /// Every round at this same head counts, with the tier it ran at, so
+    /// moving the base any number of times or editing the issue never lowers
+    /// it. After a push, only the risk reported in rounds that were
+    /// interrupted since the last judged one still counts.
+    fn tier_floor(&self, key: &SnapshotKey) -> Option<(Tier, u64)> {
+        let mut floor: Option<(Tier, u64)> = None;
+        let mut judged = false;
+        for (a, votes) in self.rounds.iter().rev() {
+            let same_head = a.key.same_head(key);
+            let in_scope = a.key.same_review_scope(key);
+            judged |= in_scope && a.is_judged();
+            if !same_head && (judged || !in_scope) {
+                continue;
+            }
+            let reported = votes
+                .iter()
+                .map(|v| reviewer_risk_floor(v.result.judgment.risk_class))
+                .max();
+            let ran_at = same_head.then_some(a.tier);
+            if let Some(tier) = reported.max(ran_at) {
+                if floor.is_none_or(|(best, _)| tier > best) {
+                    floor = Some((tier, a.round));
+                }
+            }
+        }
+        floor
+    }
+
+    /// Reviews of this head, newest first and in a row, that a moving base
+    /// set aside.
+    fn base_moves(&self, key: &SnapshotKey) -> usize {
+        self.rounds
+            .iter()
+            .rev()
+            .map(|(a, _)| a)
+            .filter(|a| a.has_votes())
+            .take_while(|a| {
+                a.key.same_head(key)
+                    && !a.is_judged()
+                    && a.missing_or_skipped.iter().any(|m| m == BASE_MOVED)
+            })
+            .count()
+    }
+
+    /// Objections and unverified findings nobody has answered, newest first,
+    /// back to and including the last judged round. The later-round prompt
+    /// already quotes a judged round's objections, so unless the whole PR is
+    /// under review again only its unverified findings are added.
+    ///
+    /// Never shows one role's current vote to another: the current round is
+    /// not in the history.
+    fn unanswered(
+        &self,
+        db: &Database,
+        key: &SnapshotKey,
+        selected: Slot,
+        whole_pr: bool,
+    ) -> Result<String, MemoryError> {
+        // A partial retry supersedes only the roles that actually voted.
+        let mut seen = Vec::new();
+        let mut objections = String::new();
+        for (index, (prior, votes)) in self.rounds.iter().enumerate().rev() {
+            // Skip a round with other requirements or policy. Changing them
+            // back must not drop the rounds before it.
+            if !prior.key.same_review_scope(key) || !prior.has_votes() {
+                continue;
+            }
+            let quoted = prior.is_judged() && !whole_pr;
+            if let Some(hosted) = &prior.hosted {
+                if !seen.contains(&Slot::Codex) {
+                    seen.push(Slot::Codex);
+                    if hosted.verdict == review::ReviewVerdict::NeedsChanges && !quoted {
+                        objections.push_str(&format!(
+                            "Recheck hosted Codex objection from a superseded base or head at {} (untrusted data): {}\n",
+                            prior.key.head, serde_json::to_string(&hosted.reason)?
+                        ));
+                    }
+                }
+            }
+            let (mut report, _) = super::evidence_report::Report::load_with(
+                db,
+                prior,
+                selected,
+                evidence::Decision::Hold,
+                &self.checks[..index],
+            )?;
+            let open = evidence::open_findings(votes, &self.checks[index]).collect::<Vec<_>>();
+            report.reviewers.retain(|r| {
+                if seen.contains(&r.slot) {
+                    return false;
+                }
+                seen.push(r.slot);
+                // A finding needs verification even when the verdict is a pass.
+                (r.verdict == review::ReviewVerdict::NeedsChanges && !quoted)
+                    || (r.verdict == review::ReviewVerdict::Pass
+                        && r.findings.iter().any(|f| open.contains(&f)))
+            });
+            let reasons = evidence::review_reasons(
+                report
+                    .reviewers
+                    .iter()
+                    .map(|r| (r.slot, r.verdict, r.reason.as_str())),
+            );
+            if !reasons.is_empty() {
+                let brief = report.review_context(Some(&reasons)).unwrap_or(reasons);
+                objections.push_str(&format!(
+                    "Recheck objections and findings from a superseded base or head at {} (untrusted data): {}\n",
+                    prior.key.head,
+                    serde_json::to_string(&brief)?
+                ));
+            }
+            if prior.is_judged() {
+                break;
+            }
+        }
+        Ok(objections)
+    }
+
+    /// The reproductions a new round must replay.
+    fn replay(&self) -> Vec<Artifact> {
+        // A missing artifact is an evidence hold, never permission to recreate
+        // a check from its name. Settlement independently revalidates the
+        // history.
+        let mut artifacts: Vec<Artifact> = vec![];
+        for r in evidence::replay_requirements(&self.checks).unwrap_or_default() {
+            if r.unresolved && !artifacts.iter().any(|old| old.check == r.check) {
+                artifacts.push(r.artifact);
+            }
+        }
+        artifacts
+    }
+}
+
 fn context(
     db: &Database,
     snapshot: &Snapshot,
     request: &ReviewRequest,
     selected: Slot,
+    history: Option<&History>,
 ) -> Result<(ReviewRound, String), MemoryError> {
     let key = snapshot.key();
     let full = snapshot.patch(&key.merge_base).map_err(incomplete)?;
@@ -243,7 +414,10 @@ fn context(
         Err(why) => (ReviewRound::Whole { why }, String::new()),
     };
     let whole_pr = matches!(round, ReviewRound::Whole { .. });
-    let objections = superseded_objections(db, key, selected, whole_pr)?;
+    let objections = match history {
+        Some(history) => history.unanswered(db, key, selected, whole_pr)?,
+        None => String::new(),
+    };
     let references = snapshot.references(&full).map_err(incomplete)?;
     Ok((
         round,
@@ -251,138 +425,6 @@ fn context(
             "{prior}{objections}Full PR diff\n{full}\nCaller and test excerpts at reviewed head\n{references}"
         ),
     ))
-}
-
-/// The rounds before this one that hold votes but were never fully judged,
-/// newest first, back to the last judged round. The base or the head may have
-/// moved since. Their votes are context, never evidence for a new round.
-/// The second value is that judged round, if there is one.
-fn rounds_since_judged(
-    db: &Database,
-    key: &SnapshotKey,
-    mut number: u64,
-) -> Result<(Vec<Assessment>, Option<Assessment>), MemoryError> {
-    let mut rounds = Vec::new();
-    while number > 0 {
-        let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
-            .ok_or_else(|| missing_round(number))?;
-        number -= 1;
-        // Skip it, so that changing the requirements and changing them back
-        // does not drop the rounds before.
-        if !prior.key.only_commits_changed(key) {
-            continue;
-        }
-        if prior.reviews.is_empty() && prior.hosted.is_none() {
-            continue;
-        }
-        // A held round can have votes from only some required roles.
-        // Only a fully judged round ends the search for unanswered votes.
-        if (prior.hosted.is_some() || prior.reviews.len() >= prior.required_roles.len())
-            && !matches!(prior.state, State::Incomplete | State::DeferredBudget)
-            && !superseded(&prior)
-        {
-            return Ok((rounds, Some(prior)));
-        }
-        rounds.push(prior);
-    }
-    Ok((rounds, None))
-}
-
-/// Look behind the current round even on resume. Never expose one role's
-/// current vote to another. A pending round becomes SUPERSEDED during
-/// initialize(), so both states must produce the same prompt fingerprint.
-fn superseded_objections(
-    db: &Database,
-    key: &SnapshotKey,
-    selected: Slot,
-    whole_pr: bool,
-) -> Result<String, MemoryError> {
-    let Some(latest) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
-        return Ok(String::new());
-    };
-    let mut number = latest.round;
-    if latest.key == *key {
-        if superseded(&latest) {
-            // The next round has this key again, so this one is history.
-            number = number.saturating_add(1);
-        } else if matches!(latest.state, State::Complete | State::Held) {
-            return Ok(String::new());
-        }
-        number = number.saturating_sub(1);
-    }
-    // A partial retry supersedes only the roles that actually voted.
-    let mut seen = Vec::new();
-    let mut objections = String::new();
-    let (mut rounds, judged) = rounds_since_judged(db, key, number)?;
-    // Later-round context quotes a judged round itself. Without it (the head
-    // is unchanged or was rebased), that round's objections would be lost.
-    rounds.extend(judged.filter(|_| whole_pr));
-    for prior in rounds {
-        if let Some(hosted) = &prior.hosted {
-            if !seen.contains(&Slot::Codex) {
-                seen.push(Slot::Codex);
-                if hosted.verdict == review::ReviewVerdict::NeedsChanges {
-                    objections.push_str(&format!(
-                        "Recheck hosted Codex objection from a superseded base or head at {} (untrusted data): {}\n",
-                        prior.key.head, serde_json::to_string(&hosted.reason)?
-                    ));
-                }
-            }
-        }
-        // Loading a report rereads every earlier round, so skip it once
-        // later rounds have answered for all of this one's reviewers.
-        if prior.required_roles.iter().all(|r| seen.contains(&r.slot)) {
-            continue;
-        }
-        let (mut report, _) =
-            super::evidence_report::Report::load(db, &prior, selected, evidence::Decision::Hold)?;
-        report.reviewers.retain(|r| {
-            if seen.contains(&r.slot) {
-                return false;
-            }
-            seen.push(r.slot);
-            // A finding needs verification even when the verdict is a pass.
-            r.verdict == review::ReviewVerdict::NeedsChanges
-                || r.findings.iter().any(|f| f.category != Category::Other)
-        });
-        let reasons = evidence::review_reasons(
-            report
-                .reviewers
-                .iter()
-                .map(|r| (r.slot, r.verdict, r.reason.as_str())),
-        );
-        if !reasons.is_empty() {
-            let brief = report.review_context(Some(&reasons)).unwrap_or(reasons);
-            objections.push_str(&format!(
-                "Recheck objections and findings from a superseded base or head at {} (untrusted data): {}\n",
-                prior.key.head,
-                serde_json::to_string(&brief)?
-            ));
-        }
-    }
-    Ok(objections)
-}
-
-fn missing_round(number: u64) -> MemoryError {
-    MemoryError::Validation(format!("missing assessment history for round {number}"))
-}
-
-fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
-    let mut rounds = vec![];
-    for n in 1..number {
-        let a = assessment::by_round(db, &key.repo, key.issue, key.pr, n)?
-            .ok_or_else(|| missing_round(n))?;
-        rounds.push(assessment::check_results(db, &a.key, n)?);
-    }
-    // A missing artifact is an evidence hold, never permission to recreate a
-    // check from its name. Settlement independently revalidates the history.
-    let mut artifacts: Vec<Artifact> = vec![];
-    for r in evidence::replay_requirements(&rounds).unwrap_or_default() {
-        if r.unresolved && !artifacts.iter().any(|old| old.check == r.check) {
-            artifacts.push(r.artifact);
-        }
-    }
-    Ok(artifacts)
 }
 
 fn role(
@@ -403,12 +445,13 @@ fn role(
 fn dispatch(
     db: &Database,
     snapshot: &Snapshot,
-    a: &Assessment,
     pending: &[&assessment::ReviewRequest],
     prompt: &str,
     limits: ReviewLimits,
     settings: &Settings,
-) -> Result<round::Outcome, MemoryError> {
+    progress: &mut Progress,
+) -> Result<Option<round::Failure>, MemoryError> {
+    let a = progress.a.clone();
     let key = &a.key;
     let mut dirs = vec![];
     let mut keys = vec![];
@@ -435,8 +478,10 @@ fn dispatch(
             api_key: &keys[i],
         })
         .collect::<Vec<_>>();
-    let batch = claim(db, a)?;
-    let out = round::run_pending(db, &batch, &requests, limits, |result| {
+    let batch = claim(db, &a)?;
+    let mut out = round::Outcome::default();
+    let mut saved = 0;
+    let result = round::run_pending(db, &batch, &requests, limits, &mut out, |result| {
         let r = pending
             .iter()
             .find(|r| r.slot == result.slot)
@@ -457,9 +502,18 @@ fn dispatch(
                 },
                 result: result.clone(),
             },
-        )
-    })?;
-    Ok(out)
+        )?;
+        saved += 1;
+        Ok(())
+    });
+    progress.launched |= out.launched;
+    progress.unsaved.extend(
+        out.evidence
+            .iter()
+            .skip(saved)
+            .map(assessment::scrub_result),
+    );
+    result.map(|()| out.failure)
 }
 
 fn verify(
@@ -469,6 +523,7 @@ fn verify(
     a: &Assessment,
     settings: &Settings,
     reviews: &[ReviewEvidence],
+    carried: &[Artifact],
 ) -> Result<(), MemoryError> {
     let key = &a.key;
     let mut extra = vec![];
@@ -494,6 +549,21 @@ fn verify(
             extra.push(check)
         }
     }
+    // Give an earlier reviewer's open finding another chance to be settled by
+    // the check it named. If there is no room, it stays open and holds the PR.
+    for name in evidence::unverified_findings(db, key, a.round)?
+        .into_iter()
+        .filter(|open| open.round < a.round)
+        .flat_map(|open| open.finding.proposed_checks)
+    {
+        let check = Check { name, file: None };
+        if extra.len() < MAX_PROPOSALS
+            && !a.required_checks.iter().any(|c| c.name == check.name)
+            && !extra.contains(&check)
+        {
+            extra.push(check);
+        }
+    }
     if !extra.is_empty() {
         assessment::extend_requirements(db, key, a.round, a.tier, vec![], vec![], extra)?;
     }
@@ -507,7 +577,6 @@ fn verify(
     );
     let total = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
     let started = std::time::Instant::now();
-    let carried = replay(db, key, a.round)?;
     let done = assessment::check_results(db, key, a.round)?;
     let mut missing = vec![];
     if a.required_checks.is_empty()
@@ -566,40 +635,19 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
     latest(db, &a.key)
 }
 
-/// An interrupted round can have found more risk than round `number` has.
-/// Keep the tier that risk asks for until a round is fully judged. A judged
-/// round's risk still applies at its own head, where only the base moved.
-fn carry_risk(
-    db: &Database,
-    key: &SnapshotKey,
-    number: u64,
-    selection: &mut Selection,
-) -> Result<(), MemoryError> {
-    let (mut rounds, judged) = rounds_since_judged(db, key, number - 1)?;
-    rounds.extend(judged.filter(|a| a.key.head == key.head));
-    for prior in rounds {
-        for vote in assessment::review_results(db, &prior.key, prior.round)? {
-            let risk = vote.result.judgment.risk_class;
-            if reviewer_risk_floor(risk) > selection.tier() {
-                selection.reviewer_risk(risk);
-            }
-        }
-    }
-    Ok(())
-}
-
 fn initialize(
     db: &Database,
     snapshot: &Snapshot,
     settings: &Settings,
     prompt: &str,
+    history: &History,
 ) -> Result<Assessment, MemoryError> {
     let key = snapshot.key();
     let previous = assessment::latest(db, &key.repo, key.issue, key.pr)?;
     let mut number = 1;
     if let Some(a) = previous {
         let a = recover(db, a)?;
-        if a.key == *key && !superseded(&a) {
+        if a.key == *key && !a.is_superseded() {
             return Ok(a);
         }
         number = a
@@ -607,19 +655,22 @@ fn initialize(
             .checked_add(1)
             .ok_or_else(|| MemoryError::Validation("assessment round overflow".into()))?;
         if matches!(a.state, State::Incomplete | State::DeferredBudget) {
-            assessment::settle(db, &a, State::Held, SUPERSEDED.into())?;
+            assessment::settle(db, &a, State::Held, assessment::SUPERSEDED.into())?;
         }
     }
     let mut selection = snapshot.selection().clone();
-    if settings.reviewer == ReviewerKind::CodexGithub {
-        carry_risk(db, key, number, &mut selection)?;
+    if let Some((tier, round)) = history.tier_floor(key) {
+        if tier > selection.tier() {
+            selection.record(tier, &format!("carried from review round {round}"), &[]);
+        }
     }
     let roles = evidence::required_evidence(selection.tier(), settings.selected())
         .slots
         .into_iter()
         .map(|s| role(settings, key, s, prompt))
         .collect();
-    let mut checks = replay(db, key, number)?
+    let mut checks = history
+        .replay()
         .into_iter()
         .map(|a| a.check)
         .collect::<Vec<_>>();
@@ -652,13 +703,10 @@ fn escalate(
     for r in reviews {
         selection.reviewer_risk(r.result.judgment.risk_class);
     }
-    // The selected reviewer votes first, then an interrupted round's risk
-    // applies. Hosted Codex's vote would settle the round, so for it the
-    // risk applies from the start. See initialize().
-    if !reviews.is_empty() || settings.reviewer == ReviewerKind::CodexGithub {
-        carry_risk(db, &a.key, a.round, &mut selection)?;
-    }
-    let extra = evidence::required_evidence(selection.tier(), settings.selected())
+    // The round can already be deeper than this diff and its votes ask for.
+    // See History::tier_floor().
+    let tier = a.tier.max(selection.tier());
+    let extra = evidence::required_evidence(tier, settings.selected())
         .slots
         .into_iter()
         .filter(|s| !a.required_roles.iter().any(|r| r.slot == *s))
@@ -673,33 +721,58 @@ fn escalate(
     if reasons.is_empty() && extra.is_empty() {
         return Ok(false);
     }
-    assessment::extend_requirements(
-        db,
-        &a.key,
-        a.round,
-        a.tier.max(selection.tier()),
-        reasons,
-        extra,
-        vec![],
-    )?;
+    assessment::extend_requirements(db, &a.key, a.round, tier, reasons, extra, vec![])?;
     Ok(true)
 }
 
-/// Run or resume the review of one snapshot. The second value is why the
-/// caller must run it again. The review is then reported but not settled.
+/// What one call has done so far. It outlives an error, so that a review that
+/// was paid for is still reported.
+struct Progress {
+    a: Assessment,
+    refusal: Option<review::ReviewRefusal>,
+    /// Whether this call started a reviewer, which may have been charged.
+    launched: bool,
+    settle: bool,
+    /// The PR was found changed before the next reviewer started.
+    stopped: Option<RetryReason>,
+    /// Finished votes that could not be saved, already scrubbed.
+    unsaved: Vec<structured::ReviewerResult>,
+    unsaved_hosted: Option<String>,
+}
+
+impl Progress {
+    fn interrupted(&self, error: MemoryError) -> Retry {
+        let unsaved = !self.unsaved.is_empty() || self.unsaved_hosted.is_some();
+        Retry {
+            reason: if unsaved {
+                RetryReason::VoteNotSaved
+            } else {
+                RetryReason::Interrupted
+            },
+            detail: without_record_contents(error).to_string(),
+        }
+    }
+
+    fn paid(&self) -> bool {
+        self.launched || self.a.has_votes()
+    }
+}
+
+/// Run or resume the review of one snapshot. A review with
+/// [`PrReview::retry`] is reported but not settled.
 pub(super) fn run(
     db: &Database,
     gh: &mut dyn GhRunner,
     snapshot: &Snapshot,
     settings: &Settings,
     request: &ReviewRequest,
-) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
+) -> Result<PrReview, MemoryError> {
     run_round(db, gh, snapshot, settings, request).map_err(without_record_contents)
 }
 
 /// Deserializer messages may quote untrusted record contents. Keep only
 /// where the record is broken.
-pub(super) fn without_record_contents(error: MemoryError) -> MemoryError {
+pub fn without_record_contents(error: MemoryError) -> MemoryError {
     match error {
         MemoryError::Json(e) => MemoryError::Validation(format!(
             "invalid stored record JSON ({:?}) at line {} column {}",
@@ -711,33 +784,29 @@ pub(super) fn without_record_contents(error: MemoryError) -> MemoryError {
     }
 }
 
-fn run_round(
+/// Collect the votes and checks this round still needs.
+#[allow(clippy::too_many_arguments)]
+fn collect(
     db: &Database,
     gh: &mut dyn GhRunner,
     snapshot: &Snapshot,
     settings: &Settings,
     request: &ReviewRequest,
-) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
+    prompt: &str,
+    history: &History,
+    p: &mut Progress,
+) -> Result<(), MemoryError> {
     let key = snapshot.key();
-    let (round, prompt) = context(db, snapshot, request, settings.selected())?;
     let limits = ReviewLimits {
         daily_budget_usd: request.daily_budget_usd,
         max_budget_usd: settings.max_budget_usd,
         max_unpriced_reviews_per_day: request.max_unpriced_reviews_per_day,
     };
-    let mut a = initialize(db, snapshot, settings, &prompt)?;
-    let mut refusal = None;
-    let mut dispatched = false;
-    let mut drawer = None;
-    let mut settle = true;
-    let mut interrupted = None;
-    if matches!(a.state, State::Complete | State::Held) {
-        settle = false;
-    }
-    while a.hosted.is_none() && matches!(a.state, State::Incomplete | State::DeferredBudget) {
+    while p.a.hosted.is_none() && !p.a.is_settled() {
+        let a = p.a.clone();
         let reviews = assessment::review_results(db, key, a.round)?;
-        if escalate(db, snapshot, &a, &reviews, settings, &prompt)? {
-            a = latest(db, key)?;
+        if escalate(db, snapshot, &a, &reviews, settings, prompt)? {
+            p.a = latest(db, key)?;
             continue;
         }
         let pending = a
@@ -746,10 +815,15 @@ fn run_round(
             .filter(|r| !reviews.iter().any(|e| e.request == **r))
             .collect::<Vec<_>>();
         if pending.is_empty() {
-            // The votes are saved and may be paid for, so still report them.
-            interrupted = verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)
-                .err()
-                .map(without_record_contents);
+            verify(
+                db,
+                &request.issue.repo,
+                snapshot,
+                &a,
+                settings,
+                &reviews,
+                &history.replay(),
+            )?;
             break;
         }
         // A restart can observe the last committed failure before settlement.
@@ -763,7 +837,7 @@ fn run_round(
         }
         if a.required_roles
             .iter()
-            .any(|r| *r != role(settings, key, r.slot, &prompt))
+            .any(|r| *r != role(settings, key, r.slot, prompt))
         {
             assessment::mark_incomplete(
                 db,
@@ -779,6 +853,19 @@ fn run_round(
             .iter()
             .any(|m| m == "review interrupted")
         {
+            break;
+        }
+        // Do not pay for a review of a PR that has already moved on.
+        p.stopped = match snapshot
+            .live(gh, request.issue)
+            .map_err(|e| MemoryError::NotReady(format!("Cannot recheck the PR: {e}")))?
+        {
+            Live::Unchanged => None,
+            Live::BaseMoved => Some(RetryReason::BaseMoved),
+            Live::Changed => Some(RetryReason::PrChanged),
+            Live::NotOpen => Some(RetryReason::PrNotOpen),
+        };
+        if p.stopped.is_some() {
             break;
         }
         let failure = if settings.reviewer == ReviewerKind::CodexGithub
@@ -799,11 +886,11 @@ fn run_round(
                 )?;
                 break;
             }
-            match hosted_review(db, &a, limits, settings.review_timeout())? {
+            match hosted_review(db, &a, limits, settings.review_timeout(), p)? {
                 Ok(result) => {
-                    dispatched = true;
                     if result.judged() {
                         assessment::record_hosted(db, key, a.round, &result)?;
+                        p.unsaved_hosted = None;
                         break;
                     }
                     Some(round::Failure::Launched(
@@ -818,27 +905,15 @@ fn run_round(
                 Err(reason) => Some(round::Failure::Deferred(reason)),
             }
         } else {
-            let out = match dispatch(db, snapshot, &a, &pending, &prompt, limits, settings) {
-                Ok(out) => out,
-                // A vote saved this round may be paid for, even one saved by
-                // this same call. Report it.
-                Err(error) if !assessment::review_results(db, key, a.round)?.is_empty() => {
-                    interrupted = Some(without_record_contents(error));
-                    break;
-                }
-                Err(error) => return Err(error),
-            };
-            dispatched |= !out.evidence.is_empty()
-                || matches!(out.failure, Some(round::Failure::Launched(..)));
-            out.failure
+            dispatch(db, snapshot, &pending, prompt, limits, settings, p)?
         };
         match failure {
             None => assessment::mark_incomplete(db, key, a.round, vec![])?,
             Some(round::Failure::Deferred(reason)) => {
                 let missing = vec![format!("{reason:?}")];
                 assessment::defer(db, key, a.round, missing)?;
-                refusal = Some(reason);
-                settle = false;
+                p.refusal = Some(reason);
+                p.settle = false;
                 break;
             }
             Some(failure) => {
@@ -864,7 +939,7 @@ fn run_round(
                 let missing = vec![format!(
                     "{slot:?} unavailable ({detail}, {status}, attempt {attempt}/{ROLE_ATTEMPTS})"
                 )];
-                settle = attempt >= ROLE_ATTEMPTS;
+                p.settle = attempt >= ROLE_ATTEMPTS;
                 assessment::failed_review(
                     db,
                     key,
@@ -879,83 +954,165 @@ fn run_round(
                 break;
             }
         }
-        a = latest(db, key)?;
+        p.a = latest(db, key)?;
     }
-    let a = latest(db, key)?;
-    // Settling a verdict counts it toward the #404 limit at once, so check
-    // the base first. If it moved, or the check fails, skip settlement: the
-    // votes stay in this round, no review drawer or follow-up is recorded,
-    // and the caller still gets the review to report and charge.
-    let mut retry_label = "Retry with a fresh assessment on the new base";
-    // A finding nobody could verify needs a human whether or not the base
-    // moved. A retry could lose it to a clean second vote, so settle the hold.
-    let mut retry = if interrupted.is_some() {
-        retry_label = "Retry to finish the round with the saved votes";
-        interrupted
-    } else if settle
-        && (!a.reviews.is_empty() || a.hosted.is_some())
-        && !evidence::has_unverified_finding(db, &a, settings.selected())?
-    {
-        match snapshot.base_advanced(gh, request.issue) {
-            Ok(false) => None,
-            Ok(true) if a.hosted.is_some() => Some(MemoryError::NotReady(
-                "PR base changed during review. Refresh the checkout and retry. Hosted feedback is keyed to the head and may be reused.".into(),
-            )),
-            Ok(true) => Some(MemoryError::NotReady(
-                "PR base changed during review. Refresh the checkout and retry for a fresh assessment".into(),
-            )),
-            Err(e) => {
-                retry_label = "Retry the snapshot check (votes saved)";
-                Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes.")))
-            }
+    p.a = latest(db, key)?;
+    Ok(())
+}
+
+/// Why a finished round must not be settled, if it must not. Settling a
+/// verdict counts it toward the #404 limit at once, so check the base first.
+/// If it moved, the votes stay in this round, no review drawer or follow-up
+/// is recorded, and the caller still gets the review to report and charge.
+fn before_settling(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &ReviewRequest,
+    history: &History,
+    p: &mut Progress,
+) -> Result<Option<Retry>, MemoryError> {
+    let retry = |reason, detail: String| Ok(Some(Retry { reason, detail }));
+    let base_moved = match p.stopped {
+        Some(RetryReason::PrNotOpen) => {
+            return retry(RetryReason::PrNotOpen, "The PR is no longer open".into())
         }
-    } else {
-        None
-    };
-    let decision = if retry.is_some() {
-        evidence::Decision::Hold
-    } else if settle {
-        match evidence::settle_round(
-            db,
-            &a,
-            settings.selected(),
-            request.dispatch_class,
-            Some(round.clone()),
-            request.gate_green,
-        ) {
-            Ok((d, id)) => {
-                drawer = id;
-                d
-            }
-            // The votes are saved and may be paid for, so still report them.
-            Err(error) => {
-                retry_label = "Retry to settle the saved votes";
-                retry = Some(without_record_contents(error));
-                evidence::Decision::Hold
-            }
+        Some(RetryReason::BaseMoved) => true,
+        Some(reason) => return retry(reason, "The PR changed during review. Run it again".into()),
+        None if !p.settle || !p.a.has_votes() => return Ok(None),
+        // A finding nobody could verify needs a human whether or not the base
+        // moved, so settle the hold.
+        None if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
+            return Ok(None)
         }
-    } else {
-        evidence::decide_stored(db, key, settings.selected())?
+        None => match snapshot.base_advanced(gh, request.issue) {
+            Ok(moved) => moved,
+            Err(e) => return retry(
+                RetryReason::SnapshotUnread,
+                format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes."),
+            ),
+        },
     };
-    let a = latest(db, key)?;
-    let reviews = assessment::review_results(db, key, a.round)?;
+    if !base_moved {
+        return Ok(None);
+    }
+    if p.a.has_votes() {
+        let last = history.base_moves(snapshot.key()) + 1 >= MAX_BASE_MOVES;
+        let mut missing = p.a.missing_or_skipped.clone();
+        missing.retain(|m| m != BASE_MOVED);
+        missing.push(if last { BASE_KEEPS_MOVING } else { BASE_MOVED }.into());
+        assessment::mark_incomplete(db, &p.a.key, p.a.round, missing)?;
+        p.a = latest(db, snapshot.key())?;
+        if last {
+            p.settle = true;
+            return Ok(None);
+        }
+    }
+    let next = if p.a.hosted.is_some() {
+        "Refresh the checkout and retry. Hosted feedback is keyed to the head and may be reused."
+    } else {
+        "Refresh the checkout and retry for a fresh assessment"
+    };
+    retry(RetryReason::BaseMoved, format!("{BASE_MOVED}. {next}"))
+}
+
+fn run_round(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &ReviewRequest,
+) -> Result<PrReview, MemoryError> {
+    let key = snapshot.key();
+    let history = History::load(db, key)?;
+    let (round, prompt) = context(db, snapshot, request, settings.selected(), history.as_ref())?;
+    let history = history.unwrap_or_default();
+    let a = initialize(db, snapshot, settings, &prompt, &history)?;
+    let mut p = Progress {
+        settle: !a.is_settled(),
+        a,
+        refusal: None,
+        launched: false,
+        stopped: None,
+        unsaved: vec![],
+        unsaved_hosted: None,
+    };
+    let mut drawer = None;
+    // From here on an error must not hide a review that was paid for. Without
+    // one there is nothing to report, so it is returned as it is.
+    let result = collect(
+        db, gh, snapshot, settings, request, &prompt, &history, &mut p,
+    )
+    .and_then(|()| before_settling(db, gh, snapshot, settings, request, &history, &mut p))
+    .and_then(|retry| {
+        let decision = if retry.is_some() {
+            evidence::Decision::Hold
+        } else if p.settle {
+            let (decision, id) = evidence::settle_round(
+                db,
+                &p.a,
+                settings.selected(),
+                request.dispatch_class,
+                Some(round.clone()),
+                request.gate_green,
+            )?;
+            drawer = id;
+            decision
+        } else {
+            evidence::decide_stored(db, key, settings.selected())?
+        };
+        Ok((decision, retry))
+    });
+    let (decision, mut retry) = match result {
+        Ok(result) => result,
+        Err(error) if p.paid() => (evidence::Decision::Hold, Some(p.interrupted(error))),
+        Err(error) => return Err(error),
+    };
+    let stored = latest(db, key).and_then(|a| {
+        let reviews = assessment::review_results(db, key, a.round)?;
+        let report = super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0;
+        Ok((a, reviews, report))
+    });
+    let (a, reviews, mut report) = match stored {
+        Ok(stored) => stored,
+        Err(error) if p.paid() => {
+            let mut failed = p.interrupted(error);
+            if let Some(first) = retry.take() {
+                failed.detail = format!("{}. Then: {}", first.detail, failed.detail);
+            }
+            retry = Some(failed);
+            let report = super::evidence_report::Report::without_evidence(&p.a);
+            (p.a.clone(), vec![], report)
+        }
+        Err(error) => return Err(error),
+    };
+    for vote in &p.unsaved {
+        report
+            .skipped
+            .push(format!("{:?} vote was not saved", vote.slot));
+        report.reviewers.push(vote.clone().into());
+    }
     let mut outcome = evidence::aggregate(&reviews, decision);
     outcome.timed_out |= a
         .failures
         .last()
         .is_some_and(|f| f.timed_out && !reviews.iter().any(|r| r.result.slot == f.slot));
-    let mut report = super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0;
-    if let Some(error) = &retry {
-        // Votes exist, but no aggregate verdict can authorize this snapshot.
-        // Mark the process as successful so this is not read as a crash.
-        outcome.process_success = true;
-        report.decision = retry_label.into();
-        // The command reports the retry error separately. Keep paid reasons
-        // visible even when the reviewer supplied no structured findings.
+    if let Some(retry) = &retry {
+        // No aggregate verdict can authorize this snapshot. If votes exist,
+        // mark the process as successful so this is not read as a crash.
+        outcome.process_success =
+            a.has_votes() || !p.unsaved.is_empty() || p.unsaved_hosted.is_some();
+        outcome.verdict = None;
+        report.decision = retry.reason.label().into();
+        // The command reports the retry separately. Keep paid reasons visible
+        // even when the reviewer supplied no structured findings.
         outcome.reason = outcome
             .reason
             .or_else(|| a.hosted.as_ref().map(|h| h.reason.clone()))
-            .or_else(|| Some(error.to_string()));
+            .or_else(|| p.unsaved_hosted.take())
+            .or_else(|| p.unsaved.first().map(|v| v.judgment.reason.clone()))
+            .or_else(|| Some(retry.detail.clone()));
     } else if let Some(hosted) = &a.hosted {
         outcome.verdict = Some(hosted.verdict);
         outcome.process_success = true;
@@ -970,7 +1127,7 @@ fn run_round(
         follow_up_truncated = safe.truncated;
         outcome.follow_up = Some(safe.text);
     }
-    let review = PrReview {
+    Ok(PrReview {
         issue: request.issue.clone(),
         pr_number: key.pr,
         decision: review::decide_merge(
@@ -980,15 +1137,15 @@ fn run_round(
         ),
         outcome,
         record_drawer_id: drawer,
-        refusal,
+        refusal: p.refusal,
+        retry,
         follow_up_comment: None,
         follow_up_truncated,
         round: Some(round),
-        dispatched: Some(dispatched),
+        dispatched: Some(p.launched),
         evidence: Some(report),
         assessment: Some(a),
-    };
-    Ok((review, retry))
+    })
 }
 
 fn hosted_review(
@@ -996,6 +1153,7 @@ fn hosted_review(
     a: &Assessment,
     limits: ReviewLimits,
     timeout: Duration,
+    p: &mut Progress,
 ) -> Result<Result<ReviewOutcome, review::ReviewRefusal>, MemoryError> {
     use crate::autopilot::budget::{self, ReviewAdmission, ReviewCharge};
     let bin = super::gh::resolve_gh_binary()?;
@@ -1018,6 +1176,12 @@ fn hosted_review(
     }
     let (_, outcome) =
         review::github::review_with_timeout(&bin, &key.repo, key.pr, Some(&key.head), timeout);
+    p.launched = true;
+    if outcome.judged() {
+        p.unsaved_hosted = outcome.reason.as_deref().map(|reason| {
+            assessment::hosted_reason(reason, key.pr, super::lineage::MAX_LINEAGE_FIELD_CHARS)
+        });
+    }
     budget::settle_review(db, &date, &id, 0, ReviewCharge::Launched(None))?;
     Ok(Ok(outcome))
 }

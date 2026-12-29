@@ -578,9 +578,14 @@ pub fn execute_merge(
 ) -> Result<MergeExecution, MemoryError> {
     // There is no checkout or policy here. A legacy API call can still
     // reconcile a landed PR and apply a hold, never authorize a new merge.
-    execute_guarded(db, gh_runner, request, |_, _| {
-        Ok((None, Some(MergeHold::MissingEvidence)))
-    })
+    execute_guarded(
+        db,
+        gh_runner,
+        request,
+        None,
+        |_, _| Ok((None, Some(MergeHold::MissingEvidence))),
+        |_| Ok(()),
+    )
 }
 
 /// Standalone callers take the same lock as review. Advance holds it already.
@@ -604,13 +609,44 @@ pub(super) fn execute_live(
     settings: &super::coordinator::Settings,
     advance_snapshot: Option<&super::snapshot::SnapshotKey>,
 ) -> Result<MergeExecution, MemoryError> {
+    let closed = std::cell::Cell::new(false);
+    let result = execute_live_once(db, gh, request, source, settings, advance_snapshot, &closed);
+    if result.is_ok() || !closed.get() {
+        return result;
+    }
+    // The PR closed or merged between two reads, so nothing was written yet.
+    // Read it once more to record how it ended.
+    execute_live_once(db, gh, request, source, settings, advance_snapshot, &closed)
+}
+
+/// `closed` is set when the PR stopped being open after the first read.
+fn execute_live_once(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    request: &MergeRequest,
+    source: &std::path::Path,
+    settings: &super::coordinator::Settings,
+    advance_snapshot: Option<&super::snapshot::SnapshotKey>,
+    closed: &std::cell::Cell<bool>,
+) -> Result<MergeExecution, MemoryError> {
+    use super::snapshot::Live;
     use crate::autopilot::{assessment, coordinator, evidence};
-    execute_guarded(db, gh, request, |gh, pr| {
+    let no_longer_open = || {
+        closed.set(true);
+        MemoryError::NotReady("The PR is no longer open. Run the command again".into())
+    };
+    let confirmed = std::cell::RefCell::new(None);
+    let guard = |gh: &mut dyn GhRunner, pr: &PrSnapshot| {
         let issue = request.issue;
         let missing = Some(MergeHold::MissingEvidence);
         let Some(a) = assessment::latest(db, &issue.repo, issue.number, request.pr_number)? else {
             return Ok((None, missing));
         };
+        if a.is_superseded() && request.round_limit.is_none() {
+            return Err(MemoryError::NotReady(
+                "The last review was set aside before it finished. Review the PR again".into(),
+            ));
+        }
         let decision = evidence::decide_stored(db, &a.key, settings.selected())?;
         let (mut report, hold) = Report::load(db, &a, settings.selected(), decision)?;
         // Say which reviewer Opus replaced only once the settings are known
@@ -640,25 +676,24 @@ pub(super) fn execute_live(
         }
         // A finding nobody could verify goes to a human. Decide that before
         // the live read, which fails when a new base is not fetched yet.
+        // So does a base that keeps moving, whatever the votes were.
         if advance_snapshot == Some(&a.key)
-            && hold.is_some()
-            && evidence::has_unverified_finding(db, &a, settings.selected())?
+            && (coordinator::base_kept_moving(&a)
+                || (hold.is_some()
+                    && evidence::has_unverified_finding(db, &a, settings.selected())?))
         {
             // This pass resolved the snapshot under these same settings.
             if let Some(report) = &mut report {
                 report.replaced = replaced;
             }
-            return Ok((report, hold));
+            return Ok((report, hold.or(missing)));
         }
         // Never remove a ready label because GitHub or the local source
         // could not be read. A verified mismatch below is a different case.
         let live = coordinator::resolve(gh, source, issue, request.pr_number, settings)
             .map_err(|err| MemoryError::NotReady(err.to_string()))?;
         if !live.is_open() {
-            // It closed after the first read. The next run sees that state.
-            return Err(MemoryError::NotReady(
-                "The PR is no longer open. Run the command again".into(),
-            ));
+            return Err(no_longer_open());
         }
         if live.key() != &a.key {
             // Only advance can buy a replacement review next pass. A base
@@ -703,8 +738,30 @@ pub(super) fn execute_live(
                 && r.head_sha.as_ref() == Some(&a.key.head)
                 && r.base_branch.as_ref() == Some(&a.key.base_branch)
         });
+        *confirmed.borrow_mut() = Some(live);
         Ok((report, if valid { None } else { missing }))
-    })
+    };
+    // GitHub's merge call can pin the head but not the base, so compare the
+    // whole snapshot once more just before it. A base that moves after this
+    // read is only caught by a branch rule that requires up-to-date branches.
+    let confirm = |gh: &mut dyn GhRunner| {
+        let confirmed = confirmed.borrow();
+        let live = confirmed
+            .as_ref()
+            .ok_or_else(|| MemoryError::Validation("the snapshot was not confirmed".into()))?;
+        match live
+            .live(gh, request.issue)
+            .map_err(|e| MemoryError::NotReady(e.to_string()))?
+        {
+            Live::Unchanged => Ok(()),
+            Live::NotOpen => Err(no_longer_open()),
+            Live::BaseMoved | Live::Changed => Err(MemoryError::NotReady(
+                "The PR changed just before the merge. Run the command again".into(),
+            )),
+        }
+    };
+    let head = advance_snapshot.map(|key| key.head.as_str());
+    execute_guarded(db, gh, request, head, guard, confirm)
 }
 
 type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
@@ -736,16 +793,32 @@ fn execute_guarded(
     db: &Database,
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
+    gated_head: Option<&str>,
     guard: impl FnOnce(&mut dyn GhRunner, &PrSnapshot) -> EvidenceResult,
+    confirm: impl FnOnce(&mut dyn GhRunner) -> Result<(), MemoryError>,
 ) -> Result<MergeExecution, MemoryError> {
     validate_repo(&request.issue.repo)?;
     let mut evidence = None;
-    let (outcome, snapshot) = evaluate(db, gh_runner, request, |gh, pr| {
-        let (report, hold) = read_evidence(request.issue, request.pr_number, guard(gh, pr))?
-            .unwrap_or((None, Some(MergeHold::MissingEvidence)));
-        evidence = report;
-        Ok(hold)
-    })?;
+    let (outcome, snapshot) = evaluate(
+        db,
+        gh_runner,
+        request,
+        |gh, pr| {
+            let (report, hold) = read_evidence(request.issue, request.pr_number, guard(gh, pr))?
+                .unwrap_or((None, Some(MergeHold::MissingEvidence)));
+            evidence = report;
+            Ok(hold)
+        },
+        confirm,
+    )?;
+    // A person can land a commit the caller never read. Its gate result says
+    // nothing about that commit, so do not record one for it.
+    let other_commit = matches!(&outcome, MergeOutcome::AlreadyMerged { head_sha }
+        if gated_head.is_some_and(|head| !head.eq_ignore_ascii_case(head_sha)));
+    let request = &MergeRequest {
+        gate_green: request.gate_green && !other_commit,
+        ..*request
+    };
     // #404: a request that sets `rehearse_other_outcomes` is real for the
     // round-limit hold and for nothing else. `evaluate` returns before
     // anything that writes when a round limit is set, so rehearsing here, in
@@ -781,6 +854,7 @@ fn evaluate(
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
     guard: impl FnOnce(&mut dyn GhRunner, &PrSnapshot) -> Result<Option<MergeHold>, MemoryError>,
+    confirm: impl FnOnce(&mut dyn GhRunner) -> Result<(), MemoryError>,
 ) -> Result<(MergeOutcome, Option<PrSnapshot>), MemoryError> {
     // 1. The PR as GitHub sees it now — before any storage guard, and that
     //    ordering is load-bearing.
@@ -978,6 +1052,7 @@ fn evaluate(
         ));
     }
 
+    confirm(gh_runner)?;
     let argv = gh::pr_merge_argv_at(
         &request.issue.repo,
         request.pr_number,
@@ -1410,7 +1485,7 @@ fn finish(
         }
     }
 
-    let evidence = repeat.as_ref().map_or(evidence, |p| p.evidence.clone());
+    let evidence = evidence.or_else(|| repeat.as_ref().and_then(|p| p.evidence.clone()));
     Ok(MergeExecution {
         evidence,
         issue: request.issue.clone(),
@@ -2249,10 +2324,25 @@ impl RecordedMergeSummary {
             && self.pr_number == candidate.pr_number
             && self.gate_green == candidate.gate_green
             && self.dry_run == candidate.dry_run
-            && self.evidence == candidate.evidence
+            && same_evidence(self.evidence.as_ref(), candidate.evidence.as_ref())
             && self.outcome == candidate.outcome
             && self.base_branch == candidate.base_branch
             && self.head_sha == candidate.head_sha
+    }
+}
+
+/// Records written before `replaced` existed lack it, so a report that
+/// differs only there is still the same one.
+fn same_evidence(recorded: Option<&Report>, candidate: Option<&Report>) -> bool {
+    match (recorded, candidate) {
+        (Some(recorded), Some(candidate)) => {
+            recorded
+                == &Report {
+                    replaced: recorded.replaced,
+                    ..candidate.clone()
+                }
+        }
+        (recorded, candidate) => recorded == candidate,
     }
 }
 
@@ -2392,7 +2482,7 @@ pub(super) fn exercise_guard_chain(
     gh: &mut dyn GhRunner,
     req: &MergeRequest,
 ) -> Result<MergeExecution, MemoryError> {
-    execute_guarded(db, gh, req, |_, _| Ok((None, None)))
+    execute_guarded(db, gh, req, None, |_, _| Ok((None, None)), |_| Ok(()))
 }
 
 #[cfg(test)]

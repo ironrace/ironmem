@@ -76,7 +76,10 @@
 //! [`active_remediation`]'s whole test, and it is true exactly when the IC has
 //! pushed a fix that went green. A failed remediation dispatch leaves
 //! `best_commit_sha` untouched (the no-downgrade rule), so the remediation
-//! stays in force and the next tick tries again, up to the cap. This is rung
+//! stays in force and the next tick tries again, up to the cap.
+//! [`super::advance`] also ends one early, by deleting it, once its PR closes
+//! or merges, the merge guard cannot confirm it, or a newer review of the same
+//! commit no longer asks for a fix. This is rung
 //! 10's lesson 46 pointed at a different question: *the claim is about a
 //! commit, not about a branch or a flag.*
 //!
@@ -235,12 +238,61 @@ pub fn review_rounds(
         .map(|m| m.write_seq)
         .max();
     let reviews = review::reviews_for_issue(db, issue)?;
-    Ok(
+    let mut rounds: Vec<RecordedReviewSummary> =
         consecutive_needs_changes(&reviews, &canonical, pr_number, held_since)
             .into_iter()
             .cloned()
-            .collect(),
-    )
+            .collect();
+    for head in reviewed_again_on_a_new_base(db, issue, pr_number)? {
+        let same = |r: &RecordedReviewSummary| {
+            r.head_sha
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
+        };
+        if rounds.iter().filter(|r| same(r)).count() > 1 {
+            if let Some(oldest) = rounds.iter().rposition(same) {
+                rounds.remove(oldest);
+            }
+        }
+    }
+    Ok(rounds)
+}
+
+/// The head of each review that asked for changes and was followed by another
+/// that did, where only the base tip had moved. The base moved under the
+/// first one, so together they are one round of the fix loop, not two.
+fn reviewed_again_on_a_new_base(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<Vec<String>, MemoryError> {
+    use super::assessment;
+    let Some(latest) = assessment::latest(db, &issue.repo, issue.number, pr_number)? else {
+        return Ok(vec![]);
+    };
+    let asked_for_changes = format!("{:?}", super::evidence::Decision::Remediate);
+    let mut heads = Vec::new();
+    let mut previous: Option<assessment::Assessment> = None;
+    for round in 1..=latest.round {
+        let Some(current) = assessment::by_round(db, &issue.repo, issue.number, pr_number, round)?
+        else {
+            previous = None;
+            continue;
+        };
+        if !current.is_settled() {
+            continue;
+        }
+        if previous.is_some_and(|p| {
+            p.key.only_base_changed(&current.key)
+                && [&p, &current]
+                    .iter()
+                    .all(|a| a.decision.as_ref() == Some(&asked_for_changes))
+        }) {
+            heads.push(current.key.head.clone());
+        }
+        previous = Some(current);
+    }
+    Ok(heads)
 }
 
 /// A reviewer's `needs_changes` verdict, armed for re-dispatch.
@@ -288,6 +340,14 @@ pub struct RemediationRecord {
     /// make remediation silently inoperative for any issue whose success
     /// recorded no commit.
     pub armed_at_commit: Option<String>,
+}
+
+impl RemediationRecord {
+    /// Whether the findings are about this PR, and this commit if given.
+    pub fn is_for(&self, pr_number: u64, head_sha: Option<&str>) -> bool {
+        self.pr_number == pr_number
+            && head_sha.is_none_or(|sha| self.head_sha.eq_ignore_ascii_case(sha))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -402,6 +462,71 @@ pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, Memory
         )?;
         Ok(deleted)
     })
+}
+
+/// Give an armed fix the findings of a newer review of the same commit, so the
+/// Lead does not dispatch against the ones it replaced. Only the findings
+/// change, so the budget and the count of dispatches carry on.
+pub(super) fn refresh_findings(
+    db: &Database,
+    issue: &IssueRef,
+    armed: ArmOutcome,
+    findings: Option<&str>,
+) -> Result<ArmOutcome, MemoryError> {
+    let ArmOutcome::AlreadyArmed {
+        pr_number,
+        ref head_sha,
+        dispatches_since,
+    } = armed
+    else {
+        return Ok(armed);
+    };
+    let findings = findings
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| scrub_and_bound(f, MAX_FINDINGS_CHARS).text);
+    let Some(mut fix) =
+        active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, Some(head_sha)))
+    else {
+        return Ok(armed);
+    };
+    if findings.is_none() || findings == fix.findings {
+        return Ok(armed);
+    }
+    fix.findings = findings;
+    upsert_remediation(db, &fix)?;
+    Ok(ArmOutcome::Refreshed {
+        pr_number,
+        head_sha: fix.head_sha,
+        dispatches_since,
+    })
+}
+
+/// End a fix that no longer applies: clear the record only if it is for this
+/// issue and PR, and this commit if given. Call it under the issue lock.
+pub(super) fn withdraw_remediation(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    head_sha: Option<&str>,
+) -> Result<Option<ArmOutcome>, MemoryError> {
+    // Two repositories can share one key. See remediation_key().
+    // One that a newer success ended is inert. It stays as the audit trail.
+    let Some(fix) = active_remediation(db, issue)?
+        .filter(|fix| {
+            fix.issue
+                .canonical()
+                .eq_ignore_ascii_case(&issue.canonical())
+        })
+        .filter(|fix| fix.is_for(pr_number, head_sha))
+    else {
+        return Ok(None);
+    };
+    clear_remediation(db, issue)?;
+    tracing::info!(issue = %issue.canonical(), pr = pr_number, "withdrew a fix that no longer applies");
+    Ok(Some(ArmOutcome::Withdrawn {
+        pr_number,
+        head_sha: fix.head_sha,
+    }))
 }
 
 /// The remediation currently in force on an issue, if any.
@@ -566,6 +691,20 @@ pub enum ArmOutcome {
         /// tell "waiting for the next tick" from "tried and did not work".
         dispatches_since: u32,
     },
+    /// This commit was already armed, and a newer review of it (on a moved
+    /// base, say) found something different. The findings were replaced. The
+    /// budget and the count of dispatches were not reset. From
+    /// [`refresh_findings`].
+    Refreshed {
+        pr_number: u64,
+        head_sha: String,
+        dispatches_since: u32,
+    },
+    /// A fix that no longer applies was cleared, so the Lead has nothing to
+    /// dispatch. The PR closed, merged or changed before the merge guard
+    /// confirmed a new fix, or the latest review of this commit no longer
+    /// asks for one. From [`withdraw_remediation`].
+    Withdrawn { pr_number: u64, head_sha: String },
     /// The remediation has spent its own cap — every round of it, since the
     /// issue first succeeded. **Nothing is written, deliberately** (an
     /// existing record is left as it is, and keeps the Lead at the cap): this
@@ -593,15 +732,17 @@ pub enum ArmOutcome {
 impl ArmOutcome {
     /// Whether a remediation is in force as a result of this call.
     ///
-    /// True for both `Armed` and `AlreadyArmed`, which is the distinction the
-    /// caller acts on: in both cases the Lead will re-dispatch, so the merge
+    /// True for `Armed`, `AlreadyArmed` and `Refreshed`, which is the
+    /// distinction the caller acts on: in each case the Lead will re-dispatch, so the merge
     /// must be rehearsed rather than executed and the issue must keep its
-    /// `agent:ready` label. `CapReached` and `RoundLimitReached` are both
+    /// `agent:ready` label. The others are
     /// false — nothing will re-dispatch, so the PR belongs to a human now.
     pub fn in_force(&self) -> bool {
         matches!(
             self,
-            ArmOutcome::Armed { .. } | ArmOutcome::AlreadyArmed { .. }
+            ArmOutcome::Armed { .. }
+                | ArmOutcome::AlreadyArmed { .. }
+                | ArmOutcome::Refreshed { .. }
         )
     }
 }
@@ -685,9 +826,8 @@ pub fn arm_remediation(db: &Database, request: &ArmRequest) -> Result<ArmOutcome
     }
 
     let existing = get_remediation(db, request.issue)?;
-    if let Some(existing) = existing.filter(|r| {
-        r.pr_number == request.pr_number && r.head_sha.eq_ignore_ascii_case(request.head_sha)
-    }) {
+    if let Some(existing) = existing.filter(|r| r.is_for(request.pr_number, Some(request.head_sha)))
+    {
         return Ok(ArmOutcome::AlreadyArmed {
             pr_number: existing.pr_number,
             head_sha: existing.head_sha,

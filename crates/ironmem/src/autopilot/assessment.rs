@@ -12,6 +12,9 @@ use super::tier::{Tier, Trigger};
 
 pub const VERSION: u32 = 1;
 
+/// The decision stored on a round that was retired before anyone judged it.
+pub(super) const SUPERSEDED: &str = "superseded snapshot";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -154,6 +157,29 @@ impl Assessment {
             checks: vec![],
         }
     }
+
+    /// A pending round retired because the snapshot moved. Its state is
+    /// `Held`, but it was never judged. A crash before the next round is
+    /// created can leave it as the latest one.
+    pub(super) fn is_superseded(&self) -> bool {
+        self.decision.as_deref() == Some(SUPERSEDED)
+    }
+
+    /// Whether this round reached a decision of its own.
+    pub(super) fn is_settled(&self) -> bool {
+        !mutable(self) && !self.is_superseded()
+    }
+
+    /// Whether it did so with a vote from every required role. A held round
+    /// can have votes from only some of them.
+    pub(super) fn is_judged(&self) -> bool {
+        self.is_settled()
+            && (self.hosted.is_some() || self.reviews.len() >= self.required_roles.len())
+    }
+
+    pub(super) fn has_votes(&self) -> bool {
+        self.hosted.is_some() || !self.reviews.is_empty()
+    }
 }
 
 fn clean(text: &str) -> String {
@@ -187,10 +213,18 @@ pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
 }
 
 fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
-    let mut e = e.clone();
-    e.result.actual_model = clean(&e.result.actual_model);
+    ReviewEvidence {
+        result: scrub_result(&e.result),
+        ..e.clone()
+    }
+}
+
+/// A reviewer's raw result, made safe to store or report.
+pub(super) fn scrub_result(raw: &ReviewerResult) -> ReviewerResult {
+    let mut result = raw.clone();
+    result.actual_model = clean(&result.actual_model);
     let mut reason = super::scrub::scrub_and_bound(
-        &e.result.judgment.reason,
+        &result.judgment.reason,
         super::lineage::MAX_LINEAGE_FIELD_CHARS,
     );
     if reason.truncated {
@@ -202,8 +236,8 @@ fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
             .collect();
         reason.text.push_str(marker);
     }
-    e.result.judgment.reason = reason.text;
-    for finding in &mut e.result.judgment.findings {
+    result.judgment.reason = reason.text;
+    for finding in &mut result.judgment.findings {
         finding.location = clean(&finding.location);
         finding.expected = clean(&finding.expected);
         finding.observed = clean(&finding.observed);
@@ -214,7 +248,7 @@ fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
             .collect();
         finding.proposed_checks = finding.proposed_checks.iter().map(|s| clean(s)).collect();
     }
-    e
+    result
 }
 
 fn invalid(message: &str) -> MemoryError {
@@ -262,7 +296,13 @@ fn source_claim(source: &SourceIdentity) -> Result<String, MemoryError> {
 
 fn get<T: DeserializeOwned>(db: &Database, key: &str) -> Result<Option<T>, MemoryError> {
     super::read_current(db, key)?
-        .map(|d| serde_json::from_str(&d.content).map_err(Into::into))
+        .map(|d| {
+            serde_json::from_str(&d.content).map_err(|e| {
+                // The key is a digest, so it names the record and nothing in it.
+                tracing::warn!(record = key, "unreadable Autopilot record");
+                e.into()
+            })
+        })
         .transpose()
 }
 fn put(

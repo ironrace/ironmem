@@ -425,8 +425,9 @@ enum AutopilotCmd {
     },
     /// Assess the full PR. Thorough requires Opus, Deep also requires an independent review and a human merge.
     ///
-    /// If the PR's base moves during the review, or the final GitHub read
-    /// fails, this prints the report and still exits nonzero. Run it again.
+    /// If the review cannot be settled, this prints the report with the reason
+    /// under `retry` and exits nonzero. Run it again. That happens when the PR
+    /// changes during the review, or a check, a GitHub read or a write fails.
     Review {
         /// Path to the database
         #[arg(long)]
@@ -1400,6 +1401,23 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
             }) => {
                 println!(
                     "    remediation already in force on PR #{pr_number} at {head_sha} — {dispatches_since} attempt(s) since it was armed"
+                );
+            }
+            Some(ArmOutcome::Refreshed {
+                pr_number,
+                head_sha,
+                dispatches_since,
+            }) => {
+                println!(
+                    "    remediation UPDATED with newer findings on PR #{pr_number} at {head_sha} — {dispatches_since} attempt(s) since it was armed"
+                );
+            }
+            Some(ArmOutcome::Withdrawn {
+                pr_number,
+                head_sha,
+            }) => {
+                println!(
+                    "    remediation WITHDRAWN on PR #{pr_number} at {head_sha} — it no longer applies, so nothing is dispatched for it"
                 );
             }
             Some(ArmOutcome::CapReached {
@@ -2554,13 +2572,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 // commands, so there is nothing coherent to dispatch without
                 // them.
                 let gate_commands =
-                    ironmem::autopilot::run::approved_gate_commands(&database, &issue_ref.repo)?;
+                    ironmem::autopilot::run::approved_gate_commands(&database, &issue_ref.repo)
+                        .map_err(ironmem::autopilot::coordinator::without_record_contents)?;
 
                 settings.reviewer = parse_reviewer(&reviewer)?;
                 settings.model = model;
                 settings.validate()?;
                 let mut gh = CliGh::resolve(std::path::PathBuf::from(&path))?;
-                let (review, retry) = ironmem::autopilot::coordinator::standalone_with_retry(
+                let review = ironmem::autopilot::coordinator::standalone(
                     &database,
                     &mut gh,
                     &settings,
@@ -2592,13 +2611,13 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 } else {
                     print!("{}", review.text_report());
                 }
-                if let Some(error) = retry {
+                if let Some(retry) = &review.retry {
                     if json {
                         if let Some(report) = &review.evidence {
                             eprintln!("{}", report.text());
                         }
                     }
-                    return Err(error);
+                    return Err(ironmem::error::MemoryError::NotReady(retry.detail.clone()));
                 }
                 Ok(())
             }

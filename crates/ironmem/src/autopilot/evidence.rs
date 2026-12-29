@@ -369,6 +369,13 @@ fn derive_stored(
     {
         return Ok(Decision::Hold);
     }
+    // A clean vote on a new base says nothing about a defect an earlier
+    // reviewer reported in this same head.
+    if preliminary == Decision::Satisfied
+        && !unverified_findings(db, key, current.round)?.is_empty()
+    {
+        return Ok(Decision::Hold);
+    }
     Ok(preliminary)
 }
 
@@ -469,32 +476,84 @@ pub(super) fn aggregate(
     }
 }
 
-/// Whether a passing vote reported a defect that no focused check confirmed
-/// or ruled out, once every required vote is in. Such a round holds for a
-/// human. A reproduced defect still goes to remediation.
+/// A defect a passing vote reported that no focused check confirmed or ruled
+/// out.
+pub(super) struct Unverified {
+    pub round: u64,
+    pub finding: super::review::structured::Finding,
+}
+
+/// The defects passing votes reported in one round that its own checks leave
+/// open. A check is matched to a finding by name (#491).
+pub(super) fn open_findings<'a>(
+    reviews: &'a [ReviewEvidence],
+    checks: &'a [CheckEvidence],
+) -> impl Iterator<Item = &'a super::review::structured::Finding> {
+    reviews
+        .iter()
+        .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+        .flat_map(|r| &r.result.judgment.findings)
+        .filter(|f| f.category != super::review::structured::Category::Other)
+        .filter(|f| !verified(f, checks))
+}
+
+fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidence]) -> bool {
+    finding.proposed_checks.iter().any(|name| {
+        let mut named = checks.iter().filter(|c| c.check.name == *name);
+        matches!((named.next(), named.next()), (Some(c), None) if matches!(
+            c.verification.outcome,
+            Outcome::Reproduced | Outcome::NotReproduced
+        ))
+    })
+}
+
+/// Every defect a passing vote reported about this head, up to and including
+/// round `through`, that no check has settled since. It holds the PR for a
+/// human until a check settles it or the head changes. A new base, new issue
+/// text or a later clean vote does not clear it.
+pub(super) fn unverified_findings(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Vec<Unverified>, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    let mut open: Vec<Unverified> = vec![];
+    for round in 1..=through {
+        // A missing round holds the PR on its own. See derive_stored().
+        let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
+            continue;
+        };
+        if a.key.head != key.head {
+            continue;
+        }
+        let reviews = assessment::review_results(db, &a.key, round)?;
+        let checks = assessment::check_results(db, &a.key, round)?;
+        open.retain(|u| !verified(&u.finding, &checks));
+        open.extend(open_findings(&reviews, &checks).map(|f| Unverified {
+            round,
+            finding: f.clone(),
+        }));
+    }
+    Ok(open)
+}
+
+/// Whether every required vote is in and a reported defect is still
+/// unverified. Such a round holds for a human. A reproduced defect still goes
+/// to remediation.
 pub(super) fn has_unverified_finding(
     db: &crate::db::schema::Database,
     a: &Assessment,
     selected: Slot,
 ) -> Result<bool, crate::error::MemoryError> {
     use crate::autopilot::assessment;
+    if a.reviews.len() != a.required_roles.len()
+        || unverified_findings(db, &a.key, a.round)?.is_empty()
+    {
+        return Ok(false);
+    }
     let reviews = assessment::review_results(db, &a.key, a.round)?;
     let checks = assessment::check_results(db, &a.key, a.round)?;
-    let verified = |name: &String| {
-        let mut named = checks.iter().filter(|c| c.check.name == *name);
-        matches!((named.next(), named.next()), (Some(c), None) if matches!(
-            c.verification.outcome,
-            Outcome::Reproduced | Outcome::NotReproduced
-        ))
-    };
-    Ok(reviews.len() == a.required_roles.len()
-        && reviews
-            .iter()
-            .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
-            .flat_map(|r| &r.result.judgment.findings)
-            .filter(|f| f.category != super::review::structured::Category::Other)
-            .any(|f| !f.proposed_checks.iter().any(verified))
-        && decide_detailed(a, selected, &reviews, &checks, &[]) != DecisionDetail::Remediate)
+    Ok(decide_detailed(a, selected, &reviews, &checks, &[]) != DecisionDetail::Remediate)
 }
 
 pub(super) fn settle_round(

@@ -4,7 +4,7 @@ use crate::autopilot::assessment::{self, Assessment};
 use crate::autopilot::evidence::{self, Decision, DecisionDetail, HoldReason};
 use crate::autopilot::focused::Outcome;
 use crate::autopilot::merge::MergeHold;
-use crate::autopilot::review::structured::{Finding, Slot};
+use crate::autopilot::review::structured::{Finding, ReviewerResult, Slot};
 use crate::autopilot::review::{ReviewVerdict, RiskClass};
 use crate::autopilot::tier::{Tier, Trigger};
 use crate::db::schema::Database;
@@ -58,6 +58,23 @@ pub struct CheckResult {
     pub replayed_findings: Vec<Finding>,
 }
 
+/// The result must already be scrubbed, as assessment::record_review does.
+impl From<ReviewerResult> for Reviewer {
+    fn from(result: ReviewerResult) -> Self {
+        Self {
+            slot: result.slot,
+            requested_model: clean(&result.requested_model),
+            actual_model: clean(&result.actual_model),
+            reviewed_sha: result.reviewed_sha,
+            verdict: result.judgment.verdict,
+            reason: result.judgment.reason,
+            risk_class: result.judgment.risk_class,
+            total_cost_usd: result.total_cost_usd,
+            findings: result.judgment.findings,
+        }
+    }
+}
+
 fn clean(s: &str) -> String {
     let scrubbed = super::scrub::scrub_and_bound(s, super::lineage::MAX_LINEAGE_FIELD_CHARS);
     crate::sanitize::collapse_whitespace_and_control(&scrubbed.text, true)
@@ -71,26 +88,70 @@ pub(super) fn storage_key(a: &Assessment) -> String {
 }
 
 impl Report {
+    /// What is known without reading the round's evidence, for a review that
+    /// was paid for and whose evidence cannot be read back.
+    pub(super) fn without_evidence(a: &Assessment) -> Self {
+        Self {
+            drawer_id: None,
+            hosted: a.hosted.clone(),
+            failures: a.failures.clone(),
+            round: a.round,
+            tier: a.tier,
+            reasons: vec![],
+            replaced: None,
+            reviewers: vec![],
+            checks: vec![],
+            skipped: vec!["the stored evidence could not be read".into()],
+            decision: String::new(),
+        }
+    }
+
     pub(super) fn load(
         db: &Database,
         a: &Assessment,
         selected: Slot,
         decision: Decision,
     ) -> Result<(Self, Option<MergeHold>), MemoryError> {
-        let reviews = assessment::review_results(db, &a.key, a.round)?;
-        let checks = assessment::check_results(db, &a.key, a.round)?;
-        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
         let mut history = Vec::new();
         for n in 1..a.round {
             let Some(prior) = assessment::by_round(db, &a.key.repo, a.key.issue, a.key.pr, n)?
             else {
-                skipped.push(format!("missing replay history for round {n}"));
                 break;
             };
             history.push(assessment::check_results(db, &prior.key, n)?);
         }
-        let replay = evidence::replay_requirements(&history);
-        let missing_history = history.len() as u64 != a.round.saturating_sub(1) || replay.is_err();
+        let (mut report, hold) = Self::load_with(db, a, selected, decision, &history)?;
+        let earlier = evidence::unverified_findings(db, &a.key, a.round)?;
+        for open in earlier.iter().filter(|open| open.round < a.round) {
+            report.skipped.push(format!(
+                "round {} reported a defect at {} that no check has verified",
+                open.round,
+                clean(&open.finding.location)
+            ));
+        }
+        Ok((report, hold))
+    }
+
+    /// `history` holds the checks of every round before this one, in order.
+    pub(super) fn load_with(
+        db: &Database,
+        a: &Assessment,
+        selected: Slot,
+        decision: Decision,
+        history: &[Vec<assessment::CheckEvidence>],
+    ) -> Result<(Self, Option<MergeHold>), MemoryError> {
+        let reviews = assessment::review_results(db, &a.key, a.round)?;
+        let checks = assessment::check_results(db, &a.key, a.round)?;
+        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
+        let gap = history.len() as u64 != a.round.saturating_sub(1);
+        if gap {
+            skipped.push(format!(
+                "missing replay history for round {}",
+                history.len() + 1
+            ));
+        }
+        let replay = evidence::replay_requirements(history);
+        let missing_history = gap || replay.is_err();
         if replay.is_err() {
             for c in history
                 .iter()
@@ -139,24 +200,7 @@ impl Report {
             reason.rule = clean(&reason.rule);
             reason.paths = reason.paths.iter().map(|s| clean(s)).collect();
         }
-        let reviewers = reviews
-            .into_iter()
-            .map(|r| {
-                let result = r.result;
-                Reviewer {
-                    slot: result.slot,
-                    requested_model: clean(&result.requested_model),
-                    actual_model: clean(&result.actual_model),
-                    reviewed_sha: result.reviewed_sha,
-                    verdict: result.judgment.verdict,
-                    reason: result.judgment.reason,
-                    risk_class: result.judgment.risk_class,
-                    total_cost_usd: result.total_cost_usd,
-                    // assessment::record_review scrubs all finding fields.
-                    findings: result.judgment.findings,
-                }
-            })
-            .collect();
+        let reviewers = reviews.into_iter().map(|r| r.result.into()).collect();
         for check in &a.required_checks {
             if !checks.iter().any(|e| e.check == *check) {
                 skipped.push(format!("{} was not run", clean(&check.name)));

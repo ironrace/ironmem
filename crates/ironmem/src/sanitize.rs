@@ -161,14 +161,18 @@ pub fn sanitize_harness(value: &str) -> String {
 /// whitespace have been collapsed.
 pub fn is_forgeable_invisible(ch: char) -> bool {
     matches!(ch,
+        // Soft hyphen, Arabic letter mark and Mongolian vowel separator.
+        '\u{00AD}' | '\u{061C}' | '\u{180E}'
         // Zero-width space/non-joiner/joiner and the bidi marks.
-        '\u{200B}'..='\u{200F}'
+        | '\u{200B}'..='\u{200F}'
         // Bidi embedding/override controls (LRE, RLE, PDF, LRO, RLO).
         | '\u{202A}'..='\u{202E}'
         // Word joiner, invisible operators, and the bidi isolates.
         | '\u{2060}'..='\u{2069}'
         // Zero-width no-break space / BOM.
         | '\u{FEFF}'
+        // Tag characters, which can spell out hidden text.
+        | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -366,6 +370,22 @@ mod tests {
             out.contains('\u{200B}'),
             "expected zero-width space to survive when strip_invisible is false: {out:?}"
         );
+    }
+
+    #[test]
+    fn hidden_format_characters_are_forgeable() {
+        for ch in [
+            '\u{00AD}',
+            '\u{061C}',
+            '\u{180E}',
+            '\u{200D}',
+            '\u{202E}',
+            '\u{FEFF}',
+            '\u{E0041}',
+        ] {
+            assert!(is_forgeable_invisible(ch), "{ch:?}");
+        }
+        assert!(!is_forgeable_invisible('a') && !is_forgeable_invisible('é'));
     }
 
     #[test]

@@ -30,8 +30,8 @@ pub struct SnapshotKey {
 }
 
 impl SnapshotKey {
-    /// Whether the two differ, and only in the base tip or merge base. The
-    /// base branch, head, requirements and policy must all match.
+    /// Whether the base tip differs and nothing else does, apart from the
+    /// merge base that follows from it.
     pub(super) fn only_base_changed(&self, live: &Self) -> bool {
         let mut updated = self.clone();
         updated.base.clone_from(&live.base);
@@ -41,11 +41,27 @@ impl SnapshotKey {
 
     /// Whether this is the same PR, base branch, requirements and policy,
     /// whatever commits the base and head are at.
-    pub(super) fn only_commits_changed(&self, live: &Self) -> bool {
+    pub(super) fn same_review_scope(&self, live: &Self) -> bool {
+        self.requirements_sha256 == live.requirements_sha256 && self.same_head_policy(live, false)
+    }
+
+    /// Whether this is the same PR head, base branch and policy, whatever the
+    /// base tip and the issue text are.
+    pub(super) fn same_head(&self, live: &Self) -> bool {
+        self.same_head_policy(live, true)
+    }
+
+    fn same_head_policy(&self, live: &Self, same_head: bool) -> bool {
+        if same_head && self.head != live.head {
+            return false;
+        }
         let mut updated = self.clone();
         updated.base.clone_from(&live.base);
         updated.merge_base.clone_from(&live.merge_base);
         updated.head.clone_from(&live.head);
+        updated
+            .requirements_sha256
+            .clone_from(&live.requirements_sha256);
         &updated == live
     }
 }
@@ -54,10 +70,28 @@ impl SnapshotKey {
 /// A resolved PR and its private object repository, removed on drop.
 pub struct Snapshot {
     key: SnapshotKey,
-    open: bool,
+    state: PrState,
     objects: Checkout,
     requirements: String,
     selection: Selection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// How the live PR compares with a snapshot taken earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Live {
+    Unchanged,
+    /// Only the base tip moved.
+    BaseMoved,
+    /// The head, base branch or requirements changed.
+    Changed,
+    NotOpen,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,6 +123,15 @@ struct Pr {
     head_ref_oid: String,
 }
 impl Pr {
+    fn parsed_state(&self) -> Result<PrState, Incomplete> {
+        match self.state.as_str() {
+            "OPEN" => Ok(PrState::Open),
+            "CLOSED" => Ok(PrState::Closed),
+            "MERGED" => Ok(PrState::Merged),
+            _ => Err(Incomplete::Input("PR state")),
+        }
+    }
+
     fn validated_base(&self) -> Result<String, Incomplete> {
         let base = &self
             .base_ref
@@ -172,11 +215,14 @@ impl Snapshot {
         gh: &mut dyn GhRunner,
         issue: &IssueRef,
     ) -> Result<bool, Incomplete> {
+        Ok(self.live(gh, issue)? == Live::BaseMoved)
+    }
+
+    /// Read the PR again and say how it compares with this snapshot.
+    pub(super) fn live(&self, gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Live, Incomplete> {
         let Repository { pr, issue: req } = read(gh, issue, self.key.pr)?;
-        match pr.state.as_str() {
-            "MERGED" | "CLOSED" => return Ok(false),
-            "OPEN" => {}
-            _ => return Err(Incomplete::Input("PR state")),
+        if pr.parsed_state()? != PrState::Open {
+            return Ok(Live::NotOpen);
         }
         let base = pr.validated_base()?;
         let mut live = self.key.clone();
@@ -184,12 +230,18 @@ impl Snapshot {
         live.head = pr.head_ref_oid;
         live.base = base;
         live.requirements_sha256 = requirements_digest(&format!("{}\n\n{}", req.title, req.body));
-        Ok(self.key.only_base_changed(&live))
+        Ok(if live == self.key {
+            Live::Unchanged
+        } else if self.key.only_base_changed(&live) {
+            Live::BaseMoved
+        } else {
+            Live::Changed
+        })
     }
 
     /// Whether the PR was open when this snapshot was read.
     pub(super) fn is_open(&self) -> bool {
-        self.open
+        self.state == PrState::Open
     }
 
     /// Identity of the exact evidence reviewed.
@@ -235,7 +287,7 @@ impl Snapshot {
         }
         let requirements = format!("{}\n\n{}", req.title, req.body);
 
-        let open = meta.state == "OPEN";
+        let state = meta.parsed_state()?;
         let head = meta.head_ref_oid;
         // Inspect an empty index and working tree, so neither stale local
         // attributes nor PR-controlled diff drivers can hide changed lines.
@@ -315,7 +367,7 @@ impl Snapshot {
         };
         Ok(Self {
             key,
-            open,
+            state,
             objects: source,
             requirements,
             selection,
