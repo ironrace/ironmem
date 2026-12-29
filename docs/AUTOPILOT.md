@@ -1365,6 +1365,11 @@ command and ends with `gh`'s stderr, scrubbed. The line quotes at most 300
 characters of it, on one line; `--json` carries up to 4,000. A successful
 post prints `follow-up: posted as a PR comment`.
 
+The text output also prints one `review reason (<reviewer>):` line for each
+reviewer that asked for changes. A hosted Codex objection, or a review with no
+verdict, prints a single `review reason:` line. Each quotes at most 300
+characters.
+
 #### When a follow-up is retried (#408)
 
 A successful post is recorded against the review (a `follow-up-posted:<review
@@ -1411,7 +1416,9 @@ window, and only there, a follow-up can appear twice.
 
 The standalone `ironmem autopilot review` command posts nothing itself; the
 next `advance` pass that finds the PR at the reviewed head posts its
-follow-up, as above. It prints
+follow-up, as above. The exception is a review that must be retried because
+the base moved or the final GitHub read failed: it is not settled, so no
+follow-up is saved, and only the report shows it. It prints
 the follow-up as a `follow-up (non-blocking):` entry, or as
 `outcome.follow_up` under `--json`, and under it a `follow-up was cut to
 4000 characters` line when the reviewer wrote more than that. In that text
@@ -1520,7 +1527,7 @@ There is no "rethink" dispatch: the hold hands the approach to a person.
 | Tier | Required reviews | Verification and merge |
 | --- | --- | --- |
 | Standard | One selected reviewer | Verify correctness and security findings even on a pass. The normal merge guards still apply. |
-| Thorough | Claude Opus replaces the selected reviewer. A completed review that raised the tier is retained. | Run focused checks. A missing check blocks approval. |
+| Thorough | Claude Opus replaces the selected reviewer, and the report names the reviewer it replaced. A completed review that raised the tier is retained. | Run focused checks. A missing check blocks approval. |
 | Deep | Opus plus the selected reviewer, with two independent sessions for `--reviewer claude` | Run focused checks. A human must merge on GitHub even after unanimous passes and approval. |
 
 For example, review a PR and rehearse its merge with the same policy.

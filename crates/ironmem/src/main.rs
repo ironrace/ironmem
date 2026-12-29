@@ -424,6 +424,9 @@ enum AutopilotCmd {
         json: bool,
     },
     /// Assess the full PR. Thorough requires Opus, Deep also requires an independent review and a human merge.
+    ///
+    /// If the PR's base moves during the review, or the final GitHub read
+    /// fails, this prints the report and still exits nonzero. Run it again.
     Review {
         /// Path to the database
         #[arg(long)]

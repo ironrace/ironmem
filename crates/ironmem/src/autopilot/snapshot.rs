@@ -43,6 +43,7 @@ impl SnapshotKey {
 /// A resolved PR and its private object repository, removed on drop.
 pub struct Snapshot {
     key: SnapshotKey,
+    open: bool,
     objects: Checkout,
     requirements: String,
     selection: Selection,
@@ -72,6 +73,7 @@ pub enum Incomplete {
 struct Pr {
     state: String,
     base_ref_name: String,
+    /// Null once the base branch is deleted.
     base_ref: Option<BaseRef>,
     head_ref_oid: String,
 }
@@ -149,6 +151,9 @@ fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, 
 }
 
 impl Snapshot {
+    /// Whether an open PR's base tip moved while everything else that
+    /// identifies this snapshot stayed the same. `false` means nothing moved,
+    /// something other than the tip changed, or the PR is merged or closed.
     /// A human merge can itself move the base. Terminal PRs must reach
     /// the reconciliation path in advance instead of scheduling a retry.
     pub(super) fn base_advanced(
@@ -169,6 +174,11 @@ impl Snapshot {
         live.base = base;
         live.requirements_sha256 = requirements_digest(&format!("{}\n\n{}", req.title, req.body));
         Ok(self.key.only_base_changed(&live))
+    }
+
+    /// Whether the PR was open when this snapshot was read.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
     }
 
     /// Identity of the exact evidence reviewed.
@@ -214,6 +224,7 @@ impl Snapshot {
         }
         let requirements = format!("{}\n\n{}", req.title, req.body);
 
+        let open = meta.state == "OPEN";
         let head = meta.head_ref_oid;
         // Inspect an empty index and working tree, so neither stale local
         // attributes nor PR-controlled diff drivers can hide changed lines.
@@ -293,6 +304,7 @@ impl Snapshot {
         };
         Ok(Self {
             key,
+            open,
             objects: source,
             requirements,
             selection,

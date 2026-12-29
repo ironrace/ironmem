@@ -2443,7 +2443,9 @@ impl PrReview {
     /// standalone command posts no comment, so without `--json` this entry
     /// is where the person who ran it sees the follow-up; it is also stored
     /// in the review's drawer, and the next `advance` pass that finds the PR
-    /// at this head posts it (#408).
+    /// at this head posts it (#408). A review that must be retried because
+    /// the base moved or the final GitHub read failed has no drawer yet, so
+    /// its follow-up is only in this report.
     pub fn text_report(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -2506,6 +2508,10 @@ impl PrReview {
     /// pass does not stop for it, and the text output would otherwise read
     /// like a pass whose review had no follow-up.
     ///
+    /// Each reviewer that asked for changes gets a `review reason (<role>):`
+    /// line. Without one, a single `review reason:` line says why a hosted
+    /// review asked for changes, or why there is no verdict.
+    ///
     /// Every entry is one line. The failed post's error is the
     /// [`MemoryError`] text, which ends with `gh`'s stderr and can span
     /// lines, so its control characters become spaces and it is cut to
@@ -2525,8 +2531,24 @@ impl PrReview {
             None if self.outcome.timed_out => format!("review: timed out / {:?}", self.decision),
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
-        if self.refusal.is_none()
-            && ((self.round.is_none() && self.outcome.risk_class.is_none())
+        let objections = self
+            .evidence
+            .iter()
+            .flat_map(|e| &e.reviewers)
+            .filter(|r| r.verdict == ReviewVerdict::NeedsChanges && !r.reason.is_empty())
+            .collect::<Vec<_>>();
+        if self.refusal.is_none() && !objections.is_empty() {
+            // One line each, so a long objection cannot hide another.
+            for r in objections {
+                lines.push(format!(
+                    "review reason ({:?}): {}",
+                    r.slot,
+                    one_line(&r.reason, MAX_ADVANCE_LINE_ERROR_CHARS)
+                ));
+            }
+        } else if self.refusal.is_none()
+            && ((self.outcome.verdict == Some(ReviewVerdict::NeedsChanges))
+                || (self.round.is_none() && self.outcome.risk_class.is_none())
                 || self.assessment.as_ref().is_some_and(|a| {
                     !a.missing_or_skipped.is_empty()
                         || (self.outcome.verdict.is_none() && self.outcome.process_success)
@@ -2584,7 +2606,7 @@ fn report_entry(text: &str) -> String {
     text.split(is_line_break)
         .map(|line| {
             line.chars()
-                .filter(|c| !c.is_control())
+                .filter(|c| !c.is_control() && !crate::sanitize::is_forgeable_invisible(*c))
                 .collect::<String>()
                 .trim()
                 .to_string()
@@ -2603,12 +2625,14 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// `text` as one line of at most `max_chars` characters: every control
-/// character (a newline, a tab, an escape) becomes a space, runs of
+/// character (a newline, a tab, an escape) becomes a space, bidirectional
+/// and zero-width characters are dropped, runs of
 /// whitespace collapse to one space, and a cut is marked with `…`, which
 /// counts toward the bound.
 fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text
         .chars()
+        .filter(|c| !crate::sanitize::is_forgeable_invisible(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4794,6 +4818,8 @@ not json at all
     fn one_line_flattens_control_characters_and_marks_a_cut() {
         assert_eq!(one_line("a\nb\tc\r\n\x1b d", 80), "a b c d");
         assert_eq!(one_line("  padded  ", 80), "padded");
+        assert_eq!(one_line("a\u{202E}b\u{200B}c", 80), "abc");
+        assert_eq!(report_entry("a\u{202E}b\u{200B}c"), "abc");
         assert_eq!(one_line("abcde", 5), "abcde");
         assert_eq!(one_line("abcdef", 5), "abcd…");
         // Counted in characters, not bytes.

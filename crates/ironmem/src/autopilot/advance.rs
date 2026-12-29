@@ -453,6 +453,18 @@ pub struct Advanced {
     pub cleanup: Option<Cleanup>,
 }
 
+impl Advanced {
+    /// Whether this pass has done something a later error must not hide.
+    fn did_something(&self) -> bool {
+        self.review.is_some()
+            || self
+                .follow_up_retries
+                .iter()
+                .any(|r| r.comment == review::FollowUpComment::Posted)
+            || matches!(self.remediation, Some(ArmOutcome::Armed { .. }))
+    }
+}
+
 /// Terminal bookkeeping for an issue whose PR has landed.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Cleanup {
@@ -744,6 +756,7 @@ fn next_step_for_snapshot(
                     a.state,
                     super::assessment::State::Complete | super::assessment::State::Held
                 )
+                && !super::coordinator::superseded(&a)
         }) {
             return Ok(merge_step());
         }
@@ -1337,7 +1350,7 @@ fn advance_issue_with(
     // reviewed tree differ from the pinned head the review is recorded
     // against. Held means another controller owns the issue; this pass
     // leaves it for the next one.
-    let mut _issue_lock = if config.dry_run {
+    let issue_lock = if config.dry_run {
         None
     } else {
         match super::issue_lock::try_lock_issue(&candidate.repo_path, &candidate.issue) {
@@ -1392,22 +1405,92 @@ fn advance_issue_with(
         retry_owed_follow_ups(db, gh_runner, candidate, &branch, pr_number, &head_sha)?
     };
 
-    let mut review = None;
-    if let AdvanceStep::Review { base_branch, .. } = &step {
+    let mut advanced = Advanced {
+        issue: candidate.issue.clone(),
+        dispatch_class: class,
+        step,
+        review: None,
+        follow_up_retries,
+        remediation: None,
+        merge: None,
+        cleanup: None,
+    };
+    let result = carry_forward(
+        db,
+        gh_runner,
+        reviewer,
+        candidate,
+        config,
+        unconfigured,
+        problems,
+        PullRequestStep {
+            branch: &branch,
+            lookup: &lookup,
+            snapshot: snapshot.as_ref(),
+            pr_number,
+            head_sha: &head_sha,
+            gate_green,
+            issue_lock,
+        },
+        &mut advanced,
+    );
+    match result {
+        Ok(()) => Ok(advanced),
+        // An error stops the issue, but never hides what the pass already
+        // did: a review it ran or reused, a follow-up it posted, a fix it
+        // armed. Those stay in the report and the burst count.
+        Err(error) if advanced.did_something() => {
+            problems.push(AdvanceProblem {
+                what: format!("advance {}", candidate.issue.canonical()),
+                detail: error.to_string(),
+            });
+            Ok(advanced)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The open PR [`carry_forward`] acts on, as read under the issue lock.
+struct PullRequestStep<'a> {
+    branch: &'a str,
+    lookup: &'a PrLookup,
+    snapshot: Option<&'a super::snapshot::Snapshot>,
+    pr_number: u64,
+    head_sha: &'a str,
+    gate_green: bool,
+    issue_lock: Option<super::issue_lock::IssueLock>,
+}
+
+/// Review, arm a fix or merge, then clean up. Each result is written to
+/// `advanced` as soon as it exists, so the caller can still report it when a
+/// later stage fails.
+#[allow(clippy::too_many_arguments)]
+fn carry_forward(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    reviewer: &mut dyn ReviewRunner,
+    candidate: &Candidate,
+    config: &AdvanceConfig,
+    unconfigured: UnconfiguredMerge,
+    problems: &mut Vec<AdvanceProblem>,
+    pr: PullRequestStep<'_>,
+    advanced: &mut Advanced,
+) -> Result<(), MemoryError> {
+    let PullRequestStep {
+        branch,
+        lookup,
+        snapshot,
+        pr_number,
+        head_sha,
+        gate_green,
+        mut issue_lock,
+    } = pr;
+    if let AdvanceStep::Review { base_branch, .. } = &advanced.step {
         if config.dry_run {
             // A rehearsal does not spend money. Reviewing is the one paid
             // step here, and `--dry-run` means "change nothing" — a ledger
             // entry and a review drawer are changes.
-            return Ok(Advanced {
-                issue: candidate.issue.clone(),
-                dispatch_class: class,
-                step,
-                review: None,
-                follow_up_retries,
-                remediation: None,
-                merge: None,
-                cleanup: None,
-            });
+            return Ok(());
         }
         let gate_commands = super::run::approved_gate_commands(db, &candidate.issue.repo)?;
         let repo_dir = worktree::worktree_path(&config.worktree_root, &candidate.issue);
@@ -1415,14 +1498,14 @@ fn advance_issue_with(
             issue: &candidate.issue,
             pr_number,
             base_branch,
-            head_branch: &branch,
+            head_branch: branch,
             // Pinned to the SHA the listing reported rather than
             // re-resolved from the checkout. The checkout can be behind
             // the remote, and a review recorded against a stale SHA is
             // one rung 6 will refuse to merge — silently, and while
             // looking healthy.
-            head_sha: Some(head_sha.clone()),
-            dispatch_class: &class,
+            head_sha: Some(head_sha.to_owned()),
+            dispatch_class: &advanced.dispatch_class,
             gate_commands: &gate_commands,
             gate_green,
             repo_dir: &repo_dir,
@@ -1460,19 +1543,23 @@ fn advance_issue_with(
                 .assessment
                 .as_ref()
                 .is_some_and(|a| !a.reviews.is_empty());
+        let mut posted = Ok(None);
         if (done.dispatched() && done.outcome.judged()) || projected_votes {
-            done.follow_up_comment = post_follow_up(
+            posted = post_follow_up(
                 db,
                 gh_runner,
                 &candidate.issue.repo,
                 pr_number,
-                &head_sha,
+                head_sha,
                 done.record_drawer_id.as_deref(),
                 done.outcome.follow_up.as_deref(),
                 done.follow_up_truncated,
-            )?;
+            );
         }
-        review = Some(done);
+        // Keep the review even if recording its follow-up failed.
+        let posted = posted.map(|comment| done.follow_up_comment = comment);
+        advanced.review = Some(done);
+        posted?;
     }
 
     // Only a settled assessment can reach the merge guards. A hold
@@ -1507,18 +1594,7 @@ fn advance_issue_with(
                 }
                 decision
             }
-            _ => {
-                return Ok(Advanced {
-                    issue: candidate.issue.clone(),
-                    dispatch_class: class,
-                    step,
-                    review,
-                    follow_up_retries,
-                    remediation: None,
-                    merge: None,
-                    cleanup: None,
-                })
-            }
+            _ => return Ok(()),
         });
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
@@ -1531,17 +1607,12 @@ fn advance_issue_with(
     // over would need a human to unpick every green issue by hand. The
     // refusal's own contract is "retry when the day rolls over", so the issue
     // is left exactly where it was.
-    if review.as_ref().is_some_and(|r| r.refusal.is_some()) {
-        return Ok(Advanced {
-            issue: candidate.issue.clone(),
-            dispatch_class: class,
-            step,
-            review,
-            follow_up_retries,
-            remediation: None,
-            merge: None,
-            cleanup: None,
-        });
+    if advanced
+        .review
+        .as_ref()
+        .is_some_and(|r| r.refusal.is_some())
+    {
+        return Ok(());
     }
 
     // A review that just ran and did not judge must not fall straight
@@ -1551,52 +1622,22 @@ fn advance_issue_with(
     // stops here and leaves the issue ready; at the cap, `next_step`
     // re-derives the Merge step and the hold proceeds as designed.
     if snapshot.is_none()
-        && review
+        && advanced
+            .review
             .as_ref()
             .is_some_and(|r| !(r.outcome.process_success && r.outcome.verdict.is_some()))
     {
         let step_now = next_step(
             db,
             candidate,
-            &lookup,
+            lookup,
             &config.worktree_root,
             config.attempt_cap,
         )?;
         if matches!(step_now, AdvanceStep::Review { .. }) {
-            return Ok(Advanced {
-                issue: candidate.issue.clone(),
-                dispatch_class: class,
-                step,
-                review,
-                follow_up_retries,
-                remediation: None,
-                merge: None,
-                cleanup: None,
-            });
+            return Ok(());
         }
     }
-
-    // A failed recheck or merge stops the action. Keep this pass's
-    // review in the report and burst count even if it settled saved votes.
-    let mut interrupted = |error: MemoryError, remediation| {
-        if review.is_none() {
-            return Err(error);
-        }
-        problems.push(AdvanceProblem {
-            what: format!("advance {}", candidate.issue.canonical()),
-            detail: error.to_string(),
-        });
-        Ok(Advanced {
-            issue: candidate.issue.clone(),
-            dispatch_class: class.clone(),
-            step: step.clone(),
-            review: review.clone(),
-            follow_up_retries: follow_up_retries.clone(),
-            remediation,
-            merge: None,
-            cleanup: None,
-        })
-    };
 
     // ── Rung 11: the red path ────────────────────────────────────────────
     //
@@ -1611,7 +1652,6 @@ fn advance_issue_with(
     // rung 10 makes before re-reviewing: a verdict authorizes — or objects to
     // — the commit it read, and a `needs_changes` about some earlier commit is
     // not a reason to re-open the one in front of us.
-    let mut remediation = None;
     if config.remediate
         && !config.dry_run
         && current_evidence.is_none_or(|d| d == super::evidence::Decision::Remediate)
@@ -1620,33 +1660,29 @@ fn advance_issue_with(
             r.verdict == Some(ReviewVerdict::NeedsChanges)
                 && r.head_sha
                     .as_deref()
-                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&head_sha))
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(head_sha))
         });
         // A reviewer can take minutes. Before persisting a re-dispatch,
         // re-read both the PR state and the entire snapshot under this lock.
         // A mismatch still reaches the terminal and stale merge guards.
         let current = match (&objection, &snapshot, reviewer.settings()) {
             (Some(_), Some(expected), Some(settings)) => {
-                let mut recheck = || {
-                    let pr = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
-                    Ok(pr.state.eq_ignore_ascii_case("open")
-                        && pr.head_ref_oid == expected.key().head
-                        && pr.base_ref_name == expected.key().base_branch
-                        && pr.head_ref_name == branch
-                        && super::coordinator::resolve(
+                let pr = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
+                pr.state.eq_ignore_ascii_case("open")
+                    && pr.head_ref_oid == expected.key().head
+                    && pr.base_ref_name == expected.key().base_branch
+                    && pr.head_ref_name == branch
+                    && {
+                        let live = super::coordinator::resolve(
                             gh_runner,
                             &candidate.repo_path,
                             &candidate.issue,
                             pr_number,
                             settings,
-                        )?
-                        .key()
-                            == expected.key())
-                };
-                match recheck() {
-                    Ok(current) => current,
-                    Err(error) => return interrupted(error, None),
-                }
+                        )?;
+                        // The PR can close between the two reads.
+                        live.is_open() && live.key() == expected.key()
+                    }
             }
             #[cfg(test)]
             (_, None, None) if matches!(unconfigured, UnconfiguredMerge::GuardChain) => true,
@@ -1659,12 +1695,12 @@ fn advance_issue_with(
                 ),
                 (_, reason) => reason,
             };
-            remediation = Some(remediate::arm_remediation(
+            advanced.remediation = Some(remediate::arm_remediation(
                 db,
                 &ArmRequest {
                     issue: &candidate.issue,
                     pr_number,
-                    head_sha: &head_sha,
+                    head_sha,
                     findings: findings.as_deref(),
                     attempt_cap: config.attempt_cap,
                     max_review_rounds: config.max_review_rounds,
@@ -1703,7 +1739,10 @@ fn advance_issue_with(
     // function the Lead reads keeps the rehearsal tied to a re-dispatch that
     // will actually happen, and lets the exhausted case reach rung 6's real
     // hold.
-    let remediation_in_force = remediation.as_ref().is_some_and(ArmOutcome::in_force)
+    let remediation_in_force = advanced
+        .remediation
+        .as_ref()
+        .is_some_and(ArmOutcome::in_force)
         && remediate::active_remediation(db, &candidate.issue)?.is_some();
     // #404: at the review-round limit nothing was armed, so nothing will
     // re-dispatch, and the hold is the only thing that tells a human. It
@@ -1716,7 +1755,7 @@ fn advance_issue_with(
     // `execute_merge` rehearses every outcome but that hold: a PR found
     // merged or closed in the meantime is not the hold, and gets no comment,
     // no label and no clean-up.
-    let round_limit = match &remediation {
+    let round_limit = match &advanced.remediation {
         Some(ArmOutcome::RoundLimitReached { rounds, limit }) => Some(merge::RoundLimit {
             rounds: *rounds,
             limit: *limit,
@@ -1752,7 +1791,17 @@ fn advance_issue_with(
             snapshot.as_ref().map(|s| s.key()),
         ) {
             Ok(execution) => execution,
-            Err(error) => return interrupted(error, remediation),
+            Err(error) => {
+                // The guard could not confirm the snapshot this fix was
+                // armed for, so do not leave it for the Lead to pay for.
+                // The review is stored: if it still applies, the next pass
+                // arms the same fix again.
+                if matches!(advanced.remediation, Some(ArmOutcome::Armed { .. })) {
+                    remediate::clear_remediation(db, &candidate.issue)?;
+                    advanced.remediation = None;
+                }
+                return Err(error);
+            }
         },
         None => match unconfigured {
             UnconfiguredMerge::Hold => merge::execute_merge(db, gh_runner, &request)?,
@@ -1762,7 +1811,7 @@ fn advance_issue_with(
     };
 
     // Released before cleanup, which takes the same lock itself.
-    drop(_issue_lock.take());
+    drop(issue_lock.take());
 
     // Only for a PR that has actually landed, and never during a rehearsal.
     let cleanup = if execution.outcome.landed() && !merges_rehearsed {
@@ -1771,16 +1820,9 @@ fn advance_issue_with(
         None
     };
 
-    Ok(Advanced {
-        issue: candidate.issue.clone(),
-        dispatch_class: class,
-        step,
-        review,
-        follow_up_retries,
-        remediation,
-        merge: Some(execution),
-        cleanup,
-    })
+    advanced.merge = Some(execution);
+    advanced.cleanup = cleanup;
+    Ok(())
 }
 
 /// Post the follow-ups PR `pr_number` is still owed at `head_sha` (#408).
@@ -7295,8 +7337,10 @@ skipped: {:?}",
         let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
 
         // `execute_merge` returns the label failure as an `Err`, which the
-        // pass reports as a problem for the issue rather than a step.
-        assert!(report.advanced.is_empty(), "{:?}", report.advanced);
+        // pass reports as a problem. The review it paid for stays reported.
+        assert_eq!(report.advanced.len(), 1, "{:?}", report.advanced);
+        assert!(report.advanced[0].review.is_some());
+        assert!(report.advanced[0].merge.is_none());
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
         assert_eq!(pr_comments(&gh).len(), 1, "seen: {:?}", gh.seen);
         assert_eq!(gh.seen.len(), 7, "seen: {:?}", gh.seen);

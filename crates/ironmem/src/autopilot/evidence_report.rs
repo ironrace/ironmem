@@ -22,6 +22,9 @@ pub struct Report {
     pub round: u64,
     pub tier: Tier,
     pub reasons: Vec<Trigger>,
+    /// The selected reviewer, when the tier asks only Opus instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Slot>,
     pub reviewers: Vec<Reviewer>,
     pub checks: Vec<CheckResult>,
     pub skipped: Vec<String>,
@@ -216,6 +219,9 @@ impl Report {
                 round: a.round,
                 tier: a.tier,
                 reasons,
+                replaced: (selected != Slot::Claude
+                    && !a.required_roles.iter().any(|r| r.slot == selected))
+                .then_some(selected),
                 reviewers,
                 checks,
                 skipped,
@@ -252,6 +258,9 @@ impl Report {
         }
         for r in &self.reasons {
             lines.push(format!("  {} {}", r.rule, r.paths.join(", ")));
+        }
+        if let Some(slot) = self.replaced {
+            lines.push(format!("  Opus replaces the selected {slot:?} reviewer"));
         }
         for r in &self.reviewers {
             let cost = r
@@ -523,6 +532,7 @@ mod tests {
             round: 3,
             tier: Tier::Deep,
             reasons: vec![],
+            replaced: None,
             reviewers: vec![],
             checks: vec![
                 check("small", "artifact-a"),

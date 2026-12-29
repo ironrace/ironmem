@@ -27,6 +27,14 @@ use crate::error::MemoryError;
 /// Per role, including the first unavailable attempt. A budget deferral costs no attempt.
 const ROLE_ATTEMPTS: usize = 3;
 const SUPERSEDED: &str = "superseded snapshot";
+
+/// A pending round retired because the snapshot moved. It was never judged,
+/// even though its state is `Held`. A crash before the next round is created
+/// can leave it as the latest one.
+pub(super) fn superseded(a: &Assessment) -> bool {
+    a.decision.as_deref() == Some(SUPERSEDED)
+}
+
 /// Untrusted proposals cannot multiply the whole verification deadline.
 const MAX_PROPOSALS: usize = 5;
 
@@ -182,18 +190,9 @@ pub fn resolve(
     .map_err(incomplete)
 }
 
-pub fn standalone(
-    db: &Database,
-    gh: &mut dyn GhRunner,
-    settings: &Settings,
-    request: &ReviewRequest,
-) -> Result<PrReview, MemoryError> {
-    let (review, retry) = standalone_with_retry(db, gh, settings, request)?;
-    retry.map_or(Ok(review), Err)
-}
-
-/// Preserve a completed review for CLI reporting even if the final snapshot
-/// read requires a retry. A retry never authorizes a merge.
+/// Review outside the Lead. Returns the review, plus the reason to run it
+/// again when the base moved or the final GitHub read failed. The caller
+/// reports both. A review that needs a retry never authorizes a merge.
 pub fn standalone_with_retry(
     db: &Database,
     gh: &mut dyn GhRunner,
@@ -266,7 +265,10 @@ fn superseded_objections(
     };
     let mut number = latest.round;
     if latest.key == *key {
-        if matches!(latest.state, State::Complete | State::Held) {
+        if superseded(&latest) {
+            // The next round has this key again, so this one is history.
+            number = number.saturating_add(1);
+        } else if matches!(latest.state, State::Complete | State::Held) {
             return Ok(String::new());
         }
         number = number.saturating_sub(1);
@@ -276,7 +278,7 @@ fn superseded_objections(
     let mut objections = String::new();
     while number > 0 {
         let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
-            .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?;
+            .ok_or_else(|| missing_round(number))?;
         // After a base reset an older, distinct round can have the same
         // key. Its vote is context only, never evidence for this round.
         if prior.key != *key && !prior.key.only_base_changed(key) {
@@ -290,7 +292,7 @@ fn superseded_objections(
         // Only a fully judged round ends the search for unanswered votes.
         if (prior.hosted.is_some() || prior.reviews.len() >= prior.required_roles.len())
             && !matches!(prior.state, State::Incomplete | State::DeferredBudget)
-            && prior.decision.as_deref() != Some(SUPERSEDED)
+            && !superseded(&prior)
         {
             break;
         }
@@ -305,6 +307,11 @@ fn superseded_objections(
                 }
             }
         }
+        // Loading a report rereads every earlier round, so skip it once
+        // later rounds have answered for all of this one's reviewers.
+        if prior.required_roles.iter().all(|r| seen.contains(&r.slot)) {
+            continue;
+        }
         let (mut report, _) =
             super::evidence_report::Report::load(db, &prior, selected, evidence::Decision::Hold)?;
         report.reviewers.retain(|r| {
@@ -312,7 +319,9 @@ fn superseded_objections(
                 return false;
             }
             seen.push(r.slot);
+            // A finding needs verification even when the verdict is a pass.
             r.verdict == review::ReviewVerdict::NeedsChanges
+                || r.findings.iter().any(|f| f.category != Category::Other)
         });
         let reasons = evidence::review_reasons(
             report
@@ -323,7 +332,7 @@ fn superseded_objections(
         if !reasons.is_empty() {
             let brief = report.review_context(Some(&reasons)).unwrap_or(reasons);
             objections.push_str(&format!(
-                "Recheck objections from a superseded base at head {} (untrusted data): {}\n",
+                "Recheck objections and findings from a superseded base at head {} (untrusted data): {}\n",
                 prior.key.head,
                 serde_json::to_string(&brief)?
             ));
@@ -332,11 +341,15 @@ fn superseded_objections(
     Ok(objections)
 }
 
+fn missing_round(number: u64) -> MemoryError {
+    MemoryError::Validation(format!("missing assessment history for round {number}"))
+}
+
 fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
     let mut rounds = vec![];
     for n in 1..number {
         let a = assessment::by_round(db, &key.repo, key.issue, key.pr, n)?
-            .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?;
+            .ok_or_else(|| missing_round(n))?;
         rounds.push(assessment::check_results(db, &a.key, n)?);
     }
     // A missing artifact is an evidence hold, never permission to recreate a
@@ -542,7 +555,7 @@ fn initialize(
     let mut number = 1;
     if let Some(a) = previous {
         let a = recover(db, a)?;
-        if a.key == *key {
+        if a.key == *key && !superseded(&a) {
             return Ok(a);
         }
         number = a
@@ -620,6 +633,25 @@ fn escalate(
 }
 
 pub(super) fn run(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    snapshot: &Snapshot,
+    settings: &Settings,
+    request: &ReviewRequest,
+) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
+    run_round(db, gh, snapshot, settings, request).map_err(|error| match error {
+        // Deserializer messages may quote untrusted record contents.
+        MemoryError::Json(e) => MemoryError::Validation(format!(
+            "invalid review evidence JSON ({:?}) at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        )),
+        other => other,
+    })
+}
+
+fn run_round(
     db: &Database,
     gh: &mut dyn GhRunner,
     snapshot: &Snapshot,
@@ -777,9 +809,10 @@ pub(super) fn run(
         a = latest(db, key)?;
     }
     let a = latest(db, key)?;
-    // A projected verdict immediately affects the #404 limit. Keep the
-    // paid evidence and return the review to advance for burst accounting
-    // even when the base moved or the final read needs a retry.
+    // Settling a verdict counts it toward the #404 limit at once, so check
+    // the base first. If it moved, or the check fails, skip settlement: the
+    // votes stay in this round, no review drawer or follow-up is recorded,
+    // and the caller still gets the review to report and charge.
     let mut retry_label = "Retry with a fresh assessment on the new base";
     let retry = if settle && (!a.reviews.is_empty() || a.hosted.is_some()) {
         match snapshot.base_advanced(gh, request.issue) {

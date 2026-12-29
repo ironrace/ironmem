@@ -9,7 +9,9 @@ use crate::autopilot_support::*;
 use ironmem::autopilot::{
     assessment,
     lineage::{self, AttemptOutcome, IssueStatus},
-    review, worktree, IssueRef,
+    remediate, review,
+    tier::Tier,
+    worktree, IssueRef,
 };
 use ironmem::db::schema::Database;
 use serde_json::{json, Value};
@@ -1358,6 +1360,15 @@ fn corrupt_review_logs_json_location_without_quoting_the_record() {
     let m: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(m["hold"], "missing_evidence");
     assert!(!m.to_string().contains("private-review-payload"));
+    let review = f.command(false, &[]).output().unwrap();
+    assert!(!review.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&review.stdout),
+        String::from_utf8_lossy(&review.stderr)
+    );
+    assert!(text.contains("invalid review evidence JSON"), "{text}");
+    assert!(!text.contains("private-review-payload"), "{text}");
 }
 
 #[test]
@@ -1380,7 +1391,10 @@ fn enforce_dangling_review_evidence_is_a_real_hold() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("missing review evidence"), "{stderr}");
     assert!(
-        stderr.contains("owner/repo#17") && stderr.contains("42"),
+        stderr.contains("owner/repo#17")
+            && stderr
+                .split_whitespace()
+                .any(|word| word.contains("pr") && word.ends_with("42")),
         "{stderr}"
     );
     assert!(output.status.success());
@@ -2140,6 +2154,9 @@ fn hosted_review_flags_head_based_reuse_when_the_base_advances() {
             .unwrap()
             .is_empty()
     );
+    let retried = f.run(false, &["--reviewer", "codex-github"]);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(retried["outcome"]["verdict"], "needs_changes", "{retried}");
 }
 
 #[test]
@@ -2358,4 +2375,263 @@ fn reused_votes_are_reported_when_the_remediation_recheck_fails() {
     assert_eq!(step["review"]["dispatched"], false, "{result}");
     assert_eq!(step["review"]["outcome"]["verdict"], "needs_changes");
     assert!(step["remediation"].is_null() && step["merge"].is_null());
+}
+
+/// Replace what the stub `gh pr view` does.
+fn stub_pr_view(f: &Fixture, action: &str) {
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap();
+    let stubbed = gh.replace(r#""pr view") cat"#, &format!(r#""pr view") {action}; cat"#));
+    assert_ne!(gh, stubbed);
+    executable(&path, &stubbed);
+}
+
+fn snapshot_with_new_base(f: &Fixture) {
+    git(&f.repo, &["commit", "--allow-empty", "-qm", "advance main"]);
+    let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
+    let path = f.bin.join("snapshot");
+    let mut body: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!(base);
+    fs::write(&path, body.to_string()).unwrap();
+}
+
+fn advance_with_problems(f: &Fixture, args: &[&str]) -> Value {
+    let out = f.command(true, args).arg("--json").output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !result["problems"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    result
+}
+
+fn armed(f: &Fixture) -> bool {
+    remediate::active_remediation(&f.database(), &IssueRef::new(REPO, 17))
+        .unwrap()
+        .is_some()
+}
+
+#[test]
+fn a_fix_is_disarmed_when_the_merge_guard_cannot_confirm_its_snapshot() {
+    // The PR is read once before arming and once by the merge guard.
+    for (second_read, problem) in [
+        (
+            r#"echo "merge read failed" >&2; exit 1"#,
+            "merge read failed",
+        ),
+        (
+            r#"cat "$FIX/new_snapshot" > "$FIX/snapshot""#,
+            "PR base changed during review",
+        ),
+    ] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        f.run(false, &[]);
+        let original = fs::read(f.bin.join("snapshot")).unwrap();
+        let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+        move_base_during_review(&f);
+        stub_pr_view(
+            &f,
+            &format!(r#"if [ -e "$FIX/viewed" ]; then {second_read}; fi; touch "$FIX/viewed""#),
+        );
+        let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+        assert!(result["problems"].to_string().contains(problem), "{result}");
+        assert!(!armed(&f), "{result}");
+        // The stored review still applies on the original base.
+        fs::write(f.bin.join("snapshot"), original).unwrap();
+        executable(&f.bin.join("gh"), &gh);
+        let step = f.full(true, &["--merge", "--remediate"]);
+        assert_eq!(step["remediation"]["arm"], "armed", "{step}");
+        assert!(armed(&f));
+        assert_eq!(f.log(), "muse\n");
+    }
+}
+
+#[test]
+fn a_pr_closed_during_the_remediation_recheck_is_not_armed() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.run(false, &[]);
+    // Close the PR just before the recheck's snapshot read, the second one of
+    // the pass. Its head and base stay the same.
+    for name in ["view", "snapshot"] {
+        let open = fs::read_to_string(f.bin.join(name)).unwrap();
+        let closed = open.replace(r#""state":"OPEN""#, r#""state":"CLOSED""#);
+        assert_ne!(open, closed);
+        fs::write(f.bin.join(format!("closed_{name}")), closed).unwrap();
+    }
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap();
+    let closing = gh.replace(
+        r#""api graphql") cat"#,
+        r#""api graphql") if [ -e "$FIX/resolved" ]; then cat "$FIX/closed_view" > "$FIX/view"; cat "$FIX/closed_snapshot" > "$FIX/snapshot"; fi; touch "$FIX/resolved"; cat"#,
+    );
+    assert_ne!(gh, closing);
+    executable(&path, &closing);
+    let out = f
+        .command(true, &["--merge", "--remediate", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!armed(&f), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn a_finding_on_a_passing_vote_is_rechecked_after_a_base_retry() {
+    let f = Fixture::new("README.md");
+    let reply = json!({"verdict":"pass","risk_class":"documentation","reason":"fine","findings":[
+        {"category":"correctness","location":"README.md:7","expected":"one day",
+         "observed":"zero days","reproduction_steps":["cross midnight"],"proposed_checks":[]}]});
+    let event =
+        json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}});
+    executable(
+        &f.bin.join("muse"),
+        &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho '{event}'\n"),
+    );
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    f.reviewer("muse", "documentation", "pass");
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    for item in ["README.md:7", "one day", "zero days", "cross midnight"] {
+        assert!(prompt.contains(item), "missing {item}: {prompt}");
+    }
+}
+
+#[test]
+fn thorough_reports_the_reviewer_opus_replaced() {
+    let f = Fixture::new("runtime.rs");
+    let out = f.command(false, &[]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(f.latest().tier, Tier::Thorough, "{text}");
+    assert!(
+        text.contains("Opus replaces the selected Muse reviewer"),
+        "{text}"
+    );
+    let f = Fixture::new("README.md");
+    let review = f.run(false, &[]);
+    assert!(review["evidence"].get("replaced").is_none(), "{review}");
+}
+
+#[test]
+fn a_paid_review_is_reported_when_arming_the_fix_fails() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    // Arming writes a record. Reject only that write.
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_arm BEFORE INSERT ON drawers
+         WHEN NEW.content LIKE '%armed_after_attempts%'
+         BEGIN SELECT RAISE(ABORT, 'arm write failed'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+    assert!(
+        result["problems"].to_string().contains("arm write failed"),
+        "{result}"
+    );
+    let step = &result["advanced"][0];
+    assert_eq!(step["review"]["dispatched"], true, "{result}");
+    assert_eq!(step["review"]["outcome"]["verdict"], "needs_changes");
+    assert!(step["remediation"].is_null() && step["merge"].is_null());
+}
+
+#[test]
+fn an_answered_objection_is_not_asked_again() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    move_base_during_review(&f);
+    f.command(false, &[]).output().unwrap();
+    // A full review on the new base answers it.
+    f.reviewer("muse", "documentation", "pass");
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Complete);
+    snapshot_with_new_base(&f);
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    assert_eq!(f.latest().round, 3);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    assert!(!prompt.contains("superseded base"), "{prompt}");
+}
+
+#[test]
+fn a_superseded_round_left_by_a_crash_is_reviewed_again() {
+    let f = Fixture::new("README.md");
+    fs::remove_file(f.bin.join("muse")).unwrap();
+    f.run(false, &[]);
+    let stale = f.latest();
+    assert_eq!(stale.state, assessment::State::Incomplete);
+    // The controller retired the round and died before creating the next.
+    // Then the base went back to where it was.
+    assessment::settle(
+        &f.database(),
+        &stale,
+        assessment::State::Held,
+        "superseded snapshot".into(),
+    )
+    .unwrap();
+    f.reviewer("muse", "documentation", "pass");
+    let review = f.run(true, &[]);
+    assert_eq!(review["outcome"]["verdict"], "pass", "{review}");
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().state, assessment::State::Complete);
+    assert_eq!(f.log(), "muse\n");
+}
+
+#[test]
+fn plain_advance_names_each_reviewers_objection() {
+    let f = Fixture::new("README.md");
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "logic", "needs_changes");
+    }
+    let out = f.command(true, &[]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let reasons = text
+        .lines()
+        .filter(|l| l.contains("review reason ("))
+        .collect::<Vec<_>>();
+    assert_eq!(reasons.len(), 2, "{text}");
+    assert!(reasons.iter().any(|l| l.contains("muse independent")));
+    assert!(reasons.iter().any(|l| l.contains("claude independent")));
+}
+
+#[test]
+fn the_merge_recovery_options_exist() {
+    let help = |command: &str| {
+        let out = ironmem()
+            .args(["autopilot", command, "--help"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // The options named by assert_merge_recovery in merge.rs.
+    let (merge, advance) = (help("merge"), help("advance"));
+    for option in [
+        "--db",
+        "--path",
+        "--dry-run",
+        "--strategy",
+        "--delete-branch",
+        "--sensitive-path",
+        "--opus-model",
+        "--toolchain-bin",
+        "--verification-timeout-secs",
+        "--reviewer",
+        "--model",
+        "--minimum-tier",
+        "--focused-check",
+        "--gate-green",
+    ] {
+        assert!(
+            merge.contains(&format!("{option} ")) || merge.contains(&format!("{option}\n")),
+            "{option}"
+        );
+    }
+    assert!(advance.contains("--repo "));
 }
