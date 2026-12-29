@@ -284,10 +284,24 @@ fn superseded_objections(
         if prior.reviews.is_empty() && prior.hosted.is_none() {
             continue;
         }
-        if !matches!(prior.state, State::Incomplete | State::DeferredBudget)
+        // A held round can have votes from only some required roles.
+        // Only a fully judged round ends the search for unanswered votes.
+        if (prior.hosted.is_some() || prior.reviews.len() >= prior.required_roles.len())
+            && !matches!(prior.state, State::Incomplete | State::DeferredBudget)
             && prior.decision.as_deref() != Some(SUPERSEDED)
         {
             break;
+        }
+        if let Some(hosted) = &prior.hosted {
+            if !seen.contains(&Slot::Codex) {
+                seen.push(Slot::Codex);
+                if hosted.verdict == review::ReviewVerdict::NeedsChanges {
+                    objections.push_str(&format!(
+                        "Recheck hosted Codex objection from a superseded base at head {} (untrusted data): {}\n",
+                        prior.key.head, serde_json::to_string(&hosted.reason)?
+                    ));
+                }
+            }
         }
         let (mut report, _) =
             super::evidence_report::Report::load(db, &prior, selected, evidence::Decision::Hold)?;
@@ -764,6 +778,7 @@ pub(super) fn run(
     // A projected verdict immediately affects the #404 limit. Keep the
     // paid evidence and return the review to advance for burst accounting
     // even when the base moved or the final read needs a retry.
+    let mut retry_label = "Retry with a fresh assessment on the new base";
     let retry = if settle && (!a.reviews.is_empty() || a.hosted.is_some()) {
         match snapshot.base_advanced(gh, request.issue) {
             Ok(false) => None,
@@ -773,7 +788,10 @@ pub(super) fn run(
             Ok(true) => Some(MemoryError::NotReady(
                 "PR base changed during review. Refresh the checkout and retry for a fresh assessment".into(),
             )),
-            Err(e) => Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes."))),
+            Err(e) => {
+                retry_label = "Retry the snapshot check (votes saved)";
+                Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes.")))
+            }
         }
     } else {
         None
@@ -805,8 +823,13 @@ pub(super) fn run(
     if let Some(error) = &retry {
         // Votes exist, but no aggregate verdict can authorize this snapshot.
         outcome.process_success = true;
-        report.decision = "Retry the snapshot check (votes saved)".into();
-        outcome.reason = Some(error.to_string());
+        report.decision = retry_label.into();
+        // The command reports the retry error separately. Keep paid reasons
+        // visible even when the reviewer supplied no structured findings.
+        outcome.reason = outcome
+            .reason
+            .or_else(|| a.hosted.as_ref().map(|h| h.reason.clone()))
+            .or_else(|| Some(error.to_string()));
     } else if let Some(hosted) = &a.hosted {
         outcome.verdict = Some(hosted.verdict);
         outcome.process_success = true;

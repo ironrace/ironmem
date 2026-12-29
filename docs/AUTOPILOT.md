@@ -1445,8 +1445,9 @@ stops arming fixes and holds the PR for a person instead.
   local review receives the latest superseded votes’ objections as context
   only when the head, requirements, branch and policy still match. A retry
   after a transient read failure reuses saved votes on the same snapshot.
-  Standalone `review --json` emits the report and exits nonzero when the
-  final base check requires a retry. Hosted
+  Standalone `review` prints the report and exits nonzero when the final
+  base check requires a retry, including with `--json`.
+  `advance` records the retry in `problems` and can exit successfully. Hosted
   Codex feedback is keyed to the head and may be reused. Fetch the new base
   before retrying. Each new snapshot can incur new charges under the existing
   daily and per-pass limits, even at the same head. The remediation round

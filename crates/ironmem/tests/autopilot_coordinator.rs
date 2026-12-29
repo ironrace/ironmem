@@ -1705,6 +1705,10 @@ fn enforce_revalidates_before_arming_after_review() {
             assert!(result["problems"]
                 .to_string()
                 .contains("Cannot recheck the PR base"));
+            assert!(result["advanced"][0]["review"]["evidence"]["decision"]
+                .as_str()
+                .unwrap()
+                .contains("votes saved"));
             assert_eq!(f.latest().state, assessment::State::Incomplete);
             assert!(
                 review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
@@ -2050,6 +2054,10 @@ fn standalone_base_retry_keeps_the_vote_without_projecting_it() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed during review"));
     let pending: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(pending["evidence"]["decision"]
+        .as_str()
+        .unwrap()
+        .contains("fresh assessment"));
     assert_eq!(
         pending["evidence"]["reviewers"][0]["reason"],
         "muse independent"
@@ -2249,4 +2257,41 @@ fn a_partial_pass_does_not_erase_another_roles_objection() {
     let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
     assert!(prompt.contains("claude independent"));
     assert!(!prompt.contains("muse independent"));
+}
+
+#[test]
+fn exhausted_partial_round_keeps_only_the_unanswered_objection() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "needs_changes");
+    f.reviewer("claude", "logic", "needs_changes");
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    assert_eq!(f.latest().reviews.len(), 2);
+    f.reviewer("muse", "logic", "pass");
+    fs::remove_file(f.bin.join("claude")).unwrap();
+    for _ in 0..3 {
+        f.run(false, &[]);
+    }
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.latest().reviews.len(), 1);
+    assert_eq!(f.latest().required_roles.len(), 2);
+    f.reviewer("muse", "documentation", "pass");
+    move_base_during_review(&f);
+    fs::copy(f.bin.join("new_snapshot"), f.bin.join("snapshot")).unwrap();
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    assert!(prompt.contains("claude independent"));
+    assert!(!prompt.contains("muse independent"));
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        output.contains("claude independent") && output.contains("muse independent"),
+        "{output}"
+    );
 }
