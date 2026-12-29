@@ -644,6 +644,10 @@ pub(super) fn execute_live(
             && hold.is_some()
             && evidence::has_unverified_finding(db, &a, settings.selected())?
         {
+            // This pass resolved the snapshot under these same settings.
+            if let Some(report) = &mut report {
+                report.replaced = replaced;
+            }
             return Ok((report, hold));
         }
         // Never remove a ready label because GitHub or the local source

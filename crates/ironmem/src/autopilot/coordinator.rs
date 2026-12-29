@@ -242,7 +242,8 @@ fn context(
         }
         Err(why) => (ReviewRound::Whole { why }, String::new()),
     };
-    let objections = superseded_objections(db, key, selected)?;
+    let whole_pr = matches!(round, ReviewRound::Whole { .. });
+    let objections = superseded_objections(db, key, selected, whole_pr)?;
     let references = snapshot.references(&full).map_err(incomplete)?;
     Ok((
         round,
@@ -265,10 +266,12 @@ fn rounds_since_judged(
     while number > 0 {
         let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
             .ok_or_else(|| missing_round(number))?;
-        if !prior.key.only_commits_changed(key) {
-            break;
-        }
         number -= 1;
+        // Skip it, so that changing the requirements and changing them back
+        // does not drop the rounds before.
+        if !prior.key.only_commits_changed(key) {
+            continue;
+        }
         if prior.reviews.is_empty() && prior.hosted.is_none() {
             continue;
         }
@@ -292,6 +295,7 @@ fn superseded_objections(
     db: &Database,
     key: &SnapshotKey,
     selected: Slot,
+    whole_pr: bool,
 ) -> Result<String, MemoryError> {
     let Some(latest) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
         return Ok(String::new());
@@ -310,9 +314,9 @@ fn superseded_objections(
     let mut seen = Vec::new();
     let mut objections = String::new();
     let (mut rounds, judged) = rounds_since_judged(db, key, number)?;
-    // Later-round context covers a judged round only once the head moves. At
-    // the same head, a new base would otherwise lose its objections.
-    rounds.extend(judged.filter(|a| a.key.head == key.head));
+    // Later-round context quotes a judged round itself. Without it (the head
+    // is unchanged or was rebased), that round's objections would be lost.
+    rounds.extend(judged.filter(|_| whole_pr));
     for prior in rounds {
         if let Some(hosted) = &prior.hosted {
             if !seen.contains(&Slot::Codex) {
@@ -563,14 +567,17 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
 }
 
 /// An interrupted round can have found more risk than round `number` has.
-/// Keep its tier until a round is fully judged.
+/// Keep the tier that risk asks for until a round is fully judged. A judged
+/// round's risk still applies at its own head, where only the base moved.
 fn carry_risk(
     db: &Database,
     key: &SnapshotKey,
     number: u64,
     selection: &mut Selection,
 ) -> Result<(), MemoryError> {
-    for prior in rounds_since_judged(db, key, number - 1)?.0 {
+    let (mut rounds, judged) = rounds_since_judged(db, key, number - 1)?;
+    rounds.extend(judged.filter(|a| a.key.head == key.head));
+    for prior in rounds {
         for vote in assessment::review_results(db, &prior.key, prior.round)? {
             let risk = vote.result.judgment.risk_class;
             if reviewer_risk_floor(risk) > selection.tier() {
@@ -723,7 +730,7 @@ fn run_round(
     let mut dispatched = false;
     let mut drawer = None;
     let mut settle = true;
-    let mut unverified = None;
+    let mut interrupted = None;
     if matches!(a.state, State::Complete | State::Held) {
         settle = false;
     }
@@ -740,7 +747,7 @@ fn run_round(
             .collect::<Vec<_>>();
         if pending.is_empty() {
             // The votes are saved and may be paid for, so still report them.
-            unverified = verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)
+            interrupted = verify(db, &request.issue.repo, snapshot, &a, settings, &reviews)
                 .err()
                 .map(without_record_contents);
             break;
@@ -813,9 +820,10 @@ fn run_round(
         } else {
             let out = match dispatch(db, snapshot, &a, &pending, &prompt, limits, settings) {
                 Ok(out) => out,
-                // An earlier reviewer this round may be paid for. Report it.
-                Err(error) if !reviews.is_empty() => {
-                    unverified = Some(without_record_contents(error));
+                // A vote saved this round may be paid for, even one saved by
+                // this same call. Report it.
+                Err(error) if !assessment::review_results(db, key, a.round)?.is_empty() => {
+                    interrupted = Some(without_record_contents(error));
                     break;
                 }
                 Err(error) => return Err(error),
@@ -881,9 +889,9 @@ fn run_round(
     let mut retry_label = "Retry with a fresh assessment on the new base";
     // A finding nobody could verify needs a human whether or not the base
     // moved. A retry could lose it to a clean second vote, so settle the hold.
-    let mut retry = if unverified.is_some() {
-        retry_label = "Retry to finish checking the saved votes";
-        unverified
+    let mut retry = if interrupted.is_some() {
+        retry_label = "Retry to finish the round with the saved votes";
+        interrupted
     } else if settle
         && (!a.reviews.is_empty() || a.hosted.is_some())
         && !evidence::has_unverified_finding(db, &a, settings.selected())?

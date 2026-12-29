@@ -457,6 +457,7 @@ impl Advanced {
     /// Whether this pass has done something a later error must not hide.
     fn did_something(&self) -> bool {
         self.review.is_some()
+            || self.merge.is_some()
             || self
                 .follow_up_retries
                 .iter()
@@ -886,7 +887,8 @@ pub fn advance_pass(
     reviewer: &mut dyn ReviewRunner,
     config: &AdvanceConfig,
 ) -> Result<AdvanceReport, MemoryError> {
-    let mut report = advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)?;
+    let mut report = advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)
+        .map_err(super::coordinator::without_record_contents)?;
     if report.merge_enabled {
         for target in &config.targets {
             if let Err(error) = clear_closed_ready(
@@ -898,7 +900,7 @@ pub fn advance_pass(
             ) {
                 report.problems.push(AdvanceProblem {
                     what: format!("list closed ready issues for {}", target.repo),
-                    detail: error.to_string(),
+                    detail: super::coordinator::without_record_contents(error).to_string(),
                 });
             }
         }
@@ -928,7 +930,7 @@ fn clear_closed_ready(
             Ok(false) => {}
             Err(error) => report.problems.push(AdvanceProblem {
                 what: format!("clear agent:ready on {}", issue.canonical()),
-                detail: error.to_string(),
+                detail: super::coordinator::without_record_contents(error).to_string(),
             }),
         }
     }
@@ -1820,37 +1822,44 @@ fn carry_forward(
     };
 
     // The PR can also close, merge or change between arming and the guard.
-    if execution.outcome.landed()
+    let not_open = execution.outcome.landed()
+        || matches!(
+            execution.outcome.hold(),
+            Some(merge::MergeHold::PrNotOpen { .. })
+        );
+    if not_open
         || matches!(
             execution.outcome.hold(),
             Some(
-                merge::MergeHold::PrNotOpen { .. }
-                    | merge::MergeHold::ReviewIsStale { .. }
+                merge::MergeHold::ReviewIsStale { .. }
                     | merge::MergeHold::BaseBranchMismatch { .. }
                     | merge::MergeHold::MissingEvidence
             )
         )
     {
-        let withdrawn = matches!(advanced.remediation, Some(ArmOutcome::Armed { .. }));
         // Keep the guard's answer in the report even if this write fails.
         advanced.merge = Some(execution.clone());
         withdraw_new_fix(db, advanced)?;
         // Nobody should fix a PR that is no longer open, whichever pass
         // armed the fix.
-        if (execution.outcome.landed()
-            || matches!(
-                execution.outcome.hold(),
-                Some(merge::MergeHold::PrNotOpen { .. })
-            ))
-            && matches!(advanced.remediation, Some(ArmOutcome::AlreadyArmed { .. }))
+        if not_open
+            && !config.dry_run
+            && remediate::get_remediation(db, &candidate.issue)?
+                .is_some_and(|fix| fix.pr_number == pr_number)
         {
             remediate::clear_remediation(db, &candidate.issue)?;
             advanced.remediation = None;
         }
-        // Only that fix made this a rehearsal. The PR has landed, so finish
-        // the bookkeeping for it. There is nothing left to merge.
+        // Only the fix made this a rehearsal. If the commit that landed is
+        // the one this pass read, finish the bookkeeping for it. The green
+        // gate and the worktree say nothing about any other commit.
+        let landed_head = match &execution.outcome {
+            merge::MergeOutcome::AlreadyMerged { head_sha } => Some(head_sha),
+            _ => None,
+        };
         if let (true, true, Some(settings)) = (
-            withdrawn && execution.outcome.landed(),
+            remediation_in_force
+                && landed_head.is_some_and(|sha| sha.eq_ignore_ascii_case(head_sha)),
             config.merge && !config.dry_run,
             reviewer.settings(),
         ) {

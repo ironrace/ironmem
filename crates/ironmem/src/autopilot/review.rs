@@ -2556,6 +2556,20 @@ impl PrReview {
                     one_line(&r.reason, MAX_ADVANCE_LINE_ERROR_CHARS)
                 ));
             }
+            // An objection does not explain why another reviewer is missing.
+            if let Some(a) = self
+                .assessment
+                .as_ref()
+                .filter(|a| self.refusal.is_none() && !a.missing_or_skipped.is_empty())
+            {
+                lines.push(format!(
+                    "review incomplete: {}",
+                    one_line(
+                        &a.missing_or_skipped.join("; "),
+                        MAX_ADVANCE_LINE_ERROR_CHARS
+                    )
+                ));
+            }
         } else if self.refusal.is_none()
             && ((self.outcome.verdict == Some(ReviewVerdict::NeedsChanges)
                 && self.evidence.as_ref().is_none_or(|e| e.hosted.is_some()))
