@@ -2295,3 +2295,67 @@ fn exhausted_partial_round_keeps_only_the_unanswered_objection() {
         "{output}"
     );
 }
+
+#[test]
+fn plain_advance_reports_the_objection_on_base_retry() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    move_base_during_review(&f);
+    let out = f
+        .command(true, &["--merge", "--remediate"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(text.contains("muse independent"), "{text}");
+}
+
+#[test]
+fn returning_to_an_earlier_base_preserves_the_unanswered_vote() {
+    let f = Fixture::new("README.md");
+    let original = fs::read(f.bin.join("snapshot")).unwrap();
+    f.reviewer("muse", "documentation", "needs_changes");
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    fs::remove_file(f.bin.join("muse")).unwrap();
+    f.run(false, &[]);
+    assert!(f.latest().reviews.is_empty());
+    fs::write(f.bin.join("snapshot"), original).unwrap();
+    f.reviewer("muse", "documentation", "pass");
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    assert!(fs::read_to_string(f.bin.join("retry.prompt"))
+        .unwrap()
+        .contains("muse independent"));
+}
+
+#[test]
+fn reused_votes_are_reported_when_the_remediation_recheck_fails() {
+    let f = Fixture::new("README.md");
+    let original = fs::read(f.bin.join("snapshot")).unwrap();
+    f.reviewer("muse", "documentation", "needs_changes");
+    move_base_during_review(&f);
+    let args = ["--merge", "--remediate", "--json"];
+    let first = f.command(true, &args).output().unwrap();
+    assert!(String::from_utf8_lossy(&first.stdout).contains("PR base changed"));
+    fs::write(f.bin.join("snapshot"), original).unwrap();
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap().replace(
+        r#""pr view") cat"#,
+        r#""pr view") echo "recheck failed" >&2; exit 1; cat"#,
+    );
+    executable(&path, &gh);
+    let out = f.command(true, &args).output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        !result["problems"].as_array().unwrap().is_empty(),
+        "{result}"
+    );
+    assert_eq!(f.log(), "muse\n");
+    let step = &result["advanced"][0];
+    assert_eq!(step["review"]["dispatched"], false, "{result}");
+    assert_eq!(step["review"]["outcome"]["verdict"], "needs_changes");
+    assert!(step["remediation"].is_null() && step["merge"].is_null());
+}

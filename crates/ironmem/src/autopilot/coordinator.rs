@@ -277,7 +277,9 @@ fn superseded_objections(
     while number > 0 {
         let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
             .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?;
-        if !prior.key.only_base_changed(key) {
+        // After a base reset an older, distinct round can have the same
+        // key. Its vote is context only, never evidence for this round.
+        if prior.key != *key && !prior.key.only_base_changed(key) {
             break;
         }
         number -= 1;

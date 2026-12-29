@@ -1576,10 +1576,10 @@ fn advance_issue_with(
         }
     }
 
-    // A failed live read must stop the action without dropping a paid
-    // review from the report or from the per-pass burst limit.
+    // A failed recheck or merge stops the action. Keep this pass's
+    // review in the report and burst count even if it settled saved votes.
     let mut interrupted = |error: MemoryError, remediation| {
-        if !review.as_ref().is_some_and(PrReview::dispatched) {
+        if review.is_none() {
             return Err(error);
         }
         problems.push(AdvanceProblem {

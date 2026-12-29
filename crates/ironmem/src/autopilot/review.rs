@@ -2527,10 +2527,10 @@ impl PrReview {
         }];
         if self.refusal.is_none()
             && ((self.round.is_none() && self.outcome.risk_class.is_none())
-                || self
-                    .assessment
-                    .as_ref()
-                    .is_some_and(|a| !a.missing_or_skipped.is_empty()))
+                || self.assessment.as_ref().is_some_and(|a| {
+                    !a.missing_or_skipped.is_empty()
+                        || (self.outcome.verdict.is_none() && self.outcome.process_success)
+                }))
         {
             if let Some(reason) = &self.outcome.reason {
                 lines.push(format!(

@@ -1442,7 +1442,7 @@ stops arming fixes and holds the PR for a person instead.
   terminal reconciliation in `advance`.
 - **Base-only retry.** Autopilot stores the paid evidence and reports the
   votes without counting a stale verdict or posting its follow-up. The next
-  local review receives the latest superseded votes’ objections as context
+  local review receives each reviewer’s latest unanswered objection as context
   only when the head, requirements, branch and policy still match. A retry
   after a transient read failure reuses saved votes on the same snapshot.
   Standalone `review` prints the report and exits nonzero when the final
