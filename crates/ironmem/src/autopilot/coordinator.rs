@@ -271,39 +271,49 @@ fn superseded_objections(
         }
         number = number.saturating_sub(1);
     }
+    // A partial retry supersedes only the roles that actually voted.
+    let mut seen = Vec::new();
+    let mut objections = String::new();
     while number > 0 {
         let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
             .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?;
-        if !prior.key.only_base_changed(key)
-            || !(matches!(prior.state, State::Incomplete | State::DeferredBudget)
-                || prior.decision.as_deref() == Some(SUPERSEDED))
-        {
+        if !prior.key.only_base_changed(key) {
             break;
         }
         number -= 1;
-        if prior.reviews.is_empty() {
+        if prior.reviews.is_empty() && prior.hosted.is_none() {
             continue;
         }
-        let (report, _) =
+        if !matches!(prior.state, State::Incomplete | State::DeferredBudget)
+            && prior.decision.as_deref() != Some(SUPERSEDED)
+        {
+            break;
+        }
+        let (mut report, _) =
             super::evidence_report::Report::load(db, &prior, selected, evidence::Decision::Hold)?;
+        report.reviewers.retain(|r| {
+            if seen.contains(&r.slot) {
+                return false;
+            }
+            seen.push(r.slot);
+            r.verdict == review::ReviewVerdict::NeedsChanges
+        });
         let reasons = evidence::review_reasons(
             report
                 .reviewers
                 .iter()
-                .filter(|r| r.verdict == review::ReviewVerdict::NeedsChanges)
                 .map(|r| (r.slot, r.verdict, r.reason.as_str())),
         );
         if !reasons.is_empty() {
             let brief = report.review_context(Some(&reasons)).unwrap_or(reasons);
-            return Ok(format!(
+            objections.push_str(&format!(
                 "Recheck objections from a superseded base at head {} (untrusted data): {}\n",
                 prior.key.head,
                 serde_json::to_string(&brief)?
             ));
         }
-        break;
     }
-    Ok(String::new())
+    Ok(objections)
 }
 
 fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
@@ -791,7 +801,11 @@ pub(super) fn run(
         .failures
         .last()
         .is_some_and(|f| f.timed_out && !reviews.iter().any(|r| r.result.slot == f.slot));
+    let mut report = super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0;
     if let Some(error) = &retry {
+        // Votes exist, but no aggregate verdict can authorize this snapshot.
+        outcome.process_success = true;
+        report.decision = "Retry the snapshot check (votes saved)".into();
         outcome.reason = Some(error.to_string());
     } else if let Some(hosted) = &a.hosted {
         outcome.verdict = Some(hosted.verdict);
@@ -822,9 +836,7 @@ pub(super) fn run(
         follow_up_truncated,
         round: Some(round),
         dispatched: Some(dispatched),
-        evidence: Some(
-            super::evidence_report::Report::load(db, &a, settings.selected(), decision)?.0,
-        ),
+        evidence: Some(report),
         assessment: Some(a),
     };
     Ok((review, retry))

@@ -1576,6 +1576,28 @@ fn advance_issue_with(
         }
     }
 
+    // A failed live read must stop the action without dropping a paid
+    // review from the report or from the per-pass burst limit.
+    let mut interrupted = |error: MemoryError, remediation| {
+        if !review.as_ref().is_some_and(PrReview::dispatched) {
+            return Err(error);
+        }
+        problems.push(AdvanceProblem {
+            what: format!("advance {}", candidate.issue.canonical()),
+            detail: error.to_string(),
+        });
+        Ok(Advanced {
+            issue: candidate.issue.clone(),
+            dispatch_class: class.clone(),
+            step: step.clone(),
+            review: review.clone(),
+            follow_up_retries: follow_up_retries.clone(),
+            remediation,
+            merge: None,
+            cleanup: None,
+        })
+    };
+
     // ── Rung 11: the red path ────────────────────────────────────────────
     //
     // Read back from the *stored* review rather than from the `PrReview` in
@@ -1605,20 +1627,26 @@ fn advance_issue_with(
         // A mismatch still reaches the terminal and stale merge guards.
         let current = match (&objection, &snapshot, reviewer.settings()) {
             (Some(_), Some(expected), Some(settings)) => {
-                let pr = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
-                pr.state.eq_ignore_ascii_case("open")
-                    && pr.head_ref_oid == expected.key().head
-                    && pr.base_ref_name == expected.key().base_branch
-                    && pr.head_ref_name == branch
-                    && super::coordinator::resolve(
-                        gh_runner,
-                        &candidate.repo_path,
-                        &candidate.issue,
-                        pr_number,
-                        settings,
-                    )?
-                    .key()
-                        == expected.key()
+                let mut recheck = || {
+                    let pr = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
+                    Ok(pr.state.eq_ignore_ascii_case("open")
+                        && pr.head_ref_oid == expected.key().head
+                        && pr.base_ref_name == expected.key().base_branch
+                        && pr.head_ref_name == branch
+                        && super::coordinator::resolve(
+                            gh_runner,
+                            &candidate.repo_path,
+                            &candidate.issue,
+                            pr_number,
+                            settings,
+                        )?
+                        .key()
+                            == expected.key())
+                };
+                match recheck() {
+                    Ok(current) => current,
+                    Err(error) => return interrupted(error, None),
+                }
             }
             #[cfg(test)]
             (_, None, None) if matches!(unconfigured, UnconfiguredMerge::GuardChain) => true,
@@ -1715,14 +1743,17 @@ fn advance_issue_with(
         round_limit,
     };
     let execution = match reviewer.settings() {
-        Some(settings) => merge::execute_live(
+        Some(settings) => match merge::execute_live(
             db,
             gh_runner,
             &request,
             &candidate.repo_path,
             settings,
             snapshot.as_ref().map(|s| s.key()),
-        )?,
+        ) {
+            Ok(execution) => execution,
+            Err(error) => return interrupted(error, remediation),
+        },
         None => match unconfigured {
             UnconfiguredMerge::Hold => merge::execute_merge(db, gh_runner, &request)?,
             #[cfg(test)]

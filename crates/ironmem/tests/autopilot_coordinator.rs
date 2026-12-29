@@ -1806,10 +1806,10 @@ fn enforce_deep_retires_closed_marker() {
 fn move_base_during_review(f: &Fixture) {
     git(&f.repo, &["commit", "--allow-empty", "-qm", "advance main"]);
     let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
-    let body = fs::read_to_string(f.bin.join("snapshot"))
-        .unwrap()
-        .replace(&f.base, &base);
-    fs::write(f.bin.join("new_snapshot"), body).unwrap();
+    let mut body: Value =
+        serde_json::from_str(&fs::read_to_string(f.bin.join("snapshot")).unwrap()).unwrap();
+    body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!(base);
+    fs::write(f.bin.join("new_snapshot"), body.to_string()).unwrap();
     let path = f.bin.join("muse");
     let mut reviewer = fs::read_to_string(&path).unwrap();
     reviewer.push_str("cat \"$dir/new_snapshot\" > \"$dir/snapshot\"\n");
@@ -1994,6 +1994,14 @@ fn moving_base_does_not_spend_a_fix_round_before_remediation() {
         result["advanced"][0]["review"]["evidence"]["reviewers"][0]["verdict"], "needs_changes",
         "{result}"
     );
+    assert_eq!(
+        result["advanced"][0]["review"]["decision"]["reason"],
+        "no_verdict"
+    );
+    assert!(result["advanced"][0]["review"]["evidence"]["decision"]
+        .as_str()
+        .unwrap()
+        .contains("Retry"));
     assert_eq!(f.latest().reviews.len(), 1);
     assert!(
         review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
@@ -2006,14 +2014,7 @@ fn moving_base_does_not_spend_a_fix_round_before_remediation() {
             .unwrap()
             .is_none()
     );
-    let path = f.bin.join("muse");
-    let script = fs::read_to_string(&path).unwrap().replace(
-        "echo muse",
-        r#"while [ "$#" -gt 0 ] && [ "$1" != --prompt-file ]; do shift; done
-cat "$2" > "$dir/retry.prompt"
-echo muse"#,
-    );
-    executable(&path, &script);
+    capture_muse_prompt(&f);
     let next = f.full(true, &args);
     let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
     assert!(
@@ -2153,9 +2154,99 @@ fn base_move_after_settlement_still_stops_the_live_merge() {
             .contains("Retry advance for a fresh assessment"),
         "{result}"
     );
+    assert_eq!(
+        result["advanced"][0]["review"]["dispatched"], true,
+        "{result}"
+    );
+    assert_eq!(
+        result["advanced"][0]["review"]["evidence"]["reviewers"][0]["verdict"],
+        "pass"
+    );
     assert_eq!(f.latest().state, assessment::State::Complete);
     assert!(!f.bin.join("blocked").exists());
     assert!(!fs::read_to_string(f.bin.join("gh.log"))
         .unwrap()
         .contains("pr merge"));
+}
+
+fn capture_muse_prompt(f: &Fixture) {
+    let path = f.bin.join("muse");
+    let script = fs::read_to_string(&path).unwrap().replace(
+        "echo muse",
+        r#"while [ "$#" -gt 0 ] && [ "$1" != --prompt-file ]; do shift; done
+cat "$2" > "$dir/retry.prompt"
+echo muse"#,
+    );
+    executable(&path, &script);
+}
+
+#[test]
+fn base_retry_preserves_structured_objections_across_a_voteless_round() {
+    for exhausted in [false, true] {
+        let f = Fixture::new("README.md");
+        let finding = json!({"category":"correctness", "location":"README.md:7",
+            "expected":"original expectation", "observed":"observed regression",
+            "reproduction_steps":["run example"], "proposed_checks":[]});
+        let reply = json!({"verdict":"needs_changes","risk_class":"documentation","reason":"check the example","findings":[finding]});
+        let event = json!({"payload":{"kind":"run_terminal","terminal":"completed","text":reply.to_string()}});
+        let path = f.bin.join("muse");
+        executable(
+            &path,
+            &format!("#!/bin/sh\ndir=$(dirname \"$0\")\necho '{event}'\n"),
+        );
+        move_base_during_review(&f);
+        let out = f.command(false, &[]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+        fs::remove_file(&path).unwrap();
+        for _ in 0..if exhausted { 3 } else { 1 } {
+            f.run(false, &[]);
+        }
+        assert!(f.latest().reviews.is_empty());
+        assert_eq!(
+            f.latest().state,
+            if exhausted {
+                assessment::State::Held
+            } else {
+                assessment::State::Incomplete
+            }
+        );
+        f.reviewer("muse", "documentation", "pass");
+        move_base_during_review(&f);
+        fs::copy(f.bin.join("new_snapshot"), f.bin.join("snapshot")).unwrap();
+        capture_muse_prompt(&f);
+        f.run(false, &[]);
+        let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+        for item in [
+            "check the example",
+            "README.md:7",
+            "original expectation",
+            "observed regression",
+        ] {
+            assert!(
+                prompt.contains(item),
+                "exhausted={exhausted} missing {item}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_partial_pass_does_not_erase_another_roles_objection() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "pass");
+    f.reviewer("claude", "logic", "needs_changes");
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    assert_eq!(f.latest().reviews.len(), 2);
+    f.reviewer("muse", "documentation", "pass");
+    move_base_during_review(&f);
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed"));
+    assert_eq!(f.latest().reviews.len(), 1);
+    capture_muse_prompt(&f);
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("retry.prompt")).unwrap();
+    assert!(prompt.contains("claude independent"));
+    assert!(!prompt.contains("muse independent"));
 }
