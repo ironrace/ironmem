@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Autopilot selects Standard, Thorough or Deep review from the full PR and issue requirements. Review and advance share independent reviewer sessions, focused checks and durable evidence. Standalone merge rechecks the same policy and live PR. Legacy verdicts alone cannot authorize a merge. Deep requires a human merge on GitHub. See [configuration and recovery](docs/AUTOPILOT.md#review-policy-and-evidence) (#455, #463).
-  - An open PR whose base moves under an unchanged head needs a fresh review. Autopilot retains the evidence and skips the stale verdict when counting remediation rounds.
+  - If only the base tip moves during review of an open PR, retry with the new base available locally. Standalone `review --json` prints the report and exits nonzero on this retry. Autopilot retains the evidence and skips the stale verdict when counting remediation rounds.
   - **Upgrading existing PRs.** Refresh the base and head in your trusted checkout, then run `autopilot review` again for PRs with only legacy verdicts. For ready issues with an approved gate and a successful attempt, `advance` can review again. Budget for new reviews. Thorough and Deep require Claude Opus, `ANTHROPIC_API_KEY` and focused checks. Deep also requires a human merge on GitHub.
   - For standalone `autopilot merge`, repeat the original checkout, database, reviewer and evidence settings. Rehearse with `--dry-run` first. See the [upgrade steps](docs/AUTOPILOT.md#upgrading-an-existing-review).
 

@@ -1312,8 +1312,9 @@ that only touches docs cannot reclassify a logic PR as `documentation`. The
 merge decision, the attempt cap and the reviewer's read-only argv are the
 same in every round.
 
-The review falls back to the first-round prompt, byte for byte, when any of
-these holds:
+The review falls back to the whole PR in the cases below. A base-only
+retry can also include objections from a superseded assessment as quoted
+context, even when there are no new commits.
 
 - no earlier review of the PR judged it;
 - the head under review could not be resolved;
@@ -1340,8 +1341,8 @@ fallback other than "no earlier judged review" is also logged.
 
 `follow_up` is part of the verdict schema in every round: Codex's strict
 schema requires it, typed string or `null`; a Muse reply may omit it. Only
-the later-round prompt asks for it, because the first-round prompt is
-unchanged, but it is accepted and posted from any round. An empty or blank
+the later-round prompt asks for it, but it is accepted and posted from any
+judged round. An empty or blank
 `follow_up` is read as none. A `follow_up` of any other type makes the reply
 no verdict. When a judged review's `follow_up` is non-empty, `advance` posts
 it as a PR comment, scrubbed and cut to 4,000 characters, and opens no issue.
@@ -1441,7 +1442,11 @@ stops arming fixes and holds the PR for a person instead.
   terminal reconciliation in `advance`.
 - **Base-only retry.** Autopilot stores the paid evidence and reports the
   votes without counting a stale verdict or posting its follow-up. The next
-  local review receives the preceding round’s objections as context. Hosted
+  local review receives the latest superseded votes’ objections as context
+  only when the head, requirements, branch and policy still match. A retry
+  after a transient read failure reuses saved votes on the same snapshot.
+  Standalone `review --json` emits the report and exits nonzero when the
+  final base check requires a retry. Hosted
   Codex feedback is keyed to the head and may be reused. Fetch the new base
   before retrying. Each new snapshot can incur new charges under the existing
   daily and per-pass limits, even at the same head. The remediation round

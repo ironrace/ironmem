@@ -2557,7 +2557,7 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 settings.model = model;
                 settings.validate()?;
                 let mut gh = CliGh::resolve(std::path::PathBuf::from(&path))?;
-                let review = ironmem::autopilot::coordinator::standalone(
+                let (review, retry) = ironmem::autopilot::coordinator::standalone_with_retry(
                     &database,
                     &mut gh,
                     &settings,
@@ -2588,6 +2588,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     println!("{}", serde_json::to_string_pretty(&review)?);
                 } else {
                     print!("{}", review.text_report());
+                }
+                if let Some(error) = retry {
+                    if json {
+                        if let Some(report) = &review.evidence {
+                            eprintln!("{}", report.text());
+                        }
+                    }
+                    return Err(error);
                 }
                 Ok(())
             }

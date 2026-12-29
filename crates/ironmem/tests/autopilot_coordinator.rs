@@ -755,9 +755,7 @@ fn long_single_line_objection_survives_for_isolated_later_reviewer() {
     );
 }
 
-#[test]
-fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
-    let f = Fixture::new("README.md");
+fn install_hosted_findings(f: &Fixture) -> String {
     let head = worktree::resolve_commit(
         &worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)),
         "HEAD",
@@ -796,6 +794,13 @@ esac
         &f.bin.join("gh"),
         &gh.replace("case \"$1 $2\"", &format!("{stub}case \"$1 $2\"")),
     );
+    head
+}
+
+#[test]
+fn hosted_findings_survive_settlement_and_cache_without_authorizing_merge() {
+    let f = Fixture::new("README.md");
+    let head = install_hosted_findings(&f);
     for _ in 0..2 {
         let r = f.run(false, &["--reviewer", "codex-github", "--gate-green"]);
         assert_eq!(r["outcome"]["verdict"], "needs_changes", "{r}");
@@ -1629,6 +1634,7 @@ fn enforce_revalidates_before_arming_after_review() {
         "closed",
         "merged_moved",
         "closed_moved",
+        "merged_deleted",
         "requirements",
         "unreadable",
     ] {
@@ -1647,6 +1653,7 @@ fn enforce_revalidates_before_arming_after_review() {
                 .unwrap(),
                 &"a".repeat(40),
             ),
+            "merged_deleted" => view.replace("OPEN", "MERGED"),
             "merged" | "closed" | "merged_moved" | "closed_moved" => {
                 view.replace("OPEN", &change.trim_end_matches("_moved").to_uppercase())
             }
@@ -1656,6 +1663,13 @@ fn enforce_revalidates_before_arming_after_review() {
         fs::write(
             f.bin.join("changed_snapshot"),
             match change {
+                "merged_deleted" => {
+                    let mut response: Value = serde_json::from_str(&body).unwrap();
+                    let pr = &mut response["data"]["repository"]["pullRequest"];
+                    pr["state"] = json!("MERGED");
+                    pr["baseRef"] = Value::Null;
+                    response.to_string()
+                }
                 "merged_moved" | "closed_moved" => body
                     .replace("OPEN", &change.trim_end_matches("_moved").to_uppercase())
                     .replace(&f.base, &"b".repeat(40)),
@@ -1688,6 +1702,15 @@ fn enforce_revalidates_before_arming_after_review() {
         if change == "unreadable" {
             assert!(!result["problems"].as_array().unwrap().is_empty());
             assert!(!f.bin.join("blocked").exists());
+            assert!(result["problems"]
+                .to_string()
+                .contains("Cannot recheck the PR base"));
+            assert_eq!(f.latest().state, assessment::State::Incomplete);
+            assert!(
+                review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+                    .unwrap()
+                    .is_empty()
+            );
             assert!(result["advanced"][0]["merge"].is_null());
             assert_eq!(f.latest().reviews.len(), 1);
             fs::write(f.bin.join("snapshot"), body).unwrap();
@@ -1702,7 +1725,7 @@ fn enforce_revalidates_before_arming_after_review() {
             assert_eq!(result["problems"], json!([]));
             assert_eq!(
                 result["advanced"][0]["merge"]["outcome"],
-                if matches!(change, "merged" | "merged_moved") {
+                if matches!(change, "merged" | "merged_moved" | "merged_deleted") {
                     "already_merged"
                 } else {
                     "held"
@@ -2017,7 +2040,7 @@ echo muse"#,
 fn standalone_base_retry_keeps_the_vote_without_projecting_it() {
     let f = Fixture::new("README.md");
     move_base_during_review(&f);
-    let out = f.command(false, &[]).output().unwrap();
+    let out = f.command(false, &["--json"]).output().unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -2025,6 +2048,11 @@ fn standalone_base_retry_keeps_the_vote_without_projecting_it() {
         "{stderr}"
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("PR base changed during review"));
+    let pending: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        pending["evidence"]["reviewers"][0]["reason"],
+        "muse independent"
+    );
     assert_eq!(f.latest().reviews.len(), 1);
     let issue = IssueRef::new(REPO, 17);
     assert!(review::reviews_for_issue(&f.database(), &issue)
@@ -2039,4 +2067,95 @@ fn standalone_base_retry_keeps_the_vote_without_projecting_it() {
             .len(),
         1
     );
+}
+
+#[test]
+fn deferred_objection_survives_base_refresh_and_resume() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "needs_changes");
+    let low = ["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"];
+    f.run(false, &low);
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    assert_eq!(f.latest().reviews.len(), 1);
+    git(&f.repo, &["commit", "--allow-empty", "-qm", "new base"]);
+    let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
+    let path = f.bin.join("snapshot");
+    fs::write(
+        &path,
+        fs::read_to_string(&path).unwrap().replace(&f.base, &base),
+    )
+    .unwrap();
+    f.reviewer("muse", "logic", "pass");
+    f.run(false, &low);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    assert_eq!(f.latest().reviews.len(), 1);
+    f.run(false, &[]);
+    assert_eq!(
+        f.log(),
+        "muse\nmuse\nclaude\n",
+        "{:?}",
+        f.latest().missing_or_skipped
+    );
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(
+        prompt.contains("superseded base") && prompt.contains("muse independent"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn hosted_review_flags_head_based_reuse_when_the_base_advances() {
+    let f = Fixture::new("README.md");
+    install_hosted_findings(&f);
+    move_base_during_review(&f);
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap().replace(
+        "echo gh >>",
+        r#"cat "$FIX/new_snapshot" > "$FIX/snapshot"; echo gh >>"#,
+    );
+    executable(&path, &gh);
+    let out = f
+        .command(false, &["--reviewer", "codex-github", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Hosted feedback is keyed to the head"),
+        "{stderr}"
+    );
+    assert!(f.latest().hosted.is_some());
+    assert!(
+        review::reviews_for_issue(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn base_move_after_settlement_still_stops_the_live_merge() {
+    let f = Fixture::new("README.md");
+    move_base_during_review(&f);
+    f.reviewer("muse", "documentation", "pass");
+    let path = f.bin.join("gh");
+    let gh = fs::read_to_string(&path).unwrap().replace(
+        r#""pr view") cat"#,
+        r#""pr view") cat "$FIX/new_snapshot" > "$FIX/snapshot"; cat"#,
+    );
+    executable(&path, &gh);
+    let out = f.command(true, &["--merge", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        result["problems"]
+            .to_string()
+            .contains("Retry advance for a fresh assessment"),
+        "{result}"
+    );
+    assert_eq!(f.latest().state, assessment::State::Complete);
+    assert!(!f.bin.join("blocked").exists());
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr merge"));
 }

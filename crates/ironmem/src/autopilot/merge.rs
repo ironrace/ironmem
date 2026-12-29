@@ -1822,7 +1822,7 @@ fn hold_comment(
     let resume_merge = || {
         format!(
             "After approval, repeat `ironmem autopilot merge {} {} --pr {} <original options>`. \
-Use the same `--db` and checkout (`--path` uses the path from `advance --repo`). Repeat the original \
+Use the same `--db` and checkout (`--path` from `review` or the checkout mapped by `advance --repo`). Repeat the original \
 `--reviewer`, `--model`, `--opus-model`, `--minimum-tier`, \
 `--sensitive-path`, `--focused-check`, `--toolchain-bin` and `--verification-timeout-secs` \
 settings. Preserve the order of repeated options and confirm `--strategy` and `--delete-branch` before merging. Add `--gate-green` only \

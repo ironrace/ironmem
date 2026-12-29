@@ -72,9 +72,24 @@ pub enum Incomplete {
 struct Pr {
     state: String,
     base_ref_name: String,
-    base_ref: BaseRef,
+    base_ref: Option<BaseRef>,
     head_ref_oid: String,
 }
+impl Pr {
+    fn validated_base(&self) -> Result<String, Incomplete> {
+        let base = &self
+            .base_ref
+            .as_ref()
+            .ok_or(Incomplete::Input("PR base"))?
+            .target
+            .oid;
+        if !oid(base) || !oid(&self.head_ref_oid) || self.base_ref_name.trim().is_empty() {
+            return Err(Incomplete::Input("PR refs"));
+        }
+        Ok(base.clone())
+    }
+}
+
 #[derive(Deserialize)]
 struct Requirements {
     title: String,
@@ -143,22 +158,17 @@ impl Snapshot {
     ) -> Result<bool, Incomplete> {
         let Repository { pr, issue: req } = read(gh, issue, self.key.pr)?;
         match pr.state.as_str() {
-            "MERGED" | "CLOSED" => Ok(false),
-            "OPEN"
-                if oid(&pr.base_ref.target.oid)
-                    && oid(&pr.head_ref_oid)
-                    && !pr.base_ref_name.trim().is_empty() =>
-            {
-                let mut live = self.key.clone();
-                live.base_branch = pr.base_ref_name;
-                live.head = pr.head_ref_oid;
-                live.base = pr.base_ref.target.oid;
-                live.requirements_sha256 =
-                    requirements_digest(&format!("{}\n\n{}", req.title, req.body));
-                Ok(self.key.only_base_changed(&live))
-            }
-            _ => Err(Incomplete::Input("PR state or refs")),
+            "MERGED" | "CLOSED" => return Ok(false),
+            "OPEN" => {}
+            _ => return Err(Incomplete::Input("PR state")),
         }
+        let base = pr.validated_base()?;
+        let mut live = self.key.clone();
+        live.base_branch = pr.base_ref_name;
+        live.head = pr.head_ref_oid;
+        live.base = base;
+        live.requirements_sha256 = requirements_digest(&format!("{}\n\n{}", req.title, req.body));
+        Ok(self.key.only_base_changed(&live))
     }
 
     /// Identity of the exact evidence reviewed.
@@ -198,19 +208,12 @@ impl Snapshot {
             pr: meta,
             issue: req,
         } = read(gh, issue, pr)?;
-        if !oid(&meta.base_ref.target.oid)
-            || !oid(&meta.head_ref_oid)
-            || meta.base_ref_name.trim().is_empty()
-        {
-            return Err(Incomplete::Input("PR refs"));
-        }
-
+        let base = meta.validated_base()?;
         if req.title.trim().is_empty() {
             return Err(Incomplete::Input("issue title"));
         }
         let requirements = format!("{}\n\n{}", req.title, req.body);
 
-        let base = meta.base_ref.target.oid;
         let head = meta.head_ref_oid;
         // Inspect an empty index and working tree, so neither stale local
         // attributes nor PR-controlled diff drivers can hide changed lines.

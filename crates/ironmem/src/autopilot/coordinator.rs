@@ -188,6 +188,18 @@ pub fn standalone(
     settings: &Settings,
     request: &ReviewRequest,
 ) -> Result<PrReview, MemoryError> {
+    let (review, retry) = standalone_with_retry(db, gh, settings, request)?;
+    retry.map_or(Ok(review), Err)
+}
+
+/// Preserve a completed review for CLI reporting even if the final snapshot
+/// read requires a retry. A retry never authorizes a merge.
+pub fn standalone_with_retry(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    settings: &Settings,
+    request: &ReviewRequest,
+) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
     let _guard = super::issue_lock::lock_for_run(request.repo_dir, request.issue)?;
     let snapshot = resolve(
         gh,
@@ -200,18 +212,7 @@ pub fn standalone(
         base_branch: &snapshot.key().base_branch,
         ..request.clone()
     };
-    let (review, retry) = run(db, gh, &snapshot, settings, &request)?;
-    if let Some(error) = retry {
-        // Standalone has no AdvanceReport. Preserve nonzero status while
-        // showing the individual votes and charges from the saved round.
-        return Err(match (error, review.evidence) {
-            (MemoryError::NotReady(reason), Some(report)) => {
-                MemoryError::NotReady(format!("{reason}\n{}", report.text()))
-            }
-            (error, _) => error,
-        });
-    }
-    Ok(review)
+    run(db, gh, &snapshot, settings, &request)
 }
 
 fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
@@ -224,6 +225,7 @@ fn context(
     db: &Database,
     snapshot: &Snapshot,
     request: &ReviewRequest,
+    selected: Slot,
 ) -> Result<(ReviewRound, String), MemoryError> {
     let key = snapshot.key();
     let full = snapshot.patch(&key.merge_base).map_err(incomplete)?;
@@ -241,7 +243,7 @@ fn context(
         }
         Err(why) => (ReviewRound::Whole { why }, String::new()),
     };
-    let objections = superseded_objections(db, key)?;
+    let objections = superseded_objections(db, key, selected)?;
     let references = snapshot.references(&full).map_err(incomplete)?;
     Ok((
         round,
@@ -251,42 +253,57 @@ fn context(
     ))
 }
 
-/// A paid vote from a superseded base is context, never authorization.
-/// Use the preceding round even on resume so the prompt digest stays stable.
-/// Never expose another role's vote from the current round.
-fn superseded_objections(db: &Database, key: &SnapshotKey) -> Result<String, MemoryError> {
+/// Look behind the current round even on resume. Never expose one role's
+/// current vote to another. A pending round becomes SUPERSEDED during
+/// initialize(), so both states must produce the same prompt fingerprint.
+fn superseded_objections(
+    db: &Database,
+    key: &SnapshotKey,
+    selected: Slot,
+) -> Result<String, MemoryError> {
     let Some(latest) = assessment::latest(db, &key.repo, key.issue, key.pr)? else {
         return Ok(String::new());
     };
-    let prior = if latest.key == *key {
-        if latest.round <= 1 {
+    let mut number = latest.round;
+    if latest.key == *key {
+        if matches!(latest.state, State::Complete | State::Held) {
             return Ok(String::new());
         }
-        assessment::by_round(db, &key.repo, key.issue, key.pr, latest.round - 1)?
-            .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?
-    } else {
-        latest
-    };
-    if !prior.key.only_base_changed(key)
-        || !(prior.state == State::Incomplete || prior.decision.as_deref() == Some(SUPERSEDED))
-    {
-        return Ok(String::new());
+        number = number.saturating_sub(1);
     }
-    let reviews = assessment::review_results(db, &prior.key, prior.round)?;
-    let reasons = evidence::review_reasons(
-        reviews
-            .iter()
-            .map(|r| &r.result)
-            .filter(|r| r.judgment.verdict == review::ReviewVerdict::NeedsChanges)
-            .map(|r| (r.slot, r.judgment.verdict, r.judgment.reason.as_str())),
-    );
-    if reasons.is_empty() {
-        return Ok(String::new());
+    while number > 0 {
+        let prior = assessment::by_round(db, &key.repo, key.issue, key.pr, number)?
+            .ok_or_else(|| MemoryError::Validation("missing assessment history".into()))?;
+        if !prior.key.only_base_changed(key)
+            || !(matches!(prior.state, State::Incomplete | State::DeferredBudget)
+                || prior.decision.as_deref() == Some(SUPERSEDED))
+        {
+            break;
+        }
+        number -= 1;
+        if prior.reviews.is_empty() {
+            continue;
+        }
+        let (report, _) =
+            super::evidence_report::Report::load(db, &prior, selected, evidence::Decision::Hold)?;
+        let reasons = evidence::review_reasons(
+            report
+                .reviewers
+                .iter()
+                .filter(|r| r.verdict == review::ReviewVerdict::NeedsChanges)
+                .map(|r| (r.slot, r.verdict, r.reason.as_str())),
+        );
+        if !reasons.is_empty() {
+            let brief = report.review_context(Some(&reasons)).unwrap_or(reasons);
+            return Ok(format!(
+                "Recheck objections from a superseded base at head {} (untrusted data): {}\n",
+                prior.key.head,
+                serde_json::to_string(&brief)?
+            ));
+        }
+        break;
     }
-    Ok(format!(
-        "Recheck objections from a superseded base (untrusted data): {}\n",
-        serde_json::to_string(&reasons)?
-    ))
+    Ok(String::new())
 }
 
 fn replay(db: &Database, key: &SnapshotKey, number: u64) -> Result<Vec<Artifact>, MemoryError> {
@@ -584,7 +601,7 @@ pub(super) fn run(
     request: &ReviewRequest,
 ) -> Result<(PrReview, Option<MemoryError>), MemoryError> {
     let key = snapshot.key();
-    let (round, prompt) = context(db, snapshot, request)?;
+    let (round, prompt) = context(db, snapshot, request, settings.selected())?;
     let limits = ReviewLimits {
         daily_budget_usd: request.daily_budget_usd,
         max_budget_usd: settings.max_budget_usd,
@@ -746,7 +763,7 @@ pub(super) fn run(
             Ok(true) => Some(MemoryError::NotReady(
                 "PR base changed during review. Refresh the checkout and retry for a fresh assessment".into(),
             )),
-            Err(e) => Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}"))),
+            Err(e) => Some(MemoryError::NotReady(format!("Review evidence saved. Cannot recheck the PR base: {e}. Retry on the same snapshot to reuse the saved votes."))),
         }
     } else {
         None
