@@ -190,17 +190,30 @@ pub(crate) fn strip_hidden(text: &str) -> String {
     };
     let mut out = String::with_capacity(joined.len());
     let mut start = 0;
-    for part in text.split(hidden).filter(|p| !p.is_empty()) {
+    let mut rest = text.trim_start_matches(hidden);
+    while !rest.is_empty() {
+        let part = rest.split(hidden).next().unwrap_or(rest);
         if start > 0 {
             let skip = out.chars().count().saturating_sub(REACH);
             let behind: String = out.chars().skip(skip).collect();
-            let ahead: String = joined[start..].chars().take(REACH).collect();
-            if left_over(&format!("{behind} {ahead}")) < left_over(&format!("{behind}{ahead}")) {
+            // Later ones are undecided, and a secret can need two spaces.
+            let joined_on: String = joined[start..].chars().take(REACH).collect();
+            let spaced_on: String = rest
+                .chars()
+                .take(REACH)
+                .map(|c| if hidden(c) { ' ' } else { c })
+                .collect();
+            let best = |gap: &str| {
+                left_over(&format!("{behind}{gap}{joined_on}"))
+                    .min(left_over(&format!("{behind}{gap}{spaced_on}")))
+            };
+            if best(" ") < best("") {
                 out.push(' ');
             }
         }
         out.push_str(part);
         start += part.len();
+        rest = rest[part.len()..].trim_start_matches(hidden);
     }
     out
 }
@@ -413,6 +426,7 @@ mod tests {
             format!("{head}\u{200b}{tail} x\u{200b}Bearer abcdefgh1234 end"),
             "\u{200b}x\u{200b}\u{200b}Bearer abcdefgh1234\u{200b} end".to_string(),
             "Bearer mnopqrst\u{200b}Bearer abcdefgh end".to_string(),
+            "x\u{200b}Bearer\u{200b}abcdefgh end".to_string(),
             format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
         ]
         .into_iter()

@@ -1311,7 +1311,14 @@ fn advance_issue_with(
                 &candidate.issue,
                 pr.number,
                 settings,
-            )?;
+            )
+            .inspect_err(|_| {
+                // This pass ends here. Do not leave the Lead a fix to pay for
+                // whose PR this one replaced.
+                if !config.dry_run {
+                    withdraw_replaced_fix(db, candidate, pr.number);
+                }
+            })?;
             if !snapshot.key().head.eq_ignore_ascii_case(&pr.head_sha)
                 || snapshot.key().base_branch != pr.base_branch
             {
@@ -1489,6 +1496,35 @@ fn advance_issue_with(
             Ok(advanced)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Clear a fix for a PR other than `open_pr`, the only open one on this
+/// branch. The next pass tries again if this fails or the issue is locked.
+fn withdraw_replaced_fix(db: &Database, candidate: &Candidate, open_pr: u64) {
+    let issue = &candidate.issue;
+    let withdraw = || -> Result<(), MemoryError> {
+        let replaced = |db| -> Result<Option<u64>, MemoryError> {
+            Ok(remediate::active_remediation(db, issue)?
+                .map(|fix| fix.pr_number)
+                .filter(|pr| *pr != open_pr))
+        };
+        if replaced(db)?.is_none() {
+            return Ok(());
+        }
+        let super::issue_lock::IssueLockAttempt::Acquired(_lock) =
+            super::issue_lock::try_lock_issue(&candidate.repo_path, issue)?
+        else {
+            return Ok(());
+        };
+        if let Some(pr) = replaced(db)? {
+            remediate::withdraw_remediation(db, issue, pr, None)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = withdraw() {
+        let error = super::coordinator::without_record_contents(error);
+        tracing::warn!(issue = %issue.canonical(), %error, "cannot withdraw the fix of a replaced PR");
     }
 }
 

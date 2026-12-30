@@ -4867,3 +4867,101 @@ fn a_stop_after_every_started_reviewer_voted_loses_nothing() {
     assert_eq!(f.latest().missing_or_skipped, Vec::<String>::new());
     assert_eq!(f.log(), "claude\nclaude\nmuse\n");
 }
+
+#[test]
+fn a_defect_that_a_set_aside_review_cleared_keeps_its_description() {
+    let f = Fixture::new("bad.md");
+    pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
+    let mut args = repro_args(&f);
+    args.push("--remediate");
+    // The check passes, but the base moves before the review settles.
+    let cargo = fs::read_to_string(f.bin.join("cargo")).unwrap();
+    executable(
+        &f.bin.join("cargo"),
+        &cargo.replace("[ ! -e fix.md ]", "false"),
+    );
+    move_base_during_review(&f);
+    advance_with_problems(&f, &args);
+    f.reviewer("muse", "documentation", "pass");
+    executable(&f.bin.join("cargo"), &cargo);
+    let step = f.full(true, &args);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(step["remediation"]["arm"], "armed", "{step}");
+    let fix = remediate::active_remediation(&f.database(), &IssueRef::new(REPO, 17))
+        .unwrap()
+        .unwrap();
+    let findings = fix.findings.unwrap();
+    assert!(findings.contains("README.md:7"), "{findings}");
+}
+
+#[test]
+fn a_hold_on_an_old_base_does_not_clear_a_reproduction() {
+    let f = Fixture::new("bad.md");
+    let args = repro_args(&f);
+    f.run(false, &args);
+    // The next head passes the replay, reports something nobody can check, and
+    // its base moves before the review settles.
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    f.push("fix.md", "main");
+    git(&f.repo, &["commit", "--allow-empty", "-qm", "advance main"]);
+    let base = worktree::resolve_commit(&f.repo, "HEAD").unwrap();
+    let mut body: Value =
+        serde_json::from_str(&fs::read_to_string(f.bin.join("snapshot")).unwrap()).unwrap();
+    body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!(base);
+    fs::write(f.bin.join("moved"), body.to_string()).unwrap();
+    // Two files are over the Standard size limit, so Opus reviews them.
+    let claude = fs::read_to_string(f.bin.join("claude")).unwrap();
+    let finding = r#"\"findings\":[{\"category\":\"correctness\",\"location\":\"a:1\",\"expected\":\"b\",\"observed\":\"c\",\"reproduction_steps\":[\"d\"],\"proposed_checks\":[]},{\"category\":\"other\",\"location\":\"a:2\",\"expected\":\"b\",\"observed\":\"rename x\",\"reproduction_steps\":[\"d\"],\"proposed_checks\":[]}]"#;
+    let with_finding = claude.replace(r#"\"findings\":[]"#, finding);
+    assert_ne!(claude, with_finding);
+    executable(
+        &f.bin.join("claude"),
+        &format!("{with_finding}cat \"$dir/moved\" > \"$dir/snapshot\"\n"),
+    );
+    f.full(true, &args[2..]);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert_eq!(f.latest().checks.len(), 1);
+    assert!(!fs::read_to_string(f.bin.join("gh.log"))
+        .unwrap()
+        .contains("pr comment"));
+    // The head after that brings the defect back.
+    executable(&f.bin.join("claude"), &claude);
+    git(&path, &["rm", "-q", "fix.md"]);
+    f.push("more.md", "main");
+    let review = f.run(false, &args[2..]);
+    assert_eq!(f.latest().round, 3);
+    assert_eq!(
+        review["evidence"]["checks"][0]["outcome"], "reproduced",
+        "{review}"
+    );
+}
+
+#[test]
+fn a_replaced_prs_fix_ends_even_when_the_new_pr_cannot_be_resolved() {
+    let f = Fixture::new("README.md");
+    arm_for(&f, 41);
+    let path = f.bin.join("snapshot");
+    let mut body: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] = json!("e".repeat(40));
+    fs::write(&path, body.to_string()).unwrap();
+    let result = advance_with_problems(&f, &[]);
+    assert_eq!(result["advanced"], json!([]), "{result}");
+    assert!(!armed(&f));
+}
+
+#[test]
+fn a_deep_landing_never_carries_another_commits_evidence() {
+    let f = Fixture::new("billing.rs");
+    let args = f.check().to_vec();
+    f.full(true, &args);
+    // The next commit is green but was never reviewed.
+    f.push("more.md", "main");
+    assert_eq!(f.merge(&[])["hold"], "review_is_stale");
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["outcome"], "already_merged", "{step}");
+    assert!(step["merge"]["evidence"].is_null(), "{step}");
+}

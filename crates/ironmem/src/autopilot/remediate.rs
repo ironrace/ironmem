@@ -425,9 +425,16 @@ pub fn upsert_remediation(
     // transaction keeps the other one from writing in between.
     db.with_immediate_transaction(|tx| {
         if let Some(owner) = other_owner(db, &record.issue)? {
+            // The name comes from a stored record, so print only a real one.
+            let named =
+                validate_repo(&owner.repo).is_ok() && !super::scrub::scrub_secrets(&owner.repo).1;
             return Err(MemoryError::Validation(format!(
                 "{} has a fix stored under the same key as {}. Clear that one first",
-                owner.canonical(),
+                if named {
+                    owner.canonical()
+                } else {
+                    "another repository".into()
+                },
                 record.issue.canonical()
             )));
         }

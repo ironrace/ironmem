@@ -205,7 +205,7 @@ pub(super) fn replay_checks(
     prior: &Assessment,
 ) -> Result<Vec<CheckEvidence>, crate::error::MemoryError> {
     let mut checks = crate::autopilot::assessment::check_results(db, &prior.key, prior.round)?;
-    if !prior.is_final() {
+    if !prior.is_final() || super::coordinator::unconfirmed(prior) {
         checks.retain(|c| c.verification.outcome != Outcome::NotReproduced);
     }
     Ok(checks)
@@ -556,8 +556,9 @@ pub(super) fn unverified_findings(
             continue;
         }
         let reviews = assessment::review_results(db, &a.key, round)?;
-        // A pass from an earlier review that was set aside settles nothing.
-        let checks = if round < through {
+        // A pass from a review that was set aside settles nothing. One from
+        // the review still in progress does.
+        let checks = if a.is_settled() || a.is_superseded() {
             replay_checks(db, &a)?
         } else {
             assessment::check_results(db, &a.key, round)?
@@ -632,7 +633,7 @@ pub(super) fn settle_round(
     let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
     let mut outcome = aggregate(&reviews, decision);
     // It is about a PR that has since changed, so no pass may post it there.
-    if super::coordinator::outdated(supplied) {
+    if super::coordinator::unconfirmed(supplied) {
         outcome.follow_up = None;
     }
     if let Some(hosted) = &supplied.hosted {

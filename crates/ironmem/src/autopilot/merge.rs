@@ -2237,7 +2237,12 @@ pub(super) fn reconcile_deep(
     let outcome = MergeOutcome::AlreadyMerged {
         head_sha: head_sha.clone(),
     };
-    let evidence = if gate_green { previous.evidence } else { None };
+    // A stale hold carries the evidence of the commit before this one.
+    let stale = matches!(
+        previous.outcome.hold(),
+        Some(MergeHold::ReviewIsStale { .. })
+    );
+    let evidence = previous.evidence.filter(|_| gate_green && !stale);
     let execution = finish(db, gh, &confirmed, outcome, Some(pr), evidence)?;
     Ok(Some((execution, head_sha, gate_green)))
 }

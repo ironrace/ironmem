@@ -34,6 +34,7 @@ const MAX_SET_ASIDE: usize = 3;
 const CARRIED_TIER: &str = "carried from review round";
 const PR_CHANGED: &str = "PR changed during review";
 const BASE_MOVED: &str = "PR base changed during review";
+const NOT_RECHECKED: &str = "PR could not be read again after its last review";
 const KEEPS_CHANGING: &str = "PR or its base changed during too many reviews in a row";
 
 /// A reviewer may have finished without its vote being saved.
@@ -57,6 +58,17 @@ pub(super) fn lost_check(missing: &str) -> bool {
 /// that is gone, so they can only hold.
 pub(super) fn outdated(a: &Assessment) -> bool {
     kept_changing(a) || a.missing_or_skipped.iter().any(|m| m == PR_CHANGED)
+}
+
+/// Whether the base moved, or the PR could not be read again, after the last
+/// vote. Such a round can still settle as a hold for a finding that nobody
+/// could verify. Its follow-up is not posted, and a check that passed in it
+/// settles nothing.
+pub(super) fn unconfirmed(a: &Assessment) -> bool {
+    outdated(a)
+        || a.missing_or_skipped
+            .iter()
+            .any(|m| m == BASE_MOVED || m == NOT_RECHECKED)
 }
 
 /// Whether this round was settled as a hold because the PR kept changing
@@ -1141,9 +1153,18 @@ fn before_settling(
             // A finding nobody could verify needs a human whether or not the
             // base moved, so settle the hold.
             live if evidence::has_unverified_finding(db, &p.a, settings.selected())? => {
-                if let Err(error) = live {
-                    tracing::warn!(pr = p.a.key.pr, %error, "holding for an unverified finding without rechecking the PR");
-                }
+                let marker = match live {
+                    Ok(Live::BaseMoved) => BASE_MOVED,
+                    Ok(_) => return Ok(None),
+                    Err(error) => {
+                        tracing::warn!(pr = p.a.key.pr, %error, "holding for an unverified finding without rechecking the PR");
+                        NOT_RECHECKED
+                    }
+                };
+                let mut missing = p.a.missing_or_skipped.clone();
+                missing.push(marker.into());
+                assessment::mark_incomplete(db, &p.a.key, p.a.round, missing)?;
+                p.a = latest(db, snapshot.key())?;
                 return Ok(None);
             }
             Ok(Live::BaseMoved) => RetryReason::BaseMoved,
@@ -1297,8 +1318,9 @@ fn run_round(
     } else if !a.missing_or_skipped.is_empty() {
         outcome.reason = Some(a.missing_or_skipped.join("; "));
     }
-    // It is about a PR that has since changed, so do not post it there.
-    if outdated(&a) {
+    // It is about a PR that has since changed, so do not post it there. A
+    // base-only retry is reported with it, and the caller posts nothing.
+    if outdated(&a) || (retry.is_none() && unconfirmed(&a)) {
         outcome.follow_up = None;
     }
     let mut follow_up_truncated = false;
