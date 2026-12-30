@@ -171,6 +171,41 @@ static URL_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Drop hidden characters, so that no output needs to. Call it before
+/// scrubbing, because one can split a secret. One can also be all that marks
+/// where a secret starts, as in `x<hidden>Bearer ...`. There it becomes a
+/// space, or the scrubber would no longer see the secret.
+pub(crate) fn strip_hidden(text: &str) -> String {
+    const REACH: usize = 512;
+    let hidden = crate::sanitize::is_forgeable_invisible;
+    if !text.contains(hidden) {
+        return text.to_owned();
+    }
+    let joined: String = text.chars().filter(|c| !hidden(*c)).collect();
+    let (scrubbed, _) = scrub_secrets(&joined);
+    let mut out = String::with_capacity(joined.len());
+    let mut start = 0;
+    for (index, part) in text.split(hidden).filter(|p| !p.is_empty()).enumerate() {
+        if index > 0 {
+            let ahead: String = joined[start..].chars().take(REACH).collect();
+            let (clean, found) = scrub_secrets(&ahead);
+            let same = ahead
+                .chars()
+                .zip(clean.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Up to and into the first secret that starts from here.
+            let lead: String = ahead.chars().take(same + 8).collect();
+            if found && scrubbed.contains(&lead) {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+        start += part.len();
+    }
+    out
+}
+
 /// Redact every recognizable credential-shaped substring in `input`.
 /// Returns the scrubbed text and whether anything was redacted.
 pub fn scrub_secrets(input: &str) -> (String, bool) {
@@ -362,6 +397,30 @@ fn shannon_entropy_bits_per_char(s: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_characters_neither_split_nor_hide_the_start_of_a_secret() {
+        // Built here so that no scanner takes it for a real key.
+        let body: String = ('a'..='r')
+            .zip('2'..='9')
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        let (head, tail) = (format!("ghp{}{body}", '_'), body.to_uppercase());
+        for text in [
+            "x\u{200b}Bearer abcdefgh1234 end".to_string(),
+            "Bea\u{200b}rer abcdefgh1234 end".to_string(),
+            format!("{head}\u{200b}{tail} end"),
+            format!("{head}\u{200b}{tail} x\u{200b}Bearer abcdefgh1234 end"),
+            "\u{200b}x\u{200b}\u{200b}Bearer abcdefgh1234\u{200b} end".to_string(),
+        ] {
+            let (clean, found) = scrub_secrets(&strip_hidden(&text));
+            assert!(found && clean.ends_with(" end"), "{clean}");
+            for part in ["abcdefgh", &body[..8], &tail[..8], "\u{200b}"] {
+                assert!(!clean.contains(part), "{clean}");
+            }
+        }
+        assert_eq!(strip_hidden("so\u{ad}ft words"), "soft words");
+    }
 
     #[test]
     fn review_locations_survive_the_entropy_scan() {

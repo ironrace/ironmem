@@ -197,6 +197,20 @@ pub struct Replay {
     pub unresolved: bool,
 }
 
+/// The checks of an earlier round, as history for [`replay_requirements`]. A
+/// pass counts as a fix only if its round still answers for its snapshot. One
+/// from a review that was set aside clears nothing, so the replay runs again.
+pub(super) fn replay_checks(
+    db: &crate::db::schema::Database,
+    prior: &Assessment,
+) -> Result<Vec<CheckEvidence>, crate::error::MemoryError> {
+    let mut checks = crate::autopilot::assessment::check_results(db, &prior.key, prior.round)?;
+    if !prior.is_final() {
+        checks.retain(|c| c.verification.outcome != Outcome::NotReproduced);
+    }
+    Ok(checks)
+}
+
 /// Scan all prior rounds in chronological order; omitted rounds must be treated
 /// as an error by the caller. Never rebuild a check from reviewer text.
 pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>, ReplayError> {
@@ -322,7 +336,7 @@ fn derive_stored(
         if matches!(prior.state, State::Incomplete | State::DeferredBudget) {
             history_complete = false;
         }
-        history.push(assessment::check_results(db, &prior.key, round)?);
+        history.push(replay_checks(db, &prior)?);
     }
     let replay = replay_requirements(&history);
     let preliminary = decide(
@@ -553,7 +567,7 @@ pub(super) fn unverified_findings(
 }
 
 /// Whether a check reproduced a defect at this head in any round up to and
-/// including `through`. Only a new commit can fix that.
+/// including `through`, or may have. Only a new commit can fix that.
 pub(super) fn reproduced_at_head(
     db: &crate::db::schema::Database,
     key: &super::snapshot::SnapshotKey,
@@ -562,12 +576,16 @@ pub(super) fn reproduced_at_head(
     use crate::autopilot::assessment;
     for round in 1..=through {
         let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
-            continue;
+            return Ok(true);
         };
         if a.key.head == key.head
-            && assessment::check_results(db, &a.key, round)?
+            && (a
+                .missing_or_skipped
                 .iter()
-                .any(|c| c.verification.outcome == Outcome::Reproduced)
+                .any(|m| super::coordinator::lost_check(m))
+                || assessment::check_results(db, &a.key, round)?
+                    .iter()
+                    .any(|c| c.verification.outcome == Outcome::Reproduced))
         {
             return Ok(true);
         }

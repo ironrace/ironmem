@@ -38,13 +38,19 @@ const KEEPS_CHANGING: &str = "PR or its base changed during too many reviews in 
 
 /// A reviewer may have finished without its vote being saved.
 const REVIEW_INTERRUPTED: &str = "review interrupted";
-/// A check reproduced a defect and its result could not be saved.
-const LOST_REPRODUCTION: &str = "could not save a reproduction by";
+/// Written before a check runs and removed with its saved result. If it is
+/// still there, the check may have reproduced a defect that nobody recorded.
+const CHECK_INTERRUPTED: &str = "no saved result from a run of";
 
 /// Whether this says evidence against the commit may have been lost. A new
-/// base or new issue text does not bring it back, so the commit is held.
+/// base or new issue text does not bring it back, so every later round of
+/// this commit holds, until a push.
 pub(super) fn lost_evidence(missing: &str) -> bool {
-    missing == REVIEW_INTERRUPTED || missing.starts_with(LOST_REPRODUCTION)
+    missing == REVIEW_INTERRUPTED || lost_check(missing)
+}
+
+pub(super) fn lost_check(missing: &str) -> bool {
+    missing.starts_with(CHECK_INTERRUPTED)
 }
 
 /// Whether this round's votes are about a PR that has since changed, or a base
@@ -249,6 +255,8 @@ fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
 struct History {
     rounds: Vec<(Assessment, Vec<ReviewEvidence>)>,
     checks: Vec<Vec<CheckEvidence>>,
+    /// The same, as [`evidence::replay_checks`] reads them.
+    replays: Vec<Vec<CheckEvidence>>,
 }
 
 impl History {
@@ -270,6 +278,7 @@ impl History {
             history
                 .checks
                 .push(assessment::check_results(db, &a.key, n)?);
+            history.replays.push(evidence::replay_checks(db, &a)?);
             history.rounds.push((a, votes));
         }
         Ok(Some(history))
@@ -408,7 +417,7 @@ impl History {
         // a check from its name. Settlement independently revalidates the
         // history.
         let mut artifacts: Vec<Artifact> = vec![];
-        let required = evidence::replay_requirements(&self.checks).unwrap_or_else(|error| {
+        let required = evidence::replay_requirements(&self.replays).unwrap_or_else(|error| {
             tracing::warn!(
                 ?error,
                 "cannot replay earlier reproductions, so the review will hold"
@@ -649,10 +658,11 @@ fn verify(
     let total = Duration::from_secs(gate.wall_clock_timeout_secs.unwrap_or(1200).min(1200));
     let started = std::time::Instant::now();
     let done = assessment::check_results(db, key, a.round)?;
+    // Every vote is in, so an interrupted reviewer no longer matters.
     let mut missing = a
         .missing_or_skipped
         .iter()
-        .filter(|m| lost_evidence(m))
+        .filter(|m| lost_check(m))
         .cloned()
         .collect::<Vec<_>>();
     if a.required_checks.is_empty()
@@ -670,30 +680,37 @@ fn verify(
         };
         let bin = settings.toolchain_bin.as_deref().unwrap_or(Path::new(""));
         let expected = carried.iter().find(|artifact| artifact.check == check);
+        let marker = format!("{CHECK_INTERRUPTED} {}", check.name);
+        let rerun = missing.contains(&marker);
+        if !rerun {
+            missing.push(marker.clone());
+            assessment::mark_incomplete(db, key, a.round, missing.clone())?;
+        }
         *ran = true;
         let verification =
             focused::verify_replay(snapshot, &gate, &check, bin, expected, remaining);
         let reproduced = verification.outcome == focused::Outcome::Reproduced;
-        let lost = format!("{LOST_REPRODUCTION} {}", check.name);
         let evidence = CheckEvidence {
             check,
             verification,
         };
         if let Err(error) = assessment::record_check(db, key, a.round, &evidence) {
-            // The check may pass next time, which must not hide this defect.
-            if reproduced {
-                if !missing.contains(&lost) {
-                    missing.push(lost.clone());
-                }
-                if let Err(second) = assessment::mark_incomplete(db, key, a.round, missing) {
-                    tracing::error!(pr = key.pr, error = %second, "{lost}, and could not record that either");
-                }
-                return Err(MemoryError::NotReady(format!("{lost}: {error}")));
-            }
-            return Err(error);
+            let error = without_record_contents(error);
+            return Err(MemoryError::NotReady(if reproduced {
+                format!(
+                    "could not save a reproduction by {}: {error}",
+                    evidence.check.name
+                )
+            } else {
+                format!(
+                    "could not save the result of {}: {error}",
+                    evidence.check.name
+                )
+            }));
         }
-        if reproduced {
-            missing.retain(|m| *m != lost);
+        // A pass now does not say what the lost run found.
+        if reproduced || !rerun {
+            missing.retain(|m| *m != marker);
         }
     }
     assessment::mark_incomplete(db, key, a.round, missing)
@@ -735,7 +752,14 @@ fn initialize(
     let key = snapshot.key();
     let previous = assessment::latest(db, &key.repo, key.issue, key.pr)?;
     let mut number = 1;
-    let mut lost = vec![];
+    let mut lost: Vec<String> = history
+        .rounds
+        .iter()
+        .filter(|(a, _)| a.key.same_commit(key))
+        .flat_map(|(a, _)| &a.missing_or_skipped)
+        .filter(|m| lost_evidence(m))
+        .cloned()
+        .collect();
     if let Some(a) = previous {
         let a = recover(db, a)?;
         if a.resumes(key) {
@@ -745,14 +769,10 @@ fn initialize(
             .round
             .checked_add(1)
             .ok_or_else(|| MemoryError::Validation("assessment round overflow".into()))?;
-        // Once a round has settled, a human has been told.
-        if a.key.same_commit(key) && !a.is_settled() {
-            lost.extend(
-                a.missing_or_skipped
-                    .iter()
-                    .filter(|m| lost_evidence(m))
-                    .cloned(),
-            );
+        // Recovery can have added one since the history was read.
+        if a.key.same_commit(key) {
+            let found = a.missing_or_skipped.iter().filter(|m| lost_evidence(m));
+            lost.extend(found.cloned());
         }
         if matches!(a.state, State::Incomplete | State::DeferredBudget) {
             assessment::settle(db, &a, State::Held, assessment::SUPERSEDED.into())?;
@@ -787,6 +807,8 @@ fn initialize(
         roles,
         checks,
     );
+    lost.sort();
+    lost.dedup();
     a.missing_or_skipped = lost;
     assessment::create(db, &a)?;
     Ok(a)
@@ -933,6 +955,11 @@ fn collect(
             )?;
             break;
         }
+        // If a controller died between launch and saving evidence, never
+        // infer that an already paid session is safe to launch again.
+        if a.missing_or_skipped.iter().any(|m| lost_evidence(m)) {
+            break;
+        }
         // A restart can observe the last committed failure before settlement.
         // Respect each pending role's durable cap before reserving any budget.
         let failures_for = |slot| a.failures.iter().filter(|f| f.slot == slot).count();
@@ -952,11 +979,6 @@ fn collect(
                 a.round,
                 vec!["review prompt or configuration changed".into()],
             )?;
-            break;
-        }
-        // If a controller died between launch and saving evidence, never
-        // infer that an already paid session is safe to launch again.
-        if a.missing_or_skipped.iter().any(|m| lost_evidence(m)) {
             break;
         }
         // Do not pay for a review of a PR that has already moved on.

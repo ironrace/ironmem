@@ -374,7 +374,22 @@ fn remediation_key(issue: &IssueRef) -> String {
     format!("remediation:{}", issue.slug())
 }
 
-/// Write (overwrite) an issue's remediation record.
+/// The issue in another repository whose fix is stored under this issue's key,
+/// if there is one. `a-b/c` and `a/b-c` share a slug.
+fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, MemoryError> {
+    Ok(read_current(db, &remediation_key(issue))?
+        // An unreadable record has no known owner, so it can be replaced.
+        .and_then(|drawer| serde_json::from_str::<RemediationBody>(&drawer.content).ok())
+        .map(|body| IssueRef::new(body.repo, body.issue))
+        .filter(|owner| !same_issue(owner, issue)))
+}
+
+fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
+    a.canonical().eq_ignore_ascii_case(&b.canonical())
+}
+
+/// Write (overwrite) an issue's remediation record. Refused if the record
+/// there belongs to another repository.
 ///
 /// `findings` is scrubbed and bounded here rather than by the caller, for the
 /// reason [`super::review::record_review`] scrubs its own reason on the write
@@ -385,6 +400,13 @@ pub fn upsert_remediation(
     record: &RemediationRecord,
 ) -> Result<String, MemoryError> {
     validate_repo(&record.issue.repo)?;
+    if let Some(owner) = other_owner(db, &record.issue)? {
+        return Err(MemoryError::Validation(format!(
+            "{} has a fix stored under the same key as {}. Clear that one first",
+            owner.canonical(),
+            record.issue.canonical()
+        )));
+    }
     let findings = record
         .findings
         .as_deref()
@@ -406,7 +428,8 @@ pub fn upsert_remediation(
     )
 }
 
-/// Read an issue's remediation record, in force or not.
+/// Read an issue's remediation record, in force or not. Another repository's
+/// record under the same key is not this issue's.
 pub fn get_remediation(
     db: &Database,
     issue: &IssueRef,
@@ -415,8 +438,12 @@ pub fn get_remediation(
         return Ok(None);
     };
     let body: RemediationBody = serde_json::from_str(&drawer.content)?;
+    let owner = IssueRef::new(body.repo, body.issue);
+    if !same_issue(&owner, issue) {
+        return Ok(None);
+    }
     Ok(Some(RemediationRecord {
-        issue: IssueRef::new(body.repo, body.issue),
+        issue: owner,
         pr_number: body.pr_number,
         head_sha: body.head_sha,
         findings: body.findings,
@@ -452,6 +479,9 @@ pub fn get_remediation(
 ///
 /// Idempotent: clearing an issue with no remediation is `Ok(false)`.
 pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    if other_owner(db, issue)?.is_some() {
+        return Ok(false);
+    }
     let id = super::logical_drawer_id(&remediation_key(issue));
     db.with_transaction(|tx| {
         let deleted = Database::delete_drawer_tx(tx, &id)?;
@@ -489,13 +519,9 @@ pub(super) fn refresh_findings(
     let findings = findings
         .filter(|f| !f.trim().is_empty())
         .map(|f| scrub_and_bound(f, MAX_FINDINGS_CHARS).text);
-    let Some(mut fix) = active_remediation(db, issue)?.filter(|fix| {
-        // Two repositories can share one key. See remediation_key().
-        fix.issue
-            .canonical()
-            .eq_ignore_ascii_case(&issue.canonical())
-            && fix.is_for(pr_number, Some(head_sha))
-    }) else {
+    let Some(mut fix) =
+        active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, Some(head_sha)))
+    else {
         return Ok(armed);
     };
     if findings.is_none() || findings == fix.findings {
@@ -518,15 +544,8 @@ pub(super) fn withdraw_remediation(
     pr_number: u64,
     head_sha: Option<&str>,
 ) -> Result<Option<ArmOutcome>, MemoryError> {
-    // Two repositories can share one key. See remediation_key().
     // One that a newer success ended is inert. It stays as the audit trail.
-    let Some(fix) = active_remediation(db, issue)?
-        .filter(|fix| {
-            fix.issue
-                .canonical()
-                .eq_ignore_ascii_case(&issue.canonical())
-        })
-        .filter(|fix| fix.is_for(pr_number, head_sha))
+    let Some(fix) = active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, head_sha))
     else {
         return Ok(None);
     };
@@ -538,9 +557,25 @@ pub(super) fn withdraw_remediation(
     }))
 }
 
+/// Whether the Lead can still dispatch a fix for this PR and commit.
+pub(super) fn dispatchable(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    head_sha: &str,
+    attempt_cap: u32,
+) -> Result<bool, MemoryError> {
+    if !active_remediation(db, issue)?.is_some_and(|fix| fix.is_for(pr_number, Some(head_sha))) {
+        return Ok(false);
+    }
+    let status = lineage::get_issue_status(db, issue)?;
+    let attempts = status.as_ref().map_or(0, |s| s.cumulative_attempt_n);
+    let succeeded = status.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    Ok(attempts_charged(db, issue, attempts, succeeded)? < attempt_cap)
+}
+
 /// End the fix of a PR that landed or closed for good. An unreadable record
-/// cannot be dispatched, so it is logged and must not keep the PR's label or
-/// watch for ever.
+/// cannot be dispatched, so it is deleted.
 pub(super) fn withdraw_for_ended_pr(
     db: &Database,
     issue: &IssueRef,
@@ -549,8 +584,9 @@ pub(super) fn withdraw_for_ended_pr(
     match withdraw_remediation(db, issue, pr_number, None) {
         Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
             let error = super::coordinator::without_record_contents(error);
-            tracing::warn!(issue = %issue.canonical(), %error, "cannot read the fix of a PR that ended");
-            Ok(())
+            tracing::warn!(issue = %issue.canonical(), %error, "deleting the unreadable fix of a PR that ended");
+            // Left there, it would stop the Lead's planning.
+            clear_remediation(db, issue).map(drop)
         }
         result => result.map(drop),
     }
@@ -973,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_that_shares_the_key_cannot_refresh_or_withdraw_a_fix() {
+    fn a_repository_that_shares_the_key_cannot_touch_a_fix() {
         let db = db();
         let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
         assert_eq!(remediation_key(&ours), remediation_key(&theirs));
@@ -1009,6 +1045,20 @@ mod tests {
         let result = refresh_findings(&db, &theirs, armed.clone(), Some("their finding"));
         assert_eq!(result.unwrap(), armed);
         assert_eq!(withdraw_remediation(&db, &theirs, 12, None).unwrap(), None);
+        assert_eq!(active_remediation(&db, &theirs).unwrap(), None);
+        assert!(!clear_remediation(&db, &theirs).unwrap());
+        let refused = arm_remediation(
+            &db,
+            &ArmRequest {
+                issue: &theirs,
+                pr_number: 13,
+                head_sha: OTHER_HEAD,
+                findings: Some("their finding"),
+                attempt_cap: 5,
+                max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        );
+        assert!(refused.unwrap_err().to_string().contains("a-b/c#7"));
         let fix = get_remediation(&db, &ours).unwrap().unwrap();
         assert_eq!(fix.findings.as_deref(), Some("our finding"));
     }

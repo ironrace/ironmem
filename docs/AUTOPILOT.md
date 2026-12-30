@@ -1457,9 +1457,9 @@ stops arming fixes and holds the PR for a person instead.
   votes without counting a stale verdict or posting its follow-up. It checks
   the PR before each reviewer starts and again before the verdict counts. If
   a commit, the base branch or the issue text changed after the last vote, the
-  round is held and its verdict does not count. If a vote or a reproduced
-  defect could not be saved, or a reviewer was cut off, the commit is held for
-  a human, also after the base moves or the issue is edited.
+  round is held and its verdict does not count. If a vote or a check
+  result could not be saved, or a reviewer or check was cut off, every review of
+  that commit is held for a human until the next push.
   Until a round is fully judged, each reviewer’s latest unanswered objection or
   unverified finding goes to the next local review as context. That
   survives a new base or head, but not changed requirements, base branch or

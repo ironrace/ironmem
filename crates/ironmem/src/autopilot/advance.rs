@@ -1903,6 +1903,30 @@ fn carry_forward(
         .as_ref()
         .is_some_and(ArmOutcome::in_force)
         && remediate::active_remediation(db, &candidate.issue)?.is_some();
+    // A later review can hold without asking for the fix again, while the
+    // defect its check reproduced still stands. Blocking the issue then would
+    // stop the Lead from ever running that fix.
+    let fix_still_due = match snapshot {
+        Some(snapshot) if config.remediate && advanced.remediation.is_none() => {
+            let issue = &candidate.issue;
+            let latest = super::assessment::latest(db, &issue.repo, issue.number, pr_number);
+            match merge::read_evidence(issue, pr_number, latest)?.flatten() {
+                Some(a) => {
+                    let due = remediate::dispatchable(
+                        db,
+                        issue,
+                        pr_number,
+                        head_sha,
+                        config.attempt_cap,
+                    )?;
+                    due && super::evidence::reproduced_at_head(db, snapshot.key(), a.round)?
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    };
+    let remediation_in_force = remediation_in_force || fix_still_due;
     // #404: at the review-round limit nothing was armed, so nothing will
     // re-dispatch, and the hold is the only thing that tells a human. It
     // therefore runs for real even without `--merge` — a hold is not a

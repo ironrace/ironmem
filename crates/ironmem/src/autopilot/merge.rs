@@ -868,6 +868,8 @@ fn execute_guarded(
         gate_green: request.gate_green && !other_commit,
         ..*request
     };
+    // Nor does the evidence.
+    let evidence = evidence.filter(|_| !other_commit);
     // #404: a request that sets `rehearse_other_outcomes` is real for the
     // round-limit hold and for nothing else. `evaluate` returns before
     // anything that writes when a round limit is set, so rehearsing here, in

@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Three reviews in a row set aside because the PR or its base changed are held for a human. A review repeated only for a new base does not use up a second round.
   - An interrupted review still counts as context. The next reviewer sees its unanswered objections, even after a push. The review tier never drops while the head and review settings stay the same, and risk that a reviewer reported outlives a change of settings.
   - A correctness or security finding on a passing vote that no check confirmed or ruled out holds for a human. The hold stays through later reviews of that head until its check settles it.
-  - A newly armed fix is withdrawn if the merge guard finds the PR changed or cannot read it. Any fix is withdrawn if its PR closes, merges or is replaced, or if every reviewer in a newer review of the same commit passes it, hosted Codex excepted. New findings on the same commit replace the old ones.
+  - If a reviewer or check was cut off, or its result could not be saved, every review of that commit holds for a human until the next push.
+  - A newly armed fix is withdrawn if the merge guard finds the PR changed or cannot read it. Any fix is withdrawn if its PR closes, merges or is replaced, or if every reviewer in a newer review of the same commit passes it, hosted Codex excepted. A fix for a defect that a check reproduced stays until the next push. New findings on the same commit replace the old ones.
   - If a person merged another commit, Autopilot keeps the worktree and records no green gate for it.
   - Hidden characters such as soft hyphens, tag characters and variation selectors are removed from structured and hosted reviews before they are stored. A collab abandon `reason` with one is refused.
   - Autopilot compares the full PR snapshot once more just before it merges. Require up-to-date branches on GitHub to rule out a base change after that.

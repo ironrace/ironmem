@@ -3753,6 +3753,7 @@ fn a_standalone_merge_records_no_gate_for_another_commit() {
         ironmem::autopilot::merge::merges_for_issue(&f.database(), &IssueRef::new(REPO, 17))
             .unwrap();
     assert!(!merges.last().unwrap().gate_green, "{merges:?}");
+    assert!(merge["evidence"].is_null(), "{merge}");
 }
 
 #[test]
@@ -4326,7 +4327,10 @@ fn hidden_characters_never_reach_storage_or_split_a_secret() {
     );
     executable(
         &path,
-        &muse.replace("muse independent", &format!("key {secret}\u{e0041} end")),
+        &muse.replace(
+            "muse independent",
+            &format!("key {secret}\u{e0041} x\u{200b}Bearer abcdefgh1234 end"),
+        ),
     );
     let review = f.run(false, &[]).to_string();
     assert!(
@@ -4335,6 +4339,7 @@ fn hidden_characters_never_reach_storage_or_split_a_secret() {
     );
     assert!(!review.contains("J0k1L2m3N4o5P6q7R8"), "{review}");
     assert!(!review.contains('\u{e0041}') && !review.contains('\u{200b}'));
+    assert!(!review.contains("abcdefgh1234"), "{review}");
 }
 
 #[test]
@@ -4364,6 +4369,7 @@ fn a_reproduction_that_could_not_be_saved_still_holds() {
         let f = Fixture::new("bad.md");
         let mut args = repro_args(&f);
         args.push("--merge");
+        arm_for(&f, 42);
         sql(
             &f,
             "CREATE TRIGGER reject_check BEFORE INSERT ON drawers
@@ -4383,7 +4389,7 @@ fn a_reproduction_that_could_not_be_saved_still_holds() {
         let cargo = fs::read_to_string(f.bin.join("cargo")).unwrap();
         executable(
             &f.bin.join("cargo"),
-            &cargo.replace("-e bad.md", "-e no.md"),
+            &cargo.replace("[ ! -e fix.md ]", "false"),
         );
         if base_moves {
             snapshot_with_new_base(&f);
@@ -4393,34 +4399,42 @@ fn a_reproduction_that_could_not_be_saved_still_holds() {
         assert!(
             step["review"]["evidence"]["skipped"]
                 .to_string()
-                .contains("could not save a reproduction"),
+                .contains("no saved result from a run of checks::smoke"),
             "{step}"
         );
         assert_eq!(f.log(), "muse\n");
+        assert!(armed(&f));
     }
 }
 
 #[test]
 fn a_vote_that_could_not_be_saved_holds_after_the_base_moves() {
-    let f = Fixture::new("README.md");
-    f.reviewer("muse", "documentation", "needs_changes");
-    sql(
-        &f,
-        "CREATE TRIGGER no_vote BEFORE INSERT ON drawers
+    for settled_first in [false, true] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        sql(
+            &f,
+            "CREATE TRIGGER no_vote BEFORE INSERT ON drawers
          WHEN NEW.content LIKE '%muse independent%'
          BEGIN SELECT RAISE(ABORT, 'vote write failed'); END;",
-    );
-    let first = advance_with_problems(&f, &["--merge"]);
-    assert_eq!(
-        first["advanced"][0]["review"]["retry"]["reason"], "vote_not_saved",
-        "{first}"
-    );
-    sql(&f, "DROP TRIGGER no_vote");
-    f.reviewer("muse", "documentation", "pass");
-    snapshot_with_new_base(&f);
-    let step = f.full(true, &["--merge"]);
-    assert_eq!(f.latest().round, 2);
-    assert_held_unmerged(&f, &step);
+        );
+        let first = advance_with_problems(&f, &["--merge"]);
+        assert_eq!(
+            first["advanced"][0]["review"]["retry"]["reason"], "vote_not_saved",
+            "{first}"
+        );
+        sql(&f, "DROP TRIGGER no_vote");
+        f.reviewer("muse", "documentation", "pass");
+        if settled_first {
+            // Only a rehearsed hold, so nobody was told.
+            f.full(true, &[]);
+            assert_eq!(f.latest().state, assessment::State::Held);
+        }
+        snapshot_with_new_base(&f);
+        let step = f.full(true, &["--merge"]);
+        assert_eq!(f.latest().round, 2);
+        assert_held_unmerged(&f, &step);
+    }
 }
 
 #[test]
@@ -4582,6 +4596,11 @@ fn a_pr_reopened_during_its_review_is_reviewed_again() {
         "{result}"
     );
     assert!(!f.bin.join("blocked").exists(), "{result}");
+    executable(&path, &claude);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(f.log(), "claude\nmuse\n");
+    assert_eq!(f.latest().state, assessment::State::Held, "{step}");
+    assert_eq!(f.latest().round, 1);
 }
 
 #[test]
@@ -4593,4 +4612,129 @@ fn a_landing_without_an_assessment_records_no_green_gate() {
     let issue = IssueRef::new(REPO, 17);
     let records = ironmem::autopilot::merge::merges_for_issue(&f.database(), &issue).unwrap();
     assert!(!records.last().unwrap().gate_green);
+}
+
+#[test]
+fn a_review_that_was_set_aside_does_not_clear_a_reproduction() {
+    let f = Fixture::new("bad.md");
+    let args = repro_args(&f);
+    f.run(false, &args);
+    assert_eq!(f.latest().checks.len(), 1);
+    // The next head fixes it, but the issue is edited during that review.
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    f.push("fix.md", "main");
+    let before = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+    let edited = before.replace(r#""body":"text""#, r#""body":"other""#);
+    fs::write(f.bin.join("edited"), edited).unwrap();
+    // Two files are over the Standard size limit, so Opus reviews them.
+    let claude = fs::read_to_string(f.bin.join("claude")).unwrap();
+    executable(
+        &f.bin.join("claude"),
+        &format!("{claude}cat \"$dir/edited\" > \"$dir/snapshot\"\n"),
+    );
+    let review = f.run(false, &args[2..]);
+    assert_eq!(
+        f.latest().state,
+        assessment::State::Held,
+        "{} {review}",
+        f.log()
+    );
+    let checks = assessment::check_results(&f.database(), &f.latest().key, 2).unwrap();
+    assert_eq!(
+        checks[0].verification.outcome,
+        ironmem::autopilot::focused::Outcome::NotReproduced
+    );
+    // The head after that brings the defect back.
+    executable(&f.bin.join("claude"), &claude);
+    git(&path, &["rm", "-q", "fix.md"]);
+    f.push("more.md", "main");
+    let review = f.run(false, &args[2..]);
+    assert_eq!(f.latest().round, 3);
+    assert_eq!(
+        review["evidence"]["checks"][0]["outcome"], "reproduced",
+        "{review}"
+    );
+    assert_ne!(review["outcome"]["verdict"], "pass");
+}
+
+#[test]
+fn an_interrupted_check_holds_its_commit_even_after_another_push() {
+    let f = Fixture::new("bad.md");
+    let mut args = repro_args(&f);
+    args.push("--merge");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    let first = worktree::resolve_commit(&path, "HEAD").unwrap();
+    // Every write fails from the moment the check starts, as in an outage.
+    let cargo = fs::read_to_string(f.bin.join("cargo")).unwrap();
+    sql(
+        &f,
+        "CREATE TABLE outage (down INTEGER);
+         CREATE TRIGGER no_update BEFORE UPDATE ON drawers WHEN EXISTS (SELECT 1 FROM outage)
+         BEGIN SELECT RAISE(ABORT, 'storage down'); END;
+         CREATE TRIGGER no_insert BEFORE INSERT ON drawers WHEN EXISTS (SELECT 1 FROM outage)
+         BEGIN SELECT RAISE(ABORT, 'storage down'); END;",
+    );
+    let down = format!(
+        "sqlite3 '{}' 'INSERT INTO outage VALUES (1);'",
+        f.db.display()
+    );
+    executable(
+        &f.bin.join("cargo"),
+        &cargo.replacen(
+            "#!/bin/sh\n",
+            &format!("#!/bin/sh\nPATH=/usr/bin:/bin {down}\n"),
+            1,
+        ),
+    );
+    let result = advance_with_problems(&f, &args);
+    assert!(
+        result["problems"].to_string().contains("storage down"),
+        "{result}"
+    );
+    sql(&f, "DROP TRIGGER no_update; DROP TRIGGER no_insert;");
+    // From now on the check passes. A push goes by, and is then undone.
+    executable(
+        &f.bin.join("cargo"),
+        &cargo.replace("[ ! -e fix.md ]", "false"),
+    );
+    f.push("more.md", "main");
+    f.full(true, &args[..4]);
+    git(&path, &["reset", "-q", "--hard", &first]);
+    f.publish("main");
+    let step = f.full(true, &args);
+    assert_eq!(f.latest().key.head, first);
+    assert_held_unmerged(&f, &step);
+}
+
+#[test]
+fn a_fix_for_a_reproduced_defect_keeps_the_issue_in_the_queue() {
+    let f = Fixture::new("bad.md");
+    let mut args = repro_args(&f);
+    args.extend(["--remediate", "--merge"]);
+    assert_eq!(f.full(true, &args)["remediation"]["arm"], "armed");
+    // The base moves and the replay can no longer decide.
+    snapshot_with_new_base(&f);
+    executable(&f.bin.join("cargo"), "#!/bin/sh\nexit 1\n");
+    let step = f.full(true, &args);
+    assert_eq!(f.latest().round, 2, "{step}");
+    assert_eq!(step["merge"]["rehearsed"], true, "{step}");
+    assert!(armed(&f) && !f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn an_unreadable_fix_of_a_closed_pr_is_deleted() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    f.full(true, &args);
+    arm_for(&f, 42);
+    sql(
+        &f,
+        "UPDATE drawers SET content = '{' WHERE content LIKE '%old finding%'",
+    );
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "CLOSED")).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    f.full(true, &args);
+    assert!(!armed(&f));
 }

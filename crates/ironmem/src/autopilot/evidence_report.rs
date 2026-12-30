@@ -118,7 +118,7 @@ impl Report {
             else {
                 break;
             };
-            history.push(assessment::check_results(db, &prior.key, n)?);
+            history.push(evidence::replay_checks(db, &prior)?);
         }
         let (mut report, hold) = Self::load_with(db, a, selected, decision, &history)?;
         let earlier = evidence::unverified_findings(db, &a.key, a.round)?;
