@@ -300,33 +300,17 @@ impl History {
     ///
     /// Every round at this same head counts, with the tier it ran at, so
     /// moving the base any number of times or editing the issue never lowers
-    /// it. If the review settings changed, only the risk its reviewers
-    /// reported or carried counts. After a push, only the risk reported in rounds that were
-    /// interrupted since the last judged one still counts.
+    /// it. Risk that a reviewer reported counts for the rest of the PR, since
+    /// a push, a retarget or other settings do not show that it is gone.
     fn tier_floor(&self, key: &SnapshotKey) -> Option<(Tier, u64)> {
         let mut floor: Option<(Tier, u64)> = None;
-        let mut judged = false;
         for (a, votes) in self.rounds.iter().rev() {
-            let same_commit = a.key.same_commit(key);
-            let in_scope = a.key.same_review_scope(key);
-            judged |= in_scope && a.is_judged();
-            if !same_commit && (judged || !in_scope) {
-                continue;
-            }
             let reported = votes
                 .iter()
                 .map(|v| reviewer_risk_floor(v.result.judgment.risk_class))
                 .max();
-            // Other settings can have asked for more depth than these do, but
-            // risk that a reviewer reported earlier still applies.
-            let carried = a
-                .reasons
-                .iter()
-                .filter(|t| same_commit && t.rule.starts_with(CARRIED_TIER))
-                .map(|t| t.tier)
-                .max();
             let ran_at = a.key.same_head(key).then_some(a.tier);
-            if let Some(tier) = reported.max(carried).max(ran_at) {
+            if let Some(tier) = reported.max(ran_at) {
                 if floor.is_none_or(|(best, _)| tier > best) {
                     floor = Some((tier, a.round));
                 }

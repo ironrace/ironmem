@@ -497,6 +497,10 @@ pub struct MergeExecution {
     /// where a label failure is still an `Err`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_error: Option<String>,
+    /// Whether the PR had landed, but another one is, or may be, open on its
+    /// branch. The labels and the worktree are then left for that one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub branch_in_use: bool,
     /// Whether a notification comment was posted.
     pub commented: bool,
     /// Whether a *new* merge record was appended, as against this attempt
@@ -1328,6 +1332,7 @@ fn finish(
     let mut commented = false;
     let mut label_plan = None;
     let mut label_error = None;
+    let mut branch_in_use = false;
     let record_drawer_id;
 
     match (&outcome, request.dry_run) {
@@ -1378,9 +1383,26 @@ fn finish(
             // A label write that fails must not erase the fact that the PR
             // has landed, so it is reported rather than propagated — the
             // same rule as the `Merged` arm.
-            (label_plan, label_error) =
-                split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
-            if !same_landing && repeat.is_none() {
+            // They stay if another PR is open on the branch by now, since they
+            // are about that one.
+            // If that cannot be read, they stay too, and a later pass retries.
+            match gh::has_successor(gh_runner, request.issue, request.pr_number) {
+                Ok(false) => {
+                    (label_plan, label_error) = split_label_result(labels::set_exclusive_label(
+                        gh_runner,
+                        request.issue,
+                        None,
+                    ));
+                }
+                Ok(true) => branch_in_use = true,
+                Err(error) => {
+                    branch_in_use = true;
+                    label_error = Some(format!(
+                        "could not check for another open PR on the branch: {error}"
+                    ));
+                }
+            }
+            if !branch_in_use && !same_landing && repeat.is_none() {
                 gh::comment_on_issue(
                     gh_runner,
                     request.issue,
@@ -1392,7 +1414,7 @@ fn finish(
             // Keep the marker until both the landing record and label
             // clear succeed. A failed edit leaves the issue off the ready
             // list, so only this marker can trigger a later retry.
-            if pending_landing && label_error.is_none() {
+            if pending_landing && !branch_in_use && label_error.is_none() {
                 db.delete_drawer(&super::logical_drawer_id(&deep_marker))?;
             }
         }
@@ -1545,6 +1567,7 @@ fn finish(
         snapshot,
         label_plan,
         label_error,
+        branch_in_use,
         commented,
         record_appended: repeat.is_none(),
         rehearsed: request.dry_run,
@@ -2849,6 +2872,7 @@ mod tests {
         let database = db();
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
             Ok(GhOutput::ok("")),
@@ -2869,6 +2893,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
             Ok(GhOutput::ok("")),
@@ -3351,6 +3376,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
             Ok(GhOutput::ok("")),
@@ -3393,6 +3419,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::failed("", "HTTP 403: Forbidden")),
             Ok(GhOutput::ok("")),
@@ -3444,6 +3471,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
             Ok(GhOutput::ok("")),
@@ -4140,6 +4168,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[]}"#)),
             Ok(GhOutput::ok("")),
             Ok(label_created()),
@@ -5667,6 +5696,7 @@ back in the queue.\n\n\
         store_three_rounds(&database);
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
             Ok(GhOutput::ok("")),
@@ -5684,7 +5714,7 @@ back in the queue.\n\n\
         let plan = exec.label_plan.expect("a landed PR clears the labels");
         assert_eq!(plan.remove, vec!["agent:ready".to_string()]);
         // The PR view, the label read, the label edit, the issue comment.
-        assert_eq!(gh_runner.seen.len(), 4, "seen: {:?}", gh_runner.seen);
+        assert_eq!(gh_runner.seen.len(), 5, "seen: {:?}", gh_runner.seen);
         assert_eq!(real_merge_records(&database), 1);
     }
 }

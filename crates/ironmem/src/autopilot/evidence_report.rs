@@ -76,10 +76,7 @@ impl From<ReviewerResult> for Reviewer {
 }
 
 fn clean(s: &str) -> String {
-    let scrubbed = super::scrub::scrub_and_bound(
-        &super::scrub::strip_hidden(s).0,
-        super::lineage::MAX_LINEAGE_FIELD_CHARS,
-    );
+    let scrubbed = super::scrub::scrub_and_bound(s, super::lineage::MAX_LINEAGE_FIELD_CHARS);
     crate::sanitize::collapse_whitespace_and_control(&scrubbed.text, true)
 }
 

@@ -613,7 +613,9 @@ pub fn release_settled_dispatches(
             .as_ref()
             .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
         // The queue's own two "never again" deferrals, read the same way.
-        let finished = (succeeded && remediate::active_remediation(db, &state.issue)?.is_none())
+        // An ended fix is only there to record an attempt, checked below.
+        let fix = remediate::active_remediation(db, &state.issue)?;
+        let finished = (succeeded && fix.is_none_or(|fix| fix.ended))
             || remediate::attempts_charged(db, &state.issue, cumulative_attempt_n, succeeded)?
                 >= attempt_cap;
         if !finished || state.is_unrecorded(cumulative_attempt_n) {

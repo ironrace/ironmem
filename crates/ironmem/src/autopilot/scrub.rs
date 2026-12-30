@@ -318,7 +318,7 @@ pub fn scrub_secrets(input: &str) -> (String, bool) {
 /// whose paths and ref names (`autopilot/<owner-repo-n>`, a temp directory)
 /// that pass would take for secrets, leaving an error that names nothing.
 pub fn scrub_credentials_and_bound(input: &str, max_chars: usize) -> ScrubOutcome {
-    let (scrubbed, redacted) = redact_credentials(input);
+    let (scrubbed, redacted) = scrub_joined(input, redact_credentials);
     bound(scrubbed, redacted, max_chars)
 }
 
@@ -381,8 +381,19 @@ pub struct ScrubOutcome {
 /// near-boundary secret is still recognized as a whole token rather than
 /// being sliced first and silently surviving as a fragment.
 pub fn scrub_and_bound(input: &str, max_chars: usize) -> ScrubOutcome {
-    let (scrubbed, redacted) = scrub_secrets(input);
+    let (scrubbed, redacted) = scrub_joined(input, scrub_secrets);
     bound(scrubbed, redacted, max_chars)
+}
+
+/// Scrub `input` as it reads once an output has dropped its hidden characters,
+/// which would join what one split. Text without a secret keeps them, for the
+/// caller to escape or drop.
+pub(crate) fn scrub_joined(input: &str, scrub: fn(&str) -> (String, bool)) -> (String, bool) {
+    let (joined, was_hidden) = strip_hidden(input);
+    match scrub(&joined) {
+        (text, found) if found || was_hidden => (text, true),
+        _ => (input.to_owned(), false),
+    }
 }
 
 /// `scrubbed` cut to `max_chars` characters.

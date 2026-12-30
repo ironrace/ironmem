@@ -3638,7 +3638,8 @@ issue agent:blocked, to hand the PR to a human for good"
                 // landed since. An armed record that is no longer active means
                 // the IC pushed the fix and rung 10 will review the new head.
                 let record = remediate::get_remediation(&database, &issue_ref)?;
-                let active = remediate::active_remediation(&database, &issue_ref)?.is_some();
+                let active = remediate::active_remediation(&database, &issue_ref)?
+                    .is_some_and(|fix| !fix.ended);
 
                 if json {
                     println!(
@@ -4158,6 +4159,7 @@ mod tests {
                 remove: vec!["agent:ready".to_string()],
             }),
             label_error: None,
+            branch_in_use: false,
             commented,
             record_appended: true,
             rehearsed,

@@ -1287,6 +1287,18 @@ fn fetch_backlogs(
     backlogs
 }
 
+fn latest_round(
+    db: &Database,
+    issue: &IssueRef,
+    pr: u64,
+) -> Result<Option<(u64, super::snapshot::SnapshotKey)>, MemoryError> {
+    let latest = super::assessment::latest(db, &issue.repo, issue.number, pr);
+    // An unreadable one is the merge guard's to report.
+    Ok(merge::read_evidence(issue, pr, latest)?
+        .flatten()
+        .map(|a| (a.round, a.key)))
+}
+
 /// Carry one issue forward by exactly one step.
 ///
 /// Ordering: look up the PR, review, merge, clean up. Each stage's output is
@@ -1303,8 +1315,10 @@ fn advance_issue_with(
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
+    let mut reviewed_before = None;
     let snapshot = match (reviewer.settings(), &lookup) {
         (Some(settings), PrLookup::Found(pr)) => {
+            reviewed_before = latest_round(db, &candidate.issue, pr.number)?;
             let snapshot = super::coordinator::resolve(
                 gh_runner,
                 &candidate.repo_path,
@@ -1433,7 +1447,16 @@ fn advance_issue_with(
         }
     };
 
-    if let Some(snapshot) = &snapshot {
+    if let (Some(snapshot), PrLookup::Found(pr)) = (&snapshot, &lookup) {
+        // Another controller reviewed a newer version while this one waited.
+        // Reviewing the older one now would retire that paid review.
+        let reviewed = latest_round(db, &candidate.issue, pr.number)?;
+        if reviewed != reviewed_before && reviewed.is_some_and(|(_, key)| key != *snapshot.key()) {
+            return Err(MemoryError::NotReady(format!(
+                "PR #{} changed and was reviewed while this pass waited. The next pass reads it again",
+                pr.number
+            )));
+        }
         step = next_step_for_snapshot(
             db,
             candidate,
@@ -1988,7 +2011,7 @@ fn carry_forward(
         .remediation
         .as_ref()
         .is_some_and(ArmOutcome::in_force)
-        && remediate::active_remediation(db, &candidate.issue)?.is_some();
+        && remediate::active_remediation(db, &candidate.issue)?.is_some_and(|fix| !fix.ended);
     // A later review can hold without asking for the fix again, while the
     // defect its check reproduced still stands. Blocking the issue then would
     // stop the Lead from ever running that fix.
@@ -2010,8 +2033,9 @@ fn carry_forward(
                     due && merge::read_evidence(
                         issue,
                         pr_number,
-                        super::evidence::reproduced_at_head(db, snapshot.key(), a.round),
+                        super::evidence::reproduction_at_head(db, snapshot.key(), a.round),
                     )?
+                    .flatten()
                     .unwrap_or(false)
                 }
                 _ => false,
@@ -2142,7 +2166,9 @@ fn carry_forward(
         }
         _ => false,
     };
-    let cleanup = if landed_this_head && !merges_rehearsed {
+    // Nor if the worktree is another open PR's by now.
+    let landed_alone = landed_this_head && !merges_rehearsed && !execution.branch_in_use;
+    let cleanup = if landed_alone {
         Some(clean_up(db, candidate, config))
     } else {
         None
@@ -2564,39 +2590,50 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
     };
     let mut error = None;
 
-    let claim = dispatch_state::get_claim(db, &candidate.issue).and_then(|claim| {
-        let status = lineage::get_issue_status(db, &candidate.issue)?;
-        Ok((claim, status.map_or(0, |s| s.cumulative_attempt_n)))
-    });
-    // A run that stopped before recording its attempt left this to recover it
-    // from, as `clear-dispatch` and the Lead's release step also hold.
-    if let Ok((Some(claim), attempts)) = &claim {
-        if claim.state.is_unrecorded(*attempts) {
-            let path = worktree::worktree_path(&config.worktree_root, &candidate.issue)
-                .to_string_lossy()
-                .into_owned();
-            return Cleanup {
-                dispatch_state_cleared: false,
-                error: Some(format!(
-                    "cleanup skipped: a finished {} invocation is waiting to be recorded. Its \
-                     dispatch state holds a slot until then. Record it with `ironmem autopilot \
-                     run {} {} --implementer {} --model <model> --title <issue title>`, then \
-                     run `git worktree remove {path}`",
-                    claim.state.implementer.label(),
-                    candidate.issue.repo,
-                    candidate.issue.number,
-                    claim.state.implementer.cli_name(),
-                )),
-                worktree: WorktreeRemoval::Skipped { path },
-            };
+    // A run that stopped before recording its attempt left its state to recover
+    // it from, as `clear-dispatch` and the Lead's release step also hold. If
+    // that cannot be read, there may be one.
+    let claim = dispatch_state::get_claim(db, &candidate.issue)
+        .and_then(|claim| Ok((claim, remediate::dispatch_unfinished(db, &candidate.issue)?)));
+    let path = worktree::worktree_path(&config.worktree_root, &candidate.issue)
+        .to_string_lossy()
+        .into_owned();
+    let (claim, kept) = match claim {
+        Ok((Some(claim), true)) => {
+            let kept = format!(
+                "cleanup skipped: a {} invocation is waiting to be recorded. Its dispatch state holds \
+                 a slot until then. Once it has ended, record it with `ironmem autopilot run {} \
+                 {} --implementer {} --model <model> --title <issue title>` and the same \
+                 database and path options, then run `git worktree remove {path}`",
+                claim.state.implementer.label(),
+                candidate.issue.repo,
+                candidate.issue.number,
+                claim.state.implementer.cli_name(),
+            );
+            (None, Some(kept))
         }
+        Ok((claim, _)) => (claim, None),
+        Err(e) => {
+            let e = super::coordinator::without_record_contents(e);
+            let kept = format!(
+                "cleanup skipped: could not tell whether an invocation still has to be \
+                 recorded: {e}. The worktree {path} is left in place"
+            );
+            (None, Some(kept))
+        }
+    };
+    if let Some(kept) = kept {
+        return Cleanup {
+            dispatch_state_cleared: false,
+            worktree: WorktreeRemoval::Skipped { path },
+            error: Some(kept),
+        };
     }
 
     // Only the exact drawer read, owner token included: one a run wrote
     // since is that run's.
-    let dispatch_state_cleared = match claim.and_then(|(claim, _)| match claim {
-        Some(claim) => dispatch_state::clear_claim_if_unchanged(db, &claim),
-        None => Ok(false),
+    let dispatch_state_cleared = match claim.map_or(Ok(false), |claim| {
+        dispatch_state::clear_claim_if_unchanged(db, &claim)
     }) {
         Ok(cleared) => cleared,
         Err(e) => {
@@ -2764,6 +2801,7 @@ mod tests {
                 snapshot: None,
                 label_plan: None,
                 label_error: None,
+                branch_in_use: false,
                 commented: false,
                 record_appended: false,
                 rehearsed: true,
@@ -3681,6 +3719,19 @@ mod tests {
         assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
         let error = cleanup.error.unwrap();
         assert!(error.contains("waiting to be recorded"), "{error}");
+
+        // Nor if nobody can tell, and its contents are not printed.
+        crate::autopilot::write_current(
+            &db,
+            &dispatch_state::dispatch_state_key(&issue()),
+            r#"{"issue":"private text"}"#,
+        )
+        .unwrap();
+        let cleanup = clean_up(&db, &candidate, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let error = cleanup.error.unwrap();
+        assert!(!error.contains("private text"), "{error}");
         dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
         assert!(clean_up(&db, &candidate, &cfg).dispatch_state_cleared);
     }
@@ -7648,6 +7699,8 @@ skipped: {:?}",
         cfg.merge = true;
         cfg.remediate = true;
         let mut gh = merged_at_the_limit_script(vec![
+            // no other PR is open on the branch
+            ok("[]"),
             // clearing the `agent:*` labels: read, then edit
             ok(r#"{"labels":[{"name":"agent:ready"}]}"#),
             ok(""),
@@ -7672,7 +7725,7 @@ skipped: {:?}",
             .as_ref()
             .expect("a landed PR clears the labels");
         assert_eq!(plan.remove, vec!["agent:ready".to_string()]);
-        assert_eq!(gh.seen.len(), 6, "seen: {:?}", gh.seen);
+        assert_eq!(gh.seen.len(), 7, "seen: {:?}", gh.seen);
 
         let cleanup = advanced
             .cleanup

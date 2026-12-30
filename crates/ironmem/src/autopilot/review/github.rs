@@ -156,13 +156,9 @@ fn call_failure(
 /// Escape each comment after redaction so whitespace in a credential still
 /// matches the scrubber. Literal backslashes must remain distinct from escapes.
 fn inline_comment_line(entry: &str) -> String {
-    use crate::autopilot::scrub::{scrub_secrets, strip_hidden};
-    // Keep the escapes unless a hidden character was hiding a secret.
-    let (joined, was_hidden) = strip_hidden(entry);
-    let (text, _) = match scrub_secrets(&joined) {
-        (text, found) if found || was_hidden => (text, true),
-        _ => scrub_secrets(entry),
-    };
+    use crate::autopilot::scrub::{scrub_joined, scrub_secrets};
+    // Keep the escapes unless there is a secret to redact.
+    let (text, _) = scrub_joined(entry, scrub_secrets);
     let mut line = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {

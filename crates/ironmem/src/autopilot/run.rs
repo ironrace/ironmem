@@ -3065,7 +3065,14 @@ pub fn run_issue(
     // commits to.
     let remediation = remediate::active_remediation(db, issue)?;
     if let Some(existing) = &status {
-        if existing.best_verdict == Some(AttemptOutcome::Success) && remediation.is_none() {
+        // An attempt nobody recorded is recovered first, fix or no fix.
+        let unrecorded = existing_state
+            .as_ref()
+            .is_some_and(|state| state.is_unrecorded(existing.cumulative_attempt_n));
+        if existing.best_verdict == Some(AttemptOutcome::Success)
+            && remediation.is_none()
+            && !unrecorded
+        {
             if config.implementer.recovers_invocations() {
                 // Only the state this run read; see `write_state`.
                 if let Some(claim) = &existing_claim {
@@ -3485,6 +3492,15 @@ pub fn run_issue(
 
     let terminal = loop {
         if recovered_outcome.is_none() {
+            // No fix is left to run. This was only to record the last attempt.
+            if succeeded && remediation.as_ref().is_none_or(|fix| fix.ended) {
+                if remediation.is_some() {
+                    remediate::clear_remediation(db, issue)?;
+                }
+                break TerminalReason::AlreadySucceeded {
+                    commit_sha: status.as_ref().and_then(|s| s.best_commit_sha.clone()),
+                };
+            }
             // Rung 7's escalation, enforced rather than merely reported. Checked
             // inside the loop, not once before it: a supervisor polling
             // alongside a long run can escalate mid-run, and the next dispatch
@@ -10009,6 +10025,63 @@ sleep 0.5
         assert!(
             matches!(&retry.inner.seen[1].session, SessionMode::Resume { session_uuid } if session_uuid == id)
         );
+    }
+
+    #[test]
+    fn an_ended_fix_only_has_its_last_attempt_recorded() {
+        // An operator can also have cleared the fix by hand.
+        for cleared in [false, true] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            lineage::upsert_issue_status(
+                &db,
+                &IssueStatus {
+                    issue: issue(),
+                    best_verdict: Some(AttemptOutcome::Success),
+                    best_commit_sha: Some("a".repeat(40)),
+                    cumulative_attempt_n: 1,
+                },
+            )
+            .unwrap();
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue(),
+                    pr_number: 42,
+                    head_sha: "deadbeef",
+                    findings: Some("bound the retry loop"),
+                    attempt_cap: 5,
+                    max_review_rounds: remediate::DEFAULT_MAX_REVIEW_ROUNDS,
+                },
+            )
+            .unwrap();
+            let native = "11111111-2222-3333-4444-555555555555";
+            let mut state = pending_invocation(Implementer::Codex, &db, &wt, Some(native));
+            state.attempt_n = 1;
+            dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+            // Its PR closed before the Lead recorded that attempt.
+            let withdrawn = remediate::withdraw_remediation(&db, &issue(), 42, None).unwrap();
+            assert!(withdrawn.is_some());
+            if cleared {
+                remediate::clear_remediation(&db, &issue()).unwrap();
+            }
+
+            let mut d = cli_script(Implementer::Codex, vec![met()]);
+            d.recovery = Some(InvocationRecovery::Finished(not_met()));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(
+                matches!(run.terminal, TerminalReason::AlreadySucceeded { .. }),
+                "{:?}",
+                run.terminal
+            );
+            assert!(d.inner.seen.is_empty(), "nothing new is paid for");
+            assert_eq!(lineage::attempts_for_issue(&db, &issue()).unwrap().len(), 1);
+            assert_eq!(remediate::get_remediation(&db, &issue()).unwrap(), None);
+            assert_eq!(
+                dispatch_state::get_dispatch_state(&db, &issue()).unwrap(),
+                None
+            );
+        }
     }
 
     #[test]

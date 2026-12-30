@@ -80,7 +80,8 @@
 //! [`super::advance`] also ends one early, by deleting it, once its PR closes,
 //! merges or is replaced, the merge guard cannot confirm a fix it has just
 //! armed or refreshed, or every reviewer in a newer review of the same commit
-//! passes it. This is rung
+//! passes it. If a paid attempt at it is still to be recorded, it is only
+//! marked `ended` until the Lead has done that. This is rung
 //! 10's lesson 46 pointed at a different question: *the claim is about a
 //! commit, not about a branch or a flag.*
 //!
@@ -346,6 +347,9 @@ pub struct RemediationRecord {
     /// make remediation silently inoperative for any issue whose success
     /// recorded no commit.
     pub armed_at_commit: Option<String>,
+    /// Whether it is over, and kept only so that the Lead can record a paid
+    /// attempt it stopped before recording. Nothing new is dispatched for it.
+    pub ended: bool,
 }
 
 impl RemediationRecord {
@@ -369,6 +373,8 @@ struct RemediationBody {
     armed_after_attempts: u32,
     #[serde(default)]
     armed_at_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended: bool,
 }
 
 fn remediation_key(issue: &IssueRef) -> String {
@@ -429,6 +435,7 @@ pub fn upsert_remediation(
         armed_at: record.armed_at.clone(),
         armed_after_attempts: record.armed_after_attempts,
         armed_at_commit: record.armed_at_commit.clone(),
+        ended: record.ended,
     };
     let content = serde_json::to_string(&body)?;
     // The issue locks of two such repositories differ, so only the
@@ -477,6 +484,7 @@ pub fn get_remediation(
         armed_at: body.armed_at,
         armed_after_attempts: body.armed_after_attempts,
         armed_at_commit: body.armed_at_commit,
+        ended: body.ended,
     }))
 }
 
@@ -565,16 +573,28 @@ pub(super) fn refresh_findings(
 
 /// Whether the Lead ran an attempt at this issue and stopped before recording
 /// it. It recovers that paid attempt only while the issue has a fix to run.
-/// [`super::clear::release_settled_dispatches`] keeps the same ones.
-fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(match dispatch_state::read_dispatch_state(db, issue)? {
         dispatch_state::StateRead::Absent => false,
         dispatch_state::StateRead::Readable(state) => {
-            let status = lineage::get_issue_status(db, issue)?;
+            // Another repository's count would make it look recorded.
+            let status = own_status(db, issue)?;
             state.is_unrecorded(status.map_or(0, |s| s.cumulative_attempt_n))
         }
         dispatch_state::StateRead::Unreadable(_) => true,
     })
+}
+
+/// Delete a fix, or only mark it as ended while a paid attempt at it is still
+/// to be recorded.
+fn end_remediation(db: &Database, mut fix: RemediationRecord) -> Result<(), MemoryError> {
+    if !dispatch_unfinished(db, &fix.issue)? {
+        clear_remediation(db, &fix.issue)?;
+    } else if !fix.ended {
+        fix.ended = true;
+        upsert_remediation(db, &fix)?;
+    }
+    Ok(())
 }
 
 /// End a fix that no longer applies: clear the record only if it is for this
@@ -590,15 +610,16 @@ pub(super) fn withdraw_remediation(
     else {
         return Ok(None);
     };
-    if dispatch_unfinished(db, issue)? {
-        tracing::info!(issue = %issue.canonical(), pr = pr_number, "a fix that no longer applies stays armed until its dispatch is recovered");
+    let ended_before = fix.ended;
+    let head_sha = fix.head_sha.clone();
+    end_remediation(db, fix)?;
+    if ended_before {
         return Ok(None);
     }
-    clear_remediation(db, issue)?;
     tracing::info!(issue = %issue.canonical(), pr = pr_number, "withdrew a fix that no longer applies");
     Ok(Some(ArmOutcome::Withdrawn {
         pr_number,
-        head_sha: fix.head_sha,
+        head_sha,
     }))
 }
 
@@ -610,7 +631,9 @@ pub(super) fn dispatchable(
     head_sha: &str,
     attempt_cap: u32,
 ) -> Result<bool, MemoryError> {
-    if !active_remediation(db, issue)?.is_some_and(|fix| fix.is_for(pr_number, Some(head_sha))) {
+    if !active_remediation(db, issue)?
+        .is_some_and(|fix| !fix.ended && fix.is_for(pr_number, Some(head_sha)))
+    {
         return Ok(false);
     }
     // Counted as the queue counts them, since that is what decides.
@@ -654,6 +677,11 @@ pub(super) fn withdraw_for_ended_pr(
 /// the remediation's own cap — see [`attempts_charged`]), and not the passage
 /// of time. The cap is what ends an unproductive one, and the
 /// cap is checked by the callers that can act on it.
+///
+/// One that [`super::advance`] ended while a paid attempt was still to be
+/// recorded is returned too, with `ended` set, so that the queue admits the
+/// issue and [`super::run::run_issue`] records the attempt. The run deletes it
+/// then, and dispatches nothing.
 pub fn active_remediation(
     db: &Database,
     issue: &IssueRef,
@@ -929,14 +957,15 @@ pub fn arm_remediation(db: &Database, request: &ArmRequest) -> Result<ArmOutcome
     let rounds = u32::try_from(review_rounds(db, request.issue, request.pr_number)?.len())
         .unwrap_or(u32::MAX);
     if rounds >= limit {
-        if get_remediation(db, request.issue)?.is_some() {
-            clear_remediation(db, request.issue)?;
+        if let Some(fix) = get_remediation(db, request.issue)? {
+            end_remediation(db, fix)?;
         }
         return Ok(ArmOutcome::RoundLimitReached { rounds, limit });
     }
 
     let existing = get_remediation(db, request.issue)?;
-    if let Some(existing) = existing.filter(|r| r.is_for(request.pr_number, Some(request.head_sha)))
+    if let Some(existing) =
+        existing.filter(|r| !r.ended && r.is_for(request.pr_number, Some(request.head_sha)))
     {
         return Ok(ArmOutcome::AlreadyArmed {
             pr_number: existing.pr_number,
@@ -963,6 +992,7 @@ pub fn arm_remediation(db: &Database, request: &ArmRequest) -> Result<ArmOutcome
         armed_at: chrono::Utc::now().to_rfc3339(),
         armed_after_attempts: cumulative_attempt_n,
         armed_at_commit,
+        ended: false,
     };
     upsert_remediation(db, &record)?;
     Ok(ArmOutcome::Armed {
@@ -1056,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fix_with_an_unfinished_dispatch_is_not_withdrawn() {
+    fn a_withdrawn_fix_stays_only_to_record_its_unfinished_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         // The last attempt, whether it is recorded, and whether it launched a
         // supervised invocation. Only one that ran and is not recorded counts.
@@ -1095,12 +1125,30 @@ mod tests {
             };
             dispatch_state::upsert_dispatch_state(&db, &dispatch).unwrap();
             let withdrawn = withdraw_remediation(&db, &issue(), 12, None).unwrap();
-            assert_eq!(withdrawn.is_none(), kept, "{attempt_n} {launched} {state}");
-            assert_eq!(
-                active_remediation(&db, &issue()).unwrap().is_some(),
-                kept,
-                "{attempt_n} {launched} {state}"
-            );
+            let case = format!("{attempt_n} {launched} {state}");
+            assert!(withdrawn.is_some(), "{case}");
+            // Kept only to record the attempt from, and never dispatched.
+            let fix = active_remediation(&db, &issue()).unwrap();
+            assert_eq!(fix.map(|fix| fix.ended), kept.then_some(true), "{case}");
+            assert!(!dispatchable(&db, &issue(), 12, HEAD, 5).unwrap(), "{case}");
+            let again = withdraw_remediation(&db, &issue(), 12, None).unwrap();
+            assert_eq!(again, None, "{case}");
+            if kept {
+                let armed = arm_remediation(
+                    &db,
+                    &ArmRequest {
+                        issue: &issue(),
+                        pr_number: 12,
+                        head_sha: HEAD,
+                        findings: Some("finding"),
+                        attempt_cap: 5,
+                        max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+                    },
+                );
+                // A new review can ask for the fix again.
+                assert!(matches!(armed.unwrap(), ArmOutcome::Armed { .. }));
+                assert!(dispatchable(&db, &issue(), 12, HEAD, 5).unwrap());
+            }
         }
     }
 

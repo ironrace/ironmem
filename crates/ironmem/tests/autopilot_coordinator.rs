@@ -337,6 +337,9 @@ echo 'test result: ok. 1 passed; 0 failed;'
         );
         assert_eq!(f.log(), "claude\n");
         assert_eq!(f.latest().checks.len(), 1);
+        // Its empty output would hold too, so the reason has to say which.
+        let reason = r["evidence"]["checks"][0]["reason"].as_str().unwrap_or("");
+        assert_eq!(reason == "timeout", timed_out, "{r}");
         assert_eq!(
             f.latest().state,
             if timed_out {
@@ -2848,10 +2851,10 @@ fn an_interrupted_objection_and_its_risk_survive_a_new_head() {
     let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
     assert!(prompt.contains("muse independent"), "{prompt}");
     assert!(step["merge"]["hold"].is_string(), "{step}");
-    // That round is judged, so the next one starts from its own diff.
+    // That round is judged, but the reported risk still counts.
     f.push("again.md", "main");
     f.run(false, &[]);
-    assert_ne!(f.latest().tier, Tier::Deep);
+    assert_eq!(f.latest().tier, Tier::Deep);
 }
 
 #[test]
@@ -4003,18 +4006,6 @@ fn an_old_finding_does_not_turn_a_unanimous_objection_into_a_hold() {
 }
 
 #[test]
-fn a_push_leaves_the_old_heads_findings_behind() {
-    let f = Fixture::new("README.md");
-    pass_with_unverified_finding(&f, "documentation", &[]);
-    f.run(false, &[]);
-    assert_eq!(f.latest().state, assessment::State::Held);
-    f.reviewer("muse", "documentation", "pass");
-    f.push("more.md", "main");
-    let review = f.run(false, &f.check());
-    assert_eq!(review["outcome"]["verdict"], "pass", "{review}");
-}
-
-#[test]
 fn a_standalone_merge_asks_to_finish_an_unfinished_review() {
     let f = Fixture::new("README.md");
     f.reviewer("muse", "logic", "pass");
@@ -5072,4 +5063,148 @@ fn an_issue_edited_after_the_last_vote_reaches_a_human_even_with_a_fix_armed() {
         assert_eq!(f.latest().state, assessment::State::Held, "{result}");
         assert_eq!(f.bin.join("blocked").exists(), edit == 3, "{result}");
     }
+}
+
+#[test]
+fn risk_from_a_finished_review_survives_a_push() {
+    let f = Fixture::new("README.md");
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "security", "pass");
+    }
+    f.run(false, &[]);
+    assert_eq!(f.latest().tier, Tier::Deep);
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "documentation", "pass");
+    }
+    for file in ["more.md", "again.md"] {
+        f.push(file, "main");
+        let step = f.full(true, &["--merge"]);
+        assert_eq!(f.latest().tier, Tier::Deep, "{step}");
+        assert!(step["merge"]["hold"].is_string(), "{step}");
+        let _ = fs::remove_file(f.bin.join("blocked"));
+    }
+}
+
+#[test]
+fn an_unverified_finding_survives_a_push_until_its_check_settles_it() {
+    for checks in [&[][..], &["checks::smoke"][..]] {
+        let f = Fixture::new("README.md");
+        pass_with_unverified_finding(&f, "documentation", checks);
+        f.run(false, &[]);
+        assert_eq!(f.latest().state, assessment::State::Held);
+        f.reviewer("muse", "documentation", "pass");
+        f.push("more.md", "main");
+        let step = f.full(true, &["--merge"]);
+        assert_eq!(f.latest().round, 2);
+        assert_held_unmerged(&f, &step);
+        let toolchain = &f.check()[2..];
+        f.push("again.md", "main");
+        let _ = fs::remove_file(f.bin.join("blocked"));
+        f.run(false, toolchain);
+        assert_eq!(f.latest().round, 3);
+        let settled = f.latest().state == assessment::State::Complete;
+        assert_eq!(settled, !checks.is_empty(), "{checks:?}");
+    }
+}
+
+#[test]
+fn a_missing_round_reaches_a_human_even_with_a_fix_armed() {
+    let f = Fixture::new("bad.md");
+    let mut args = repro_args(&f);
+    args.extend(["--merge", "--remediate"]);
+    f.full(true, &args);
+    f.reviewer("muse", "documentation", "pass");
+    // The check passes now, but this commit still needs its fix.
+    let cargo = fs::read_to_string(f.bin.join("cargo")).unwrap();
+    executable(
+        &f.bin.join("cargo"),
+        &cargo.replace("[ ! -e fix.md ]", "false"),
+    );
+    snapshot_with_new_base(&f);
+    f.full(true, &args);
+    assert_eq!(f.latest().round, 2);
+    assert!(armed(&f) && !f.bin.join("blocked").exists());
+    sql(
+        &f,
+        "DELETE FROM drawers WHERE json_valid(content)
+         AND json_extract(content, '$.round') = 1
+         AND json_extract(content, '$.required_roles') IS NOT NULL;",
+    );
+    let step = f.full(true, &args);
+    assert_eq!(step["merge"]["hold"], "missing_evidence", "{step}");
+    assert!(f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn an_old_landing_leaves_the_pr_that_replaced_it_alone() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let replaced = fs::read_to_string(f.bin.join("pr"))
+        .unwrap()
+        .replace("42", "43");
+    fs::write(f.bin.join("pr_after"), replaced).unwrap();
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
+    // The branch is listed once with #42, which then lands, and #43 opens.
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let once = gh.replace(
+        r#"*) cat "$FIX/pr";; esac;;"#,
+        r#"*) cat "$FIX/pr"; cp "$FIX/pr_after" "$FIX/pr";; esac;;"#,
+    );
+    assert_ne!(gh, once);
+    executable(&f.bin.join("gh"), &once);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["outcome"], "already_merged", "{step}");
+    assert!(step["cleanup"].is_null(), "{step}");
+    assert!(worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)).exists());
+    let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(!log.contains("--remove-label"), "{log}");
+}
+
+#[test]
+fn a_pass_that_waited_does_not_retire_a_newer_review() {
+    let f = Fixture::new("README.md");
+    let names = ["snapshot", "pr", "view"];
+    let old = names.map(|name| fs::read_to_string(f.bin.join(name)).unwrap());
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    let first = worktree::resolve_commit(&path, "HEAD").unwrap();
+    f.push("more.md", "main");
+    fs::copy(f.bin.join("snapshot"), f.bin.join("newer")).unwrap();
+    for (name, text) in names.iter().zip(&old) {
+        fs::write(f.bin.join(name), text).unwrap();
+    }
+    lineage::upsert_issue_status(
+        &f.database(),
+        &IssueStatus {
+            issue: IssueRef::new(REPO, 17),
+            best_verdict: Some(AttemptOutcome::Success),
+            best_commit_sha: Some(first),
+            cumulative_attempt_n: 1,
+        },
+    )
+    .unwrap();
+    // Another controller reviews the push after this pass read the PR.
+    let review = f.command(false, &["--json"]);
+    let review: Vec<_> = std::iter::once(review.get_program())
+        .chain(review.get_args())
+        .map(|arg| format!("'{}'", arg.to_str().unwrap()))
+        .collect();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let raced = gh.replace(
+        r#""api graphql") cat "$FIX/snapshot";;"#,
+        &format!(
+            r#""api graphql") cat "$FIX/snapshot"
+    if [ -e "$FIX/newer" ]; then mv "$FIX/newer" "$FIX/snapshot"
+      MUSE_API_KEY=dummy {} > "$FIX/other.log" 2>&1; fi;;"#,
+            review.join(" ")
+        ),
+    );
+    assert_ne!(gh, raced);
+    executable(&f.bin.join("gh"), &raced);
+    let result = advance_with_problems(&f, &[]);
+    let other = fs::read_to_string(f.bin.join("other.log")).unwrap();
+    let problems = result["problems"].to_string();
+    assert!(problems.contains("was reviewed while"), "{result} {other}");
+    assert_eq!(f.latest().round, 1, "{other}");
+    assert_eq!(f.log(), "claude\n", "only the other controller paid");
 }

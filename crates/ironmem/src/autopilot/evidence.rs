@@ -536,10 +536,10 @@ fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidenc
                 .all(|n| outcome(n) == Some(&Outcome::NotReproduced)))
 }
 
-/// Every defect a passing vote reported about this head, up to and including
+/// Every defect a passing vote reported about this PR, up to and including
 /// round `through`, that no check has settled since. It holds the PR for a
-/// human until a check settles it or the head changes. A new base, new issue
-/// text or a later clean vote does not clear it.
+/// human until a check settles it. A push, a new base, new issue text or a
+/// later clean vote does not clear it, since none shows that it is gone.
 pub(super) fn unverified_findings(
     db: &crate::db::schema::Database,
     key: &super::snapshot::SnapshotKey,
@@ -552,9 +552,6 @@ pub(super) fn unverified_findings(
         let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
             continue;
         };
-        if a.key.head != key.head {
-            continue;
-        }
         let reviews = assessment::review_results(db, &a.key, round)?;
         // A pass from a review that was set aside settles nothing. One from
         // the review still in progress does.
@@ -579,24 +576,36 @@ pub(super) fn reproduced_at_head(
     key: &super::snapshot::SnapshotKey,
     through: u64,
 ) -> Result<bool, crate::error::MemoryError> {
+    Ok(reproduction_at_head(db, key, through)?.unwrap_or(true))
+}
+
+/// The same, but `None` if a missing round or a lost check result leaves it
+/// unknown.
+pub(super) fn reproduction_at_head(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Option<bool>, crate::error::MemoryError> {
     use crate::autopilot::assessment;
+    let mut reproduced = false;
     for round in 1..=through {
         let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
-            return Ok(true);
+            return Ok(None);
         };
-        if a.key.head == key.head
-            && (a
-                .missing_or_skipped
-                .iter()
-                .any(|m| super::coordinator::lost_check(m))
-                || assessment::check_results(db, &a.key, round)?
-                    .iter()
-                    .any(|c| c.verification.outcome == Outcome::Reproduced))
-        {
-            return Ok(true);
+        if a.key.head != key.head {
+            continue;
         }
+        if a.missing_or_skipped
+            .iter()
+            .any(|m| super::coordinator::lost_check(m))
+        {
+            return Ok(None);
+        }
+        reproduced |= assessment::check_results(db, &a.key, round)?
+            .iter()
+            .any(|c| c.verification.outcome == Outcome::Reproduced);
     }
-    Ok(false)
+    Ok(Some(reproduced))
 }
 
 /// Whether every required vote is in and a reported defect is still

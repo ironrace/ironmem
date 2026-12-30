@@ -1687,6 +1687,21 @@ pub fn open_pr_for_branch(
     }
 }
 
+/// Whether an open PR other than `pr` is on this issue's branch. The issue's
+/// labels, fix and worktree are then that one's.
+pub(super) fn has_successor(
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+    pr: u64,
+) -> Result<bool, MemoryError> {
+    let branch = super::worktree::branch_name(issue);
+    Ok(match open_pr_for_branch(gh, &issue.repo, &branch)? {
+        PrLookup::None => false,
+        PrLookup::Found(open) => open.number != pr,
+        PrLookup::Ambiguous { .. } => true,
+    })
+}
+
 /// Every pull request ever opened on `head_branch`, open or not, oldest
 /// number first.
 ///
