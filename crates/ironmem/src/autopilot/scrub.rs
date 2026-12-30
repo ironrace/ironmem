@@ -228,7 +228,10 @@ static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 ///
 /// Returns the text and whether anything was redacted.
 pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
-    let hidden = crate::sanitize::is_forgeable_invisible;
+    // A report drops control characters too, which would join what one split.
+    let hidden = |c: char| {
+        crate::sanitize::is_forgeable_invisible(c) || (c.is_control() && !c.is_whitespace())
+    };
     let mut joined = String::with_capacity(text.len());
     let mut gaps = Vec::new();
     for c in text.chars() {
@@ -514,6 +517,8 @@ mod tests {
             "x\u{200b}Bea\u{200b}rer\u{200b}abcdefgh end".to_string(),
             "9\u{200b}my_password\u{200b}=\u{200b}abcdefgh end".to_string(),
             "x\u{200b}/Us\u{200b}ers/abcdefgh end".to_string(),
+            "Bea\u{0}rer abcdefgh1234 end".to_string(),
+            "x\u{1b}Bea\u{180b}rer\u{7f}abcdefgh end".to_string(),
             "x\u{200b}KEY=\"1 2\u{200b}KEY=3\"abcdefgh end".to_string(),
             format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
         ]

@@ -138,11 +138,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::dispatch_state;
 use super::lineage::{self, AttemptOutcome};
 use super::merge::{self, MergeHold};
 use super::review::{self, RecordedReviewSummary, ReviewVerdict};
 use super::scrub::scrub_and_bound;
+use crate::autopilot::dispatch_state;
 use crate::autopilot::{read_current, validate_repo, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
@@ -392,8 +392,7 @@ fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, Memo
 }
 
 /// This issue's status. Like the fix, it can be stored under a key that
-/// another repository shares, and that one's successes and attempts say
-/// nothing about this issue.
+/// another repository shares, and that one's success does not end this fix.
 fn own_status(
     db: &Database,
     issue: &IssueRef,
@@ -564,22 +563,15 @@ pub(super) fn refresh_findings(
     })
 }
 
-/// Whether the Lead started this fix and stopped before recording the result.
-/// It recovers that paid attempt only while the issue has a fix to run.
-fn dispatch_unfinished(
-    db: &Database,
-    issue: &IssueRef,
-    fix: &RemediationRecord,
-) -> Result<bool, MemoryError> {
-    let time = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+/// Whether the Lead ran an attempt at this issue and stopped before recording
+/// it. It recovers that paid attempt only while the issue has a fix to run.
+/// [`super::clear::release_settled_dispatches`] keeps the same ones.
+fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(match dispatch_state::read_dispatch_state(db, issue)? {
         dispatch_state::StateRead::Absent => false,
         dispatch_state::StateRead::Readable(state) => {
-            // One from before the fix was armed is not for it.
-            match (time(&state.started_at), time(&fix.armed_at)) {
-                (Some(started), Some(armed)) => started >= armed,
-                _ => true,
-            }
+            let status = lineage::get_issue_status(db, issue)?;
+            state.is_unrecorded(status.map_or(0, |s| s.cumulative_attempt_n))
         }
         dispatch_state::StateRead::Unreadable(_) => true,
     })
@@ -598,7 +590,7 @@ pub(super) fn withdraw_remediation(
     else {
         return Ok(None);
     };
-    if dispatch_unfinished(db, issue, &fix)? {
+    if dispatch_unfinished(db, issue)? {
         tracing::info!(issue = %issue.canonical(), pr = pr_number, "a fix that no longer applies stays armed until its dispatch is recovered");
         return Ok(None);
     }
@@ -621,7 +613,8 @@ pub(super) fn dispatchable(
     if !active_remediation(db, issue)?.is_some_and(|fix| fix.is_for(pr_number, Some(head_sha))) {
         return Ok(false);
     }
-    let status = own_status(db, issue)?;
+    // Counted as the queue counts them, since that is what decides.
+    let status = lineage::get_issue_status(db, issue)?;
     let attempts = status.as_ref().map_or(0, |s| s.cumulative_attempt_n);
     let succeeded = status.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
     Ok(attempts_charged(db, issue, attempts, succeeded)? < attempt_cap)
@@ -1064,40 +1057,51 @@ mod tests {
 
     #[test]
     fn a_fix_with_an_unfinished_dispatch_is_not_withdrawn() {
-        let db = db();
-        succeeded(&db, 1, Some(HEAD));
-        arm(&db, HEAD, Some("finding"), 5);
-        let armed = get_remediation(&db, &issue()).unwrap().unwrap().armed_at;
-        let armed = chrono::DateTime::parse_from_rfc3339(&armed).unwrap();
-        let dispatch = |minutes| {
-            let state = dispatch_state::DispatchState {
-                implementer: crate::autopilot::implementer::Implementer::Claude,
+        let dir = tempfile::tempdir().unwrap();
+        // The last attempt, whether it is recorded, and whether it launched a
+        // supervised invocation. Only one that ran and is not recorded counts.
+        for (attempt_n, launched, state, kept) in [
+            (1, true, "dispatching", true),
+            (1, true, "paused-infrastructure-failure", true),
+            (1, false, "paused-daily-budget", false),
+            (0, true, "dispatching", false),
+        ] {
+            let db = db();
+            succeeded(&db, 1, Some(HEAD));
+            arm(&db, HEAD, Some("finding"), 5);
+            let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(dir.path());
+            // The shared fixture is for another issue, which its paths name.
+            let artifacts = serde_json::to_string(&artifacts)
+                .unwrap()
+                .replace("owner-repo-42", &issue().slug());
+            let artifacts = serde_json::from_str(&artifacts).unwrap();
+            let dispatch = dispatch_state::DispatchState {
+                implementer: crate::autopilot::implementer::Implementer::Codex,
                 native_session_id: None,
-                invocation_artifacts: None,
+                invocation_artifacts: if launched { Some(artifacts) } else { None },
                 issue: issue(),
                 worktree_path: "/tmp/w".into(),
                 ic_session_name: "ic".into(),
                 dispatch_class: "documentation".into(),
-                attempt_n: 2,
-                state: "running".into(),
-                started_at: (armed + chrono::Duration::minutes(minutes)).to_rfc3339(),
-                session_uuid: "11111111-2222-3333-4444-555555555555".into(),
+                attempt_n,
+                state: state.into(),
+                started_at: "2026-12-30T00:00:00Z".into(),
+                session_uuid: String::new(),
                 turn_n: 1,
-                session_claimed: true,
+                session_claimed: false,
                 session_model: None,
                 resume_refusals: 0,
                 signing_held: false,
             };
-            dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
-        };
-        dispatch(1);
-        assert_eq!(withdraw_remediation(&db, &issue(), 12, None).unwrap(), None);
-        assert!(active_remediation(&db, &issue()).unwrap().is_some());
-        // One left from before the fix was armed has nothing to do with it.
-        dispatch(-1);
-        assert!(withdraw_remediation(&db, &issue(), 12, None)
-            .unwrap()
-            .is_some());
+            dispatch_state::upsert_dispatch_state(&db, &dispatch).unwrap();
+            let withdrawn = withdraw_remediation(&db, &issue(), 12, None).unwrap();
+            assert_eq!(withdrawn.is_none(), kept, "{attempt_n} {launched} {state}");
+            assert_eq!(
+                active_remediation(&db, &issue()).unwrap().is_some(),
+                kept,
+                "{attempt_n} {launched} {state}"
+            );
+        }
     }
 
     #[test]
@@ -1154,7 +1158,8 @@ mod tests {
         let fix = get_remediation(&db, &ours).unwrap().unwrap();
         assert_eq!(fix.findings.as_deref(), Some("our finding"));
 
-        // Their newer success and spent attempts are not ours.
+        // Their newer success does not end our fix. The queue does count their
+        // attempts, so it would not dispatch it.
         upsert_issue_status(
             &db,
             &IssueStatus {
@@ -1166,7 +1171,8 @@ mod tests {
         )
         .unwrap();
         assert!(active_remediation(&db, &ours).unwrap().is_some());
-        assert!(dispatchable(&db, &ours, 12, HEAD, 5).unwrap());
+        assert!(!dispatchable(&db, &ours, 12, HEAD, 5).unwrap());
+        assert!(dispatchable(&db, &ours, 12, HEAD, 99).unwrap());
 
         // A broken field does not make the record ownerless.
         let key = remediation_key(&ours);

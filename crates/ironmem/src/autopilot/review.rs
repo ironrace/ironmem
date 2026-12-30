@@ -2239,7 +2239,10 @@ impl Retry {
     pub(super) fn new(reason: RetryReason, detail: impl AsRef<str>) -> Self {
         Self {
             reason,
-            detail: one_line(detail.as_ref(), MAX_LINEAGE_FIELD_CHARS),
+            detail: one_line(
+                &super::scrub::scrub_secrets(&super::scrub::strip_hidden(detail.as_ref()).0).0,
+                MAX_LINEAGE_FIELD_CHARS,
+            ),
         }
     }
 }
@@ -2689,8 +2692,8 @@ impl PrReview {
 /// stderr, which names the failure; the `--json` report carries more.
 const MAX_ADVANCE_LINE_ERROR_CHARS: usize = 300;
 
-/// A reviewer's text as one entry of [`PrReview::text_report`]: every
-/// control character is dropped, every line break (a newline, a carriage
+/// A reviewer's text as one entry of [`PrReview::text_report`]: a tab becomes
+/// a space, every other control character is dropped, every line break (a newline, a carriage
 /// return, or one of Unicode's line and paragraph separators) starts a new
 /// line, blank lines go, and each line after the first is indented six
 /// spaces. The report's own fields sit at two, so reviewer text can neither
@@ -2699,6 +2702,8 @@ fn report_entry(text: &str) -> String {
     text.split(is_line_break)
         .map(|line| {
             line.chars()
+                // Dropped, it could join the halves of a secret.
+                .map(|c| if c == '\t' { ' ' } else { c })
                 .filter(|c| !c.is_control() && !crate::sanitize::is_forgeable_invisible(*c))
                 .collect::<String>()
                 .trim()
@@ -4919,6 +4924,7 @@ not json at all
         assert_eq!(one_line("  padded  ", 80), "padded");
         assert_eq!(one_line("a\u{202E}b\u{200B}c", 80), "abc");
         assert_eq!(report_entry("a\u{202E}b\u{200B}c"), "abc");
+        assert_eq!(report_entry("Bea\trer\u{7}x"), "Bea rerx");
         assert_eq!(one_line("abcde", 5), "abcde");
         assert_eq!(one_line("abcdef", 5), "abcd…");
         // Counted in characters, not bytes.

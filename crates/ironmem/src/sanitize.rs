@@ -161,9 +161,9 @@ pub fn sanitize_harness(value: &str) -> String {
 /// whitespace have been collapsed.
 pub fn is_forgeable_invisible(ch: char) -> bool {
     matches!(ch,
-        // Soft hyphen, grapheme joiner, Arabic letter mark and Mongolian vowel
-        // separator.
-        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180E}'
+        // Soft hyphen, grapheme joiner, Arabic letter mark, and the Mongolian
+        // variation selectors and vowel separator.
+        '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{180B}'..='\u{180F}'
         // Hangul fillers, which are letters that render as nothing.
         | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
         // Zero-width space/non-joiner/joiner and the bidi marks.
@@ -175,8 +175,8 @@ pub fn is_forgeable_invisible(ch: char) -> bool {
         | '\u{2060}'..='\u{206F}'
         // Variation selectors, which can also carry hidden data.
         | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}'
-        // Zero-width no-break space / BOM.
-        | '\u{FEFF}'
+        // Zero-width no-break space / BOM, and the interlinear annotation marks.
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
         // Tag characters, which can spell out hidden text.
         | '\u{E0000}'..='\u{E007F}'
     )

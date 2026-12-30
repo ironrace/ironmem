@@ -93,6 +93,12 @@ impl DispatchState {
         self.phase().is_some_and(DispatchPhase::is_parked)
     }
 
+    /// Whether it names an invocation whose attempt is not in lineage yet, given
+    /// the issue's recorded attempts. Dropping it would lose a paid attempt.
+    pub(crate) fn is_unrecorded(&self, cumulative_attempt_n: u32) -> bool {
+        self.invocation_artifacts.is_some() && cumulative_attempt_n <= self.attempt_n
+    }
+
     /// Refuse a combination no harness writes: a Claude state carrying
     /// supervised-CLI invocation artifacts, whose artifacts every Claude path
     /// would silently ignore. Checked where a state is written and where one

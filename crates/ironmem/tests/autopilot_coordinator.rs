@@ -331,7 +331,8 @@ echo 'test result: ok. 1 passed; 0 failed;'
                 "--toolchain-bin",
                 f.bin.to_str().unwrap(),
                 "--verification-timeout-secs",
-                "1",
+                // Only the case that must time out gets a short deadline.
+                if timed_out { "1" } else { "60" },
             ],
         );
         assert_eq!(f.log(), "claude\n");
@@ -5033,5 +5034,42 @@ fn a_pr_that_keeps_changing_reaches_a_human_even_with_a_fix_armed() {
         let result: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(armed(&f), "{result}");
         assert_eq!(f.bin.join("blocked").exists(), changes == 3, "{result}");
+    }
+}
+
+#[test]
+fn an_issue_edited_after_the_last_vote_reaches_a_human_even_with_a_fix_armed() {
+    let f = Fixture::new("bad.md");
+    let mut args = repro_args(&f);
+    args.extend(["--merge", "--remediate"]);
+    f.full(true, &args);
+    assert!(armed(&f));
+    f.reviewer("muse", "documentation", "pass");
+    let reviewers: Vec<_> = ["muse", "claude"]
+        .map(|name| f.bin.join(name))
+        .into_iter()
+        .map(|path| (fs::read_to_string(&path).unwrap(), path))
+        .collect();
+    for edit in 0..=3 {
+        // The first edit is only there to start a new review.
+        let snapshot = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+        let mut v: Value = serde_json::from_str(&snapshot).unwrap();
+        v["data"]["repository"]["issue"]["body"] = json!(format!("edit {edit}"));
+        if edit == 0 {
+            fs::write(f.bin.join("snapshot"), v.to_string()).unwrap();
+            continue;
+        }
+        fs::write(f.bin.join("edited"), v.to_string()).unwrap();
+        for (script, path) in &reviewers {
+            executable(
+                path,
+                &format!("{script}cat \"$dir/edited\" > \"$dir/snapshot\"\n"),
+            );
+        }
+        let out = f.command(true, &args).arg("--json").output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(f.latest().round, 1 + edit, "{result}");
+        assert_eq!(f.latest().state, assessment::State::Held, "{result}");
+        assert_eq!(f.bin.join("blocked").exists(), edit == 3, "{result}");
     }
 }

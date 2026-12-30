@@ -2564,19 +2564,46 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
     };
     let mut error = None;
 
+    let claim = dispatch_state::get_claim(db, &candidate.issue).and_then(|claim| {
+        let status = lineage::get_issue_status(db, &candidate.issue)?;
+        Ok((claim, status.map_or(0, |s| s.cumulative_attempt_n)))
+    });
+    // A run that stopped before recording its attempt left this to recover it
+    // from, as `clear-dispatch` and the Lead's release step also hold.
+    if let Ok((Some(claim), attempts)) = &claim {
+        if claim.state.is_unrecorded(*attempts) {
+            let path = worktree::worktree_path(&config.worktree_root, &candidate.issue)
+                .to_string_lossy()
+                .into_owned();
+            return Cleanup {
+                dispatch_state_cleared: false,
+                error: Some(format!(
+                    "cleanup skipped: a finished {} invocation is waiting to be recorded. Its \
+                     dispatch state holds a slot until then. Record it with `ironmem autopilot \
+                     run {} {} --implementer {} --model <model> --title <issue title>`, then \
+                     run `git worktree remove {path}`",
+                    claim.state.implementer.label(),
+                    candidate.issue.repo,
+                    candidate.issue.number,
+                    claim.state.implementer.cli_name(),
+                )),
+                worktree: WorktreeRemoval::Skipped { path },
+            };
+        }
+    }
+
     // Only the exact drawer read, owner token included: one a run wrote
     // since is that run's.
-    let dispatch_state_cleared =
-        match dispatch_state::get_claim(db, &candidate.issue).and_then(|claim| match claim {
-            Some(claim) => dispatch_state::clear_claim_if_unchanged(db, &claim),
-            None => Ok(false),
-        }) {
-            Ok(cleared) => cleared,
-            Err(e) => {
-                error = Some(format!("could not clear the dispatch state: {e}"));
-                false
-            }
-        };
+    let dispatch_state_cleared = match claim.and_then(|(claim, _)| match claim {
+        Some(claim) => dispatch_state::clear_claim_if_unchanged(db, &claim),
+        None => Ok(false),
+    }) {
+        Ok(cleared) => cleared,
+        Err(e) => {
+            error = Some(format!("could not clear the dispatch state: {e}"));
+            false
+        }
+    };
 
     let worktree = match worktree::remove_worktree(
         &candidate.repo_path,
@@ -3635,6 +3662,26 @@ mod tests {
             .unwrap()
             .is_some());
         drop(held);
+
+        // Nor while an attempt is still to be recorded from it.
+        let run = tempfile::tempdir().unwrap();
+        let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(run.path());
+        let artifacts = serde_json::to_string(&artifacts)
+            .unwrap()
+            .replace("owner-repo-42", &issue().slug());
+        let unrecorded = crate::autopilot::DispatchState {
+            implementer: crate::autopilot::implementer::Implementer::Codex,
+            invocation_artifacts: Some(serde_json::from_str(&artifacts).unwrap()),
+            attempt_n: 9,
+            ..state.clone()
+        };
+        dispatch_state::upsert_dispatch_state(&db, &unrecorded).unwrap();
+        let cleanup = clean_up(&db, &candidate, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let error = cleanup.error.unwrap();
+        assert!(error.contains("waiting to be recorded"), "{error}");
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
         assert!(clean_up(&db, &candidate, &cfg).dispatch_state_cleared);
     }
 

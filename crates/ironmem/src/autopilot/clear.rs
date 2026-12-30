@@ -616,9 +616,7 @@ pub fn release_settled_dispatches(
         let finished = (succeeded && remediate::active_remediation(db, &state.issue)?.is_none())
             || remediate::attempts_charged(db, &state.issue, cumulative_attempt_n, succeeded)?
                 >= attempt_cap;
-        let unrecorded =
-            state.invocation_artifacts.is_some() && cumulative_attempt_n <= state.attempt_n;
-        if !finished || unrecorded {
+        if !finished || state.is_unrecorded(cumulative_attempt_n) {
             continue;
         }
         // Exactly the drawer judged as scanned, owner token included, and

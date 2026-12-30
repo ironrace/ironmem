@@ -1466,7 +1466,7 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
                 WorktreeRemoval::Removed { path } => println!("    worktree removed: {path}"),
                 WorktreeRemoval::Absent => println!("    worktree: nothing to remove"),
                 WorktreeRemoval::Skipped { path } => println!(
-                    "    worktree SKIPPED (a controller holds the issue): {path} is left in place"
+                    "    worktree SKIPPED (the issue is still in use): {path} is left in place"
                 ),
                 WorktreeRemoval::DirtyRefused { path } => println!(
                     "    worktree KEPT (uncommitted changes the merge did not include): {path}"

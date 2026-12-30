@@ -338,14 +338,17 @@ impl History {
     /// Reviews of this head, newest first and in a row, that never counted
     /// because the base moved or the issue was edited. Only such a change
     /// starts another round before this one is settled, so a round needs no
-    /// marker to say so. One can be missing if a write failed.
+    /// marker to say so. One can be missing if a write failed. A round whose
+    /// last vote came in after the change is settled, and does carry one.
     fn set_aside(&self, key: &SnapshotKey) -> usize {
         self.rounds
             .iter()
             .rev()
             .map(|(a, _)| a)
             .filter(|a| a.has_votes())
-            .take_while(|a| a.key.same_head(key) && !a.is_settled())
+            .take_while(|a| {
+                a.key.same_head(key) && (!a.is_settled() || (outdated(a) && !kept_changing(a)))
+            })
             .count()
     }
 
@@ -1143,9 +1146,11 @@ fn before_settling(
             }
             // Every vote is in, but for another commit or other requirements.
             // Settle that as a hold, so the verdict never counts.
+            // It counts towards the limit like any other change.
             Ok(Live::Changed) => {
+                let last = history.set_aside(snapshot.key()) + 1 >= MAX_SET_ASIDE;
                 let mut missing = p.a.missing_or_skipped.clone();
-                missing.push(PR_CHANGED.into());
+                missing.push(if last { KEEPS_CHANGING } else { PR_CHANGED }.into());
                 assessment::mark_incomplete(db, &p.a.key, p.a.round, missing)?;
                 p.a = latest(db, snapshot.key())?;
                 return Ok(None);
