@@ -3648,6 +3648,7 @@ issue agent:blocked, to hand the PR to a human for good"
                             "issue": issue_ref.canonical(),
                             "armed": record.is_some(),
                             "in_force": active,
+                            "ended": record.as_ref().is_some_and(|r| r.ended),
                             "pr_number": record.as_ref().map(|r| r.pr_number),
                             "head_sha": record.as_ref().map(|r| r.head_sha.clone()),
                             "armed_at": record.as_ref().map(|r| r.armed_at.clone()),
@@ -3670,6 +3671,9 @@ after {n} attempt(s)",
                                 issue = issue_ref.canonical(),
                                 state = if active {
                                     "IN FORCE"
+                                } else if record.ended {
+                                    "ended, but its last attempt is not recorded yet (the next \
+`autopilot run` for the issue records it)"
                                 } else {
                                     "superseded (a newer success has landed)"
                                 },

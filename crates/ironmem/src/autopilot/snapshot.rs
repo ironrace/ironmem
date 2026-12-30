@@ -68,6 +68,8 @@ impl SnapshotKey {
         updated
             .requirements_sha256
             .clone_from(&live.requirements_sha256);
+        // An upgrade does not answer what an earlier round reported.
+        updated.policy_version = live.policy_version;
         &updated == live
     }
 }

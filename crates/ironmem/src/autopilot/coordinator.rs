@@ -754,6 +754,11 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
     latest(db, &a.key)
 }
 
+/// Fail if a round that the next review builds on is missing or unreadable.
+pub(super) fn check_history(db: &Database, key: &SnapshotKey) -> Result<(), MemoryError> {
+    History::load(db, key).map(drop)
+}
+
 fn initialize(
     db: &Database,
     snapshot: &Snapshot,

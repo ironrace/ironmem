@@ -5208,3 +5208,126 @@ fn a_pass_that_waited_does_not_retire_a_newer_review() {
     assert_eq!(f.latest().round, 1, "{other}");
     assert_eq!(f.log(), "claude\n", "only the other controller paid");
 }
+
+#[test]
+fn a_successful_merge_leaves_the_pr_that_replaced_it_alone() {
+    for replaced in [false, true] {
+        let f = Fixture::new("README.md");
+        f.run(false, &[]);
+        let pr = fs::read_to_string(f.bin.join("pr")).unwrap();
+        let after = if replaced {
+            pr.replace("42", "43")
+        } else {
+            "[]".into()
+        };
+        fs::write(f.bin.join("pr_after"), after).unwrap();
+        // #43 opens on the same branch while #42 is merged.
+        let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+        let raced = gh.replace(
+            r#"  "pr view")"#,
+            r#"  "pr merge") cp "$FIX/pr_after" "$FIX/pr"
+    sed 's/"OPEN"/"MERGED"/' "$FIX/view" > "$FIX/landed"; mv "$FIX/landed" "$FIX/view";;
+  "pr view")"#,
+        );
+        assert_ne!(gh, raced);
+        executable(&f.bin.join("gh"), &raced);
+        let step = f.full(true, &["--merge"]);
+        assert_eq!(step["merge"]["outcome"], "merged", "{step}");
+        assert_eq!(step["cleanup"].is_null(), replaced, "{step}");
+        let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+        assert_eq!(path.exists(), replaced, "{step}");
+        let log = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert_eq!(log.contains("--remove-label"), !replaced, "{log}");
+    }
+}
+
+#[test]
+fn a_missing_round_reaches_a_human_after_the_base_moves() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    snapshot_with_new_base(&f);
+    f.run(false, &[]);
+    assert_eq!(f.latest().round, 2);
+    sql(
+        &f,
+        "DELETE FROM drawers WHERE json_valid(content)
+         AND json_extract(content, '$.round') = 1
+         AND json_extract(content, '$.required_roles') IS NOT NULL;",
+    );
+    snapshot_with_new_base(&f);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["hold"], "missing_evidence", "{step}");
+    assert!(f.bin.join("blocked").exists(), "{step}");
+    assert_eq!(f.latest().round, 2);
+}
+
+#[test]
+fn a_review_from_an_earlier_policy_is_done_again_with_its_reported_risk() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "security", "pass");
+    f.reviewer("claude", "documentation", "pass");
+    f.run(false, &[]);
+    assert_eq!(f.latest().tier, Tier::Deep);
+    f.reviewer("muse", "documentation", "pass");
+    snapshot_with_new_base(&f);
+    f.run(false, &[]);
+    assert_eq!(f.latest().round, 2);
+    // As the earlier policy left them: round 2 did not carry the risk over.
+    sql(
+        &f,
+        "UPDATE drawers SET content = replace(content, '\"policy_version\":2', '\"policy_version\":1');
+         UPDATE drawers SET content = json_set(content, '$.tier', 'standard')
+         WHERE json_valid(content) AND json_extract(content, '$.round') = 2
+         AND json_extract(content, '$.required_roles') IS NOT NULL;",
+    );
+    assert_eq!(f.latest().tier, Tier::Standard);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(f.latest().round, 3, "{step}");
+    assert_eq!(f.latest().tier, Tier::Deep, "{step}");
+    assert!(step["merge"]["hold"].is_string(), "{step}");
+}
+
+#[test]
+fn a_human_landing_leaves_the_pr_that_replaced_it_alone() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    assert_eq!(f.full(true, &args)["merge"]["hold"], "deep_human_required");
+    let pr = fs::read_to_string(f.bin.join("pr")).unwrap();
+    fs::write(f.bin.join("pr_after"), pr.replace("42", "43")).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
+    // The branch has no open PR when first listed, and #43 right after.
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let once = gh.replace(
+        r#"*) cat "$FIX/pr";; esac;;"#,
+        r#"*) cat "$FIX/pr"; cp "$FIX/pr_after" "$FIX/pr";; esac;;"#,
+    );
+    assert_ne!(gh, once);
+    executable(&f.bin.join("gh"), &once);
+    let step = f.full(true, &args);
+    assert_eq!(step["merge"]["outcome"], "already_merged", "{step}");
+    assert!(step["cleanup"].is_null(), "{step}");
+    assert!(worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17)).exists());
+    assert!(f.bin.join("blocked").exists());
+}
+
+#[test]
+fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.full(true, &["--remediate"]);
+    assert!(armed(&f));
+    let issue = IssueRef::new(REPO, 17);
+    let status = lineage::get_issue_status(&f.database(), &issue).unwrap();
+    f.push("more.md", "main");
+    // A person pushed it, so the Lead's own last success is unchanged.
+    lineage::upsert_issue_status(&f.database(), &status.unwrap()).unwrap();
+    assert!(armed(&f));
+    let mut args = f.check().to_vec();
+    args.push("--remediate");
+    let step = f.full(true, &args);
+    assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{step}");
+    assert!(!armed(&f), "{step}");
+}

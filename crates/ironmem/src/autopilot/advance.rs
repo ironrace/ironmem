@@ -749,10 +749,15 @@ fn next_step_for_snapshot(
         head_sha: pr.head_sha.clone(),
         gate_green,
     };
-    let assessment = if key.is_some() {
+    let assessment = if let Some(key) = key {
         let Some(valid) = merge::read_evidence(&candidate.issue, pr.number, assessment)? else {
             return Ok(merge_step());
         };
+        // Nor can a new review replace an earlier round that is gone.
+        let history = super::coordinator::check_history(db, key);
+        if merge::read_evidence(&candidate.issue, pr.number, history)?.is_none() {
+            return Ok(merge_step());
+        }
         valid
     } else {
         assessment?
@@ -1148,7 +1153,8 @@ fn reconcile_held(
         risk_label: None,
         green_commit_sha: Some(green),
     };
-    let label_cleared = execution.label_error.is_none();
+    // Another PR on the branch by now keeps the labels and the worktree.
+    let label_cleared = execution.label_error.is_none() && !execution.branch_in_use;
     let mut advanced = Advanced {
         issue: issue.clone(),
         dispatch_class: "unclassified".into(),
@@ -1823,6 +1829,13 @@ fn carry_forward(
                 }
                 decision
             }
+            // Sent straight to the merge guard because an earlier round is
+            // gone. It holds for a human.
+            _ if advanced.review.is_none()
+                && matches!(advanced.step, AdvanceStep::Merge { .. }) =>
+            {
+                super::evidence::Decision::Hold
+            }
             // The PR closed or merged. The merge guard records that, whatever
             // state the review was left in.
             _ if advanced.review.as_ref().is_some_and(|r| {
@@ -1846,7 +1859,9 @@ fn carry_forward(
         return Ok(());
     }
     if obsolete_fix {
-        end_fix(db, advanced, pr_number, Some(head_sha), problems);
+        // One armed for an earlier head too: this review passed what a push
+        // made of it.
+        end_fix(db, advanced, pr_number, None, problems);
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
@@ -2599,6 +2614,14 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
         .to_string_lossy()
         .into_owned();
     let (claim, kept) = match claim {
+        Ok((Some(claim), _)) if !remediate::same_issue(&claim.state.issue, &candidate.issue) => {
+            let kept = format!(
+                "cleanup skipped: {} shares this issue's worktree path and has a dispatch \
+                 there, so {path} is left in place",
+                claim.state.issue.canonical(),
+            );
+            (None, Some(kept))
+        }
         Ok((Some(claim), true)) => {
             let kept = format!(
                 "cleanup skipped: a {} invocation is waiting to be recorded. Its dispatch state holds \
@@ -3720,6 +3743,25 @@ mod tests {
         let error = cleanup.error.unwrap();
         assert!(error.contains("waiting to be recorded"), "{error}");
 
+        // Nor while another repository, which shares the key and the worktree
+        // path, has a dispatch there. Its count of attempts is not this one's.
+        let shared = |repo: &str| Candidate {
+            issue: IssueRef::new(repo, 7),
+            ..candidate.clone()
+        };
+        let (ours, theirs) = (shared("a-b/c"), shared("a/b-c"));
+        assert_eq!(ours.issue.slug(), theirs.issue.slug());
+        let other = crate::autopilot::DispatchState {
+            issue: theirs.issue.clone(),
+            ..state.clone()
+        };
+        dispatch_state::upsert_dispatch_state(&db, &other).unwrap();
+        let cleanup = clean_up(&db, &ours, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let kept = dispatch_state::get_dispatch_state(&db, &theirs.issue).unwrap();
+        assert_eq!(kept.map(|state| state.issue), Some(theirs.issue));
+
         // Nor if nobody can tell, and its contents are not printed.
         crate::autopilot::write_current(
             &db,
@@ -4786,6 +4828,8 @@ mod tests {
             unprotected(),
             no_rules(),
             ok("merged"),
+            // no other PR is open on the branch
+            ok("[]"),
             // clearing the `agent:*` labels: read, then edit
             ok(r#"{"labels":[{"name":"agent:ready"}]}"#),
             ok(""),

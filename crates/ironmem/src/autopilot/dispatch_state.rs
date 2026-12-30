@@ -571,7 +571,8 @@ pub(crate) enum Parsed {
 pub(crate) fn parse_dispatch_state(raw: &str) -> Parsed {
     match state_from_content(raw) {
         Ok(state) => Parsed::Readable(Box::new(state)),
-        Err(e) => Parsed::Unreadable(e.to_string()),
+        // A parse error can quote the record, which can hold private text.
+        Err(e) => Parsed::Unreadable(super::coordinator::without_record_contents(e).to_string()),
     }
 }
 
@@ -669,16 +670,20 @@ pub(crate) fn scan_dispatch_states(
                 scan.states.push(claim.state.clone());
                 scan.claims.push((drawer.content.clone(), claim));
             }
-            // Scrubbed and bounded once, here: a parse error can quote the
-            // drawer, and every reader (the queue, reconcile, the tick's
-            // problems) reports it.
+            // Scrubbed and bounded once, here, without the drawer's own text:
+            // every reader (the queue, reconcile, the tick's problems)
+            // reports it.
             Err(why) => scan.unreadable.push((
                 drawer
                     .source_file
                     .strip_prefix(crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX)
                     .unwrap_or(&drawer.source_file)
                     .to_string(),
-                super::scrub::scrub_and_bound(&why.to_string(), UNREADABLE_REASON_CHARS).text,
+                super::scrub::scrub_and_bound(
+                    &super::coordinator::without_record_contents(why).to_string(),
+                    UNREADABLE_REASON_CHARS,
+                )
+                .text,
             )),
         }
     }
@@ -1286,6 +1291,25 @@ mod tests {
         assert!(claim_if_unchanged(&db, Some(&claim), &theirs).unwrap());
         assert!(!clear_raw_dispatch_state_if_unchanged(&db, &issue, raw).unwrap());
         assert!(get_claim(&db, &issue).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unreadable_dispatch_state_is_reported_without_its_contents() {
+        let db = Database::open_in_memory().unwrap();
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        upsert_dispatch_state(&db, &sample(&issue, 1)).unwrap();
+        let raw = raw_dispatch_state(&db, &issue).unwrap().unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        body["implementer"] = "a private name".into();
+        write_current(&db, &dispatch_state_key(&issue), &body.to_string()).unwrap();
+        let scan = scan_dispatch_states(&db, 10).unwrap();
+        let StateRead::Unreadable(read) = read_dispatch_state(&db, &issue).unwrap() else {
+            panic!("an unknown harness reads as unreadable");
+        };
+        for why in [&scan.unreadable[0].1, &read] {
+            assert!(why.contains("invalid stored record"), "{why}");
+            assert!(!why.contains("private"), "{why}");
+        }
     }
 
     #[test]

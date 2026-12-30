@@ -1364,8 +1364,7 @@ fn finish(
             // has to be told about it; the label is retried on the next
             // pass, which now recognises the PR as `AlreadyMerged` and
             // clears the labels then.
-            (label_plan, label_error) =
-                split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
+            (label_plan, label_error, branch_in_use) = clear_landed_labels(gh_runner, request);
         }
         // Same terminal state as a merge Autopilot performed itself: the
         // work has landed, so no `agent:*` label should keep the issue in
@@ -1383,26 +1382,10 @@ fn finish(
             // A label write that fails must not erase the fact that the PR
             // has landed, so it is reported rather than propagated — the
             // same rule as the `Merged` arm.
-            // They stay if another PR is open on the branch by now, since they
-            // are about that one.
-            // If that cannot be read, they stay too, and a later pass retries.
-            match gh::has_successor(gh_runner, request.issue, request.pr_number) {
-                Ok(false) => {
-                    (label_plan, label_error) = split_label_result(labels::set_exclusive_label(
-                        gh_runner,
-                        request.issue,
-                        None,
-                    ));
-                }
-                Ok(true) => branch_in_use = true,
-                Err(error) => {
-                    branch_in_use = true;
-                    label_error = Some(format!(
-                        "could not check for another open PR on the branch: {error}"
-                    ));
-                }
-            }
-            if !branch_in_use && !same_landing && repeat.is_none() {
+            (label_plan, label_error, branch_in_use) = clear_landed_labels(gh_runner, request);
+            // Only a PR known to be open keeps the issue from being told.
+            let replaced = branch_in_use && label_error.is_none();
+            if !replaced && !same_landing && repeat.is_none() {
                 gh::comment_on_issue(
                     gh_runner,
                     request.issue,
@@ -1573,6 +1556,28 @@ fn finish(
         rehearsed: request.dry_run,
         record_drawer_id,
     })
+}
+
+/// Clear every `agent:*` label of an issue whose PR landed. They stay if
+/// another PR is open on the branch by now, since they are about that one. If
+/// that cannot be read they stay too, and a later pass retries. Returns the
+/// label plan, what failed, and whether another PR is, or may be, open.
+fn clear_landed_labels(
+    gh_runner: &mut dyn GhRunner,
+    request: &MergeRequest,
+) -> (Option<labels::LabelPlan>, Option<String>, bool) {
+    match gh::has_successor(gh_runner, request.issue, request.pr_number) {
+        Ok(false) => {
+            let (plan, error) =
+                split_label_result(labels::set_exclusive_label(gh_runner, request.issue, None));
+            (plan, error, false)
+        }
+        Ok(true) => (None, None, true),
+        Err(error) => {
+            let error = format!("could not check for another open PR on the branch: {error}");
+            (None, Some(error), true)
+        }
+    }
 }
 
 /// The round-limit hold's notice (#404): a local record that its comment is
@@ -2789,6 +2794,7 @@ mod tests {
             Ok(unprotected()),
             Ok(no_rules()),
             Ok(GhOutput::ok("merged")),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
         ]);
@@ -3466,6 +3472,24 @@ mod tests {
     }
 
     #[test]
+    fn a_landing_is_announced_even_if_the_branch_cannot_be_listed() {
+        let database = db();
+        store_review(&database, 7, Some(HEAD), pass_outcome());
+        let mut gh_runner = ScriptedGh::new(vec![
+            Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::failed("", "HTTP 403: rate limit")),
+            Ok(GhOutput::ok("")),
+        ]);
+
+        let exec = execute_merge(&database, &mut gh_runner, &request(false)).unwrap();
+
+        assert!(exec.commented && exec.branch_in_use);
+        assert!(exec.label_error.is_some());
+        let body = gh_runner.seen.last().unwrap().join(" ");
+        assert!(body.contains("could **not** be cleared"), "{body}");
+    }
+
+    #[test]
     fn an_already_merged_pr_clears_its_labels_before_it_says_it_did() {
         let database = db();
         store_review(&database, 7, Some(HEAD), pass_outcome());
@@ -3882,6 +3906,7 @@ mod tests {
             Ok(no_rules()),
             Err(MemoryError::Validation("gh timed out after 60s".into())),
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
         ]);
@@ -3910,6 +3935,7 @@ mod tests {
             // the re-read: GitHub says it is merged, and that outranks the
             // exit code
             Ok(pr_view_ok("MERGED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[{"name":"agent:ready"}]}"#)),
             Ok(GhOutput::ok("")),
         ]);

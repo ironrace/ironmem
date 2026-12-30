@@ -399,14 +399,14 @@ fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, Memo
 
 /// This issue's status. Like the fix, it can be stored under a key that
 /// another repository shares, and that one's success does not end this fix.
-fn own_status(
+pub(super) fn own_status(
     db: &Database,
     issue: &IssueRef,
 ) -> Result<Option<lineage::IssueStatus>, MemoryError> {
     Ok(lineage::get_issue_status(db, issue)?.filter(|status| same_issue(&status.issue, issue)))
 }
 
-fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
+pub(super) fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
     a.canonical().eq_ignore_ascii_case(&b.canonical())
 }
 
@@ -576,6 +576,8 @@ pub(super) fn refresh_findings(
 pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(match dispatch_state::read_dispatch_state(db, issue)? {
         dispatch_state::StateRead::Absent => false,
+        // Another repository's, under the key they share.
+        dispatch_state::StateRead::Readable(state) if !same_issue(&state.issue, issue) => false,
         dispatch_state::StateRead::Readable(state) => {
             // Another repository's count would make it look recorded.
             let status = own_status(db, issue)?;

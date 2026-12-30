@@ -618,7 +618,9 @@ pub fn release_settled_dispatches(
         let finished = (succeeded && fix.is_none_or(|fix| fix.ended))
             || remediate::attempts_charged(db, &state.issue, cumulative_attempt_n, succeeded)?
                 >= attempt_cap;
-        if !finished || state.is_unrecorded(cumulative_attempt_n) {
+        // Another repository's count would make it look recorded.
+        let own = remediate::own_status(db, &state.issue)?;
+        if !finished || state.is_unrecorded(own.map_or(0, |s| s.cumulative_attempt_n)) {
             continue;
         }
         // Exactly the drawer judged as scanned, owner token included, and
