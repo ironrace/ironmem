@@ -4965,3 +4965,73 @@ fn a_deep_landing_never_carries_another_commits_evidence() {
     assert_eq!(step["merge"]["outcome"], "already_merged", "{step}");
     assert!(step["merge"]["evidence"].is_null(), "{step}");
 }
+
+#[test]
+fn a_stale_listing_does_not_end_the_fix_of_the_pr_that_replaced_it() {
+    for resolves in [true, false] {
+        let f = Fixture::new("README.md");
+        // Another controller armed this for the PR that replaced #42 after
+        // this pass had listed the branch.
+        arm_for(&f, 43);
+        let replaced = fs::read_to_string(f.bin.join("pr"))
+            .unwrap()
+            .replace("42", "43");
+        fs::write(f.bin.join("pr_after"), replaced).unwrap();
+        let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+        let once = gh.replace(
+            r#"*) cat "$FIX/pr";; esac;;"#,
+            r#"*) cat "$FIX/pr"; cp "$FIX/pr_after" "$FIX/pr";; esac;;"#,
+        );
+        assert_ne!(gh, once);
+        executable(&f.bin.join("gh"), &once);
+        if !resolves {
+            let path = f.bin.join("snapshot");
+            let mut body: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            body["data"]["repository"]["pullRequest"]["baseRef"]["target"]["oid"] =
+                json!("e".repeat(40));
+            fs::write(&path, body.to_string()).unwrap();
+        }
+        let result = advance_with_problems(&f, &["--remediate"]);
+        let fix = remediate::active_remediation(&f.database(), &IssueRef::new(REPO, 17)).unwrap();
+        assert_eq!(fix.map(|fix| fix.pr_number), Some(43), "{result}");
+        assert!(!f.bin.join("log").exists(), "{result}");
+    }
+}
+
+#[test]
+fn an_unconfirmed_review_does_not_end_a_fix() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.full(true, &["--remediate"]);
+    assert!(armed(&f));
+    // The same commit is reviewed again. Everyone passes it, but with a
+    // finding nobody could check, and the base moves.
+    pass_with_unverified_finding(&f, "documentation", &[]);
+    move_base_during_review(&f);
+    f.full(true, &["--remediate", "--verification-timeout-secs", "61"]);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    assert!(armed(&f));
+}
+
+#[test]
+fn a_pr_that_keeps_changing_reaches_a_human_even_with_a_fix_armed() {
+    let f = Fixture::new("bad.md");
+    let mut args = repro_args(&f);
+    args.extend(["--merge", "--remediate"]);
+    f.full(true, &args);
+    assert!(armed(&f));
+    f.reviewer("muse", "documentation", "pass");
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    for changes in 1..=3 {
+        // A new base starts a new review, and the base moves again during it.
+        snapshot_with_new_base(&f);
+        executable(&f.bin.join("muse"), &muse);
+        move_base_during_review(&f);
+        let out = f.command(true, &args).arg("--json").output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(armed(&f), "{result}");
+        assert_eq!(f.bin.join("blocked").exists(), changes == 3, "{result}");
+    }
+}

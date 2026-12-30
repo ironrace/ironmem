@@ -197,7 +197,7 @@ impl Assessment {
 
 fn clean(text: &str) -> String {
     super::scrub::scrub_and_bound(
-        &super::scrub::strip_hidden(text),
+        &super::scrub::strip_hidden(text).0,
         super::lineage::MAX_LINEAGE_FIELD_CHARS,
     )
     .text
@@ -210,7 +210,7 @@ pub(super) fn hosted_notice(pr: u64) -> String {
 // Hosted comments are flattened individually at collection. Preserve whole
 // comments that fit, even when an earlier one exceeds the entire allowance.
 pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
-    let (text, _) = super::scrub::scrub_secrets(&super::scrub::strip_hidden(reason));
+    let (text, _) = super::scrub::scrub_secrets(&super::scrub::strip_hidden(reason).0);
     if text.chars().count() <= limit {
         return text;
     }
@@ -241,7 +241,7 @@ pub(super) fn scrub_result(raw: &ReviewerResult) -> ReviewerResult {
     let mut result = raw.clone();
     result.actual_model = clean(&result.actual_model);
     let mut reason = super::scrub::scrub_and_bound(
-        &super::scrub::strip_hidden(&result.judgment.reason),
+        &super::scrub::strip_hidden(&result.judgment.reason).0,
         super::lineage::MAX_LINEAGE_FIELD_CHARS,
     );
     if reason.truncated {

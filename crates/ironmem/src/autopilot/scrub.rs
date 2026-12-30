@@ -171,51 +171,135 @@ static URL_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Where to look for the next match after one, as an offset into it. A match
+/// can start inside another and end after it. Offsets skip only the starts
+/// whose match would end where this one does, which keeps hostile text from
+/// costing quadratic time.
+type NextStart = fn(&str) -> usize;
+
+/// Each of these ends in one run of characters. Only a prefix (`github_pat_`
+/// is the longest) that starts at the very end of the run can reach past it.
+const IN_LAST_RUN: NextStart = |found| found.len().saturating_sub(16).max(1);
+
+/// The credential shapes above without what a dropped hidden character can
+/// take away: the word boundary around a secret and the space inside one.
+/// Every match starts with an ASCII character.
+static UNBOUNDED_RES: LazyLock<Vec<(Regex, NextStart)>> = LazyLock::new(|| {
+    let shapes: [(&str, NextStart); 8] = [
+        (r"(?i-u:Bearer)\s*[A-Za-z0-9._~+/=-]{8,}", IN_LAST_RUN),
+        (r"(?i-u:Basic)\s*[A-Za-z0-9+/=]{8,}", IN_LAST_RUN),
+        (
+            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}",
+            IN_LAST_RUN,
+        ),
+        (r"(?:AKIA|ASIA)[0-9A-Z]{16,}", IN_LAST_RUN),
+        (r"xox[baprs]-[A-Za-z0-9-]{10,}", IN_LAST_RUN),
+        (r#"/+(?:Users|home)/[^\s"'<>]+"#, IN_LAST_RUN),
+        (
+            r"ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            |found| found.find('.').unwrap_or(1),
+        ),
+        // A scheme holds no `@`, so none starts inside a match.
+        (
+            r#"(?i-u:[a-z][a-z0-9+.-]*)://[^\s/?#@:"<>\\^`{|}\[\]]*:[^\s/?#"<>\\^`{|}\[\]]+@"#,
+            str::len,
+        ),
+    ];
+    shapes
+        .into_iter()
+        .map(|(pattern, next)| (Regex::new(pattern).unwrap(), next))
+        .collect()
+});
+
+/// [`BARE_KEY_RE`] without its word boundary, and with any suffix.
+static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*")
+        .unwrap()
+});
+
 /// Drop hidden characters, so that no output needs to. Call it before
-/// scrubbing, because one can split a secret. One can also be all that keeps
-/// a secret apart from other text, as in `x<hidden>Bearer ...`. There it
-/// becomes a space, or the scrubber would no longer see the secret. Each one
-/// goes whichever way leaves less text after scrubbing.
-pub(crate) fn strip_hidden(text: &str) -> String {
-    const REACH: usize = 512;
+/// scrubbing, because one can split a secret.
+///
+/// One can also be all that keeps a secret apart from other text, as in
+/// `x<hidden>Bearer ...`, and [`scrub_secrets`] would no longer see that
+/// secret. So anything secret-shaped that held or touched a hidden character
+/// is redacted here, whether or not it stands alone. That can redact too much,
+/// which is the safe direction.
+///
+/// Returns the text and whether anything was redacted.
+pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
     let hidden = crate::sanitize::is_forgeable_invisible;
-    if !text.contains(hidden) {
-        return text.to_owned();
-    }
-    let joined: String = text.chars().filter(|c| !hidden(*c)).collect();
-    let left_over = |text: &str| {
-        let (clean, _) = scrub_secrets(text);
-        let marks = clean.matches(REDACTED).count() * REDACTED.len();
-        clean.chars().filter(|c| !c.is_whitespace()).count() - marks
-    };
-    let mut out = String::with_capacity(joined.len());
-    let mut start = 0;
-    let mut rest = text.trim_start_matches(hidden);
-    while !rest.is_empty() {
-        let part = rest.split(hidden).next().unwrap_or(rest);
-        if start > 0 {
-            let skip = out.chars().count().saturating_sub(REACH);
-            let behind: String = out.chars().skip(skip).collect();
-            // Later ones are undecided, and a secret can need two spaces.
-            let joined_on: String = joined[start..].chars().take(REACH).collect();
-            let spaced_on: String = rest
-                .chars()
-                .take(REACH)
-                .map(|c| if hidden(c) { ' ' } else { c })
-                .collect();
-            let best = |gap: &str| {
-                left_over(&format!("{behind}{gap}{joined_on}"))
-                    .min(left_over(&format!("{behind}{gap}{spaced_on}")))
-            };
-            if best(" ") < best("") {
-                out.push(' ');
-            }
+    let mut joined = String::with_capacity(text.len());
+    let mut gaps = Vec::new();
+    for c in text.chars() {
+        if hidden(c) {
+            gaps.push(joined.len());
+        } else {
+            joined.push(c);
         }
-        out.push_str(part);
-        start += part.len();
-        rest = rest[part.len()..].trim_start_matches(hidden);
     }
-    out
+    if gaps.is_empty() {
+        return (joined, false);
+    }
+    let touches_gap = |start: usize, end: usize| {
+        let next = gaps.partition_point(|gap| *gap < start);
+        gaps.get(next).is_some_and(|gap| *gap <= end)
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut secrets = Vec::new();
+    // The gap can be further back in the word that a match starts in.
+    let word_start = |at: usize| joined[..at].trim_end_matches(word).len();
+    for (pattern, next) in UNBOUNDED_RES.iter() {
+        let mut from = 0;
+        while let Some(found) = pattern.find_at(&joined, from) {
+            if touches_gap(word_start(found.start()), found.end()) {
+                secrets.push(found.range());
+            }
+            from = joined.floor_char_boundary(found.start() + next(found.as_str()));
+            from = from.max(found.start() + 1);
+        }
+    }
+    let mut shared_end = 0;
+    for key in UNBOUNDED_KEY_RE.find_iter(&joined) {
+        let rest = &joined[key.end()..];
+        let quoted = rest.starts_with(['"', '\'']);
+        // Several keys can share one value that has no spaces.
+        let value_end = if quoted || shared_end < key.end() {
+            let Some(value) = BARE_VALUE_RE.find(rest) else {
+                continue;
+            };
+            key.end() + value.end()
+        } else {
+            shared_end
+        };
+        if !quoted {
+            shared_end = value_end;
+        }
+        if touches_gap(word_start(key.start()), value_end) {
+            secrets.push(key.start()..value_end);
+        }
+    }
+    for found in ENTROPY_CANDIDATE_RE.find_iter(&joined) {
+        // Its entropy says little, since part of it may be ordinary text.
+        if touches_gap(found.start(), found.end()) && !is_low_signal_token(found.as_str()) {
+            secrets.push(found.range());
+        }
+    }
+    if secrets.is_empty() {
+        return (joined, false);
+    }
+    secrets.sort_by_key(|range| range.start);
+    let mut out = String::with_capacity(joined.len());
+    let mut copied = 0;
+    for range in secrets {
+        if range.start >= copied {
+            out.push_str(&joined[copied..range.start]);
+            out.push_str(REDACTED);
+        }
+        copied = copied.max(range.end);
+    }
+    out.push_str(&joined[copied..]);
+    (out, true)
 }
 
 /// Redact every recognizable credential-shaped substring in `input`.
@@ -427,13 +511,21 @@ mod tests {
             "\u{200b}x\u{200b}\u{200b}Bearer abcdefgh1234\u{200b} end".to_string(),
             "Bearer mnopqrst\u{200b}Bearer abcdefgh end".to_string(),
             "x\u{200b}Bearer\u{200b}abcdefgh end".to_string(),
+            "x\u{200b}Bea\u{200b}rer\u{200b}abcdefgh end".to_string(),
+            "9\u{200b}my_password\u{200b}=\u{200b}abcdefgh end".to_string(),
+            "x\u{200b}/Us\u{200b}ers/abcdefgh end".to_string(),
+            "x\u{200b}KEY=\"1 2\u{200b}KEY=3\"abcdefgh end".to_string(),
             format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
         ]
         .into_iter()
         .enumerate()
         {
-            let (clean, found) = scrub_secrets(&strip_hidden(&text));
-            assert!(found && clean.ends_with(" end"), "case {case}");
+            let (text, unbounded) = strip_hidden(&text);
+            let (clean, found) = scrub_secrets(&text);
+            assert!(
+                (found || unbounded) && clean.ends_with(" end"),
+                "case {case}"
+            );
             for part in [
                 "abcdefgh",
                 "mnopqrst",
@@ -445,7 +537,45 @@ mod tests {
                 assert!(!clean.contains(part), "case {case}");
             }
         }
-        assert_eq!(strip_hidden("so\u{ad}ft words"), "soft words");
+        assert_eq!(strip_hidden("so\u{ad}ft words").0, "soft words");
+        // Every way to place hidden characters in one short credential.
+        let sample = "xBearerabcdefgh";
+        for places in 0..1u32 << (sample.len() - 1) {
+            let mut text = String::new();
+            for (at, c) in sample.chars().enumerate() {
+                text.push(c);
+                if places >> at & 1 == 1 {
+                    text.push('\u{200b}');
+                }
+            }
+            // With none, it is one ordinary word.
+            let (clean, _) = strip_hidden(&text);
+            assert_eq!(clean.contains("abcdefgh"), places == 0, "case {places}");
+        }
+    }
+
+    #[test]
+    fn hostile_text_with_hidden_characters_stays_cheap() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "a\u{200b}",
+            "KEY=\u{200b}",
+            "key\u{200b}=a",
+            "'key='\u{200b}",
+            "KEY=\u{200b}'",
+            "KEY\u{200b}",
+            "a://\u{200b}:",
+            "Bearer\u{200b}",
+            "Bearer \u{200b}",
+            "ey\u{200b}",
+            "ey\u{200b}aaaaaaaaaaa.",
+            "/home/\u{200b}",
+            "xoxb-\u{200b}",
+        ] {
+            strip_hidden(&unit.repeat((64 << 10) / unit.len()));
+        }
+        // It takes well under a second here. Quadratic work took over 40 s.
+        assert!(started.elapsed().as_secs() < 20);
     }
 
     #[test]

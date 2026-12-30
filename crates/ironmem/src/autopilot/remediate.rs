@@ -138,6 +138,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::dispatch_state;
 use super::lineage::{self, AttemptOutcome};
 use super::merge::{self, MergeHold};
 use super::review::{self, RecordedReviewSummary, ReviewVerdict};
@@ -390,6 +391,16 @@ fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, Memo
         .filter(|owner| !same_issue(owner, issue)))
 }
 
+/// This issue's status. Like the fix, it can be stored under a key that
+/// another repository shares, and that one's successes and attempts say
+/// nothing about this issue.
+fn own_status(
+    db: &Database,
+    issue: &IssueRef,
+) -> Result<Option<lineage::IssueStatus>, MemoryError> {
+    Ok(lineage::get_issue_status(db, issue)?.filter(|status| same_issue(&status.issue, issue)))
+}
+
 fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
     a.canonical().eq_ignore_ascii_case(&b.canonical())
 }
@@ -553,6 +564,27 @@ pub(super) fn refresh_findings(
     })
 }
 
+/// Whether the Lead started this fix and stopped before recording the result.
+/// It recovers that paid attempt only while the issue has a fix to run.
+fn dispatch_unfinished(
+    db: &Database,
+    issue: &IssueRef,
+    fix: &RemediationRecord,
+) -> Result<bool, MemoryError> {
+    let time = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    Ok(match dispatch_state::read_dispatch_state(db, issue)? {
+        dispatch_state::StateRead::Absent => false,
+        dispatch_state::StateRead::Readable(state) => {
+            // One from before the fix was armed is not for it.
+            match (time(&state.started_at), time(&fix.armed_at)) {
+                (Some(started), Some(armed)) => started >= armed,
+                _ => true,
+            }
+        }
+        dispatch_state::StateRead::Unreadable(_) => true,
+    })
+}
+
 /// End a fix that no longer applies: clear the record only if it is for this
 /// issue and PR, and this commit if given. Call it under the issue lock.
 pub(super) fn withdraw_remediation(
@@ -566,6 +598,10 @@ pub(super) fn withdraw_remediation(
     else {
         return Ok(None);
     };
+    if dispatch_unfinished(db, issue, &fix)? {
+        tracing::info!(issue = %issue.canonical(), pr = pr_number, "a fix that no longer applies stays armed until its dispatch is recovered");
+        return Ok(None);
+    }
     clear_remediation(db, issue)?;
     tracing::info!(issue = %issue.canonical(), pr = pr_number, "withdrew a fix that no longer applies");
     Ok(Some(ArmOutcome::Withdrawn {
@@ -585,7 +621,7 @@ pub(super) fn dispatchable(
     if !active_remediation(db, issue)?.is_some_and(|fix| fix.is_for(pr_number, Some(head_sha))) {
         return Ok(false);
     }
-    let status = lineage::get_issue_status(db, issue)?;
+    let status = own_status(db, issue)?;
     let attempts = status.as_ref().map_or(0, |s| s.cumulative_attempt_n);
     let succeeded = status.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
     Ok(attempts_charged(db, issue, attempts, succeeded)? < attempt_cap)
@@ -632,7 +668,7 @@ pub fn active_remediation(
     let Some(record) = get_remediation(db, issue)? else {
         return Ok(None);
     };
-    let current_commit = lineage::get_issue_status(db, issue)?
+    let current_commit = own_status(db, issue)?
         .filter(|status| status.best_verdict == Some(AttemptOutcome::Success))
         .and_then(|status| status.best_commit_sha);
 
@@ -1027,6 +1063,44 @@ mod tests {
     }
 
     #[test]
+    fn a_fix_with_an_unfinished_dispatch_is_not_withdrawn() {
+        let db = db();
+        succeeded(&db, 1, Some(HEAD));
+        arm(&db, HEAD, Some("finding"), 5);
+        let armed = get_remediation(&db, &issue()).unwrap().unwrap().armed_at;
+        let armed = chrono::DateTime::parse_from_rfc3339(&armed).unwrap();
+        let dispatch = |minutes| {
+            let state = dispatch_state::DispatchState {
+                implementer: crate::autopilot::implementer::Implementer::Claude,
+                native_session_id: None,
+                invocation_artifacts: None,
+                issue: issue(),
+                worktree_path: "/tmp/w".into(),
+                ic_session_name: "ic".into(),
+                dispatch_class: "documentation".into(),
+                attempt_n: 2,
+                state: "running".into(),
+                started_at: (armed + chrono::Duration::minutes(minutes)).to_rfc3339(),
+                session_uuid: "11111111-2222-3333-4444-555555555555".into(),
+                turn_n: 1,
+                session_claimed: true,
+                session_model: None,
+                resume_refusals: 0,
+                signing_held: false,
+            };
+            dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        };
+        dispatch(1);
+        assert_eq!(withdraw_remediation(&db, &issue(), 12, None).unwrap(), None);
+        assert!(active_remediation(&db, &issue()).unwrap().is_some());
+        // One left from before the fix was armed has nothing to do with it.
+        dispatch(-1);
+        assert!(withdraw_remediation(&db, &issue(), 12, None)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
     fn a_repository_that_shares_the_key_cannot_touch_a_fix() {
         let db = db();
         let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
@@ -1079,6 +1153,20 @@ mod tests {
         assert!(refused.unwrap_err().to_string().contains("a-b/c#7"));
         let fix = get_remediation(&db, &ours).unwrap().unwrap();
         assert_eq!(fix.findings.as_deref(), Some("our finding"));
+
+        // Their newer success and spent attempts are not ours.
+        upsert_issue_status(
+            &db,
+            &IssueStatus {
+                issue: theirs.clone(),
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some(OTHER_HEAD.into()),
+                cumulative_attempt_n: 9,
+            },
+        )
+        .unwrap();
+        assert!(active_remediation(&db, &ours).unwrap().is_some());
+        assert!(dispatchable(&db, &ours, 12, HEAD, 5).unwrap());
 
         // A broken field does not make the record ownerless.
         let key = remediation_key(&ours);

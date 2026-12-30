@@ -1316,7 +1316,7 @@ fn advance_issue_with(
                 // This pass ends here. Do not leave the Lead a fix to pay for
                 // whose PR this one replaced.
                 if !config.dry_run {
-                    withdraw_replaced_fix(db, candidate, pr.number);
+                    withdraw_replaced_fix(db, gh_runner, candidate, pr.number);
                 }
             })?;
             if !snapshot.key().head.eq_ignore_ascii_case(&pr.head_sha)
@@ -1499,11 +1499,29 @@ fn advance_issue_with(
     }
 }
 
+/// Whether `pr` is still the only open one on this issue's branch. The listing
+/// was read before the issue lock was taken. Another controller can since have
+/// reviewed the PR that replaced it, and armed a fix for that one.
+fn still_the_open_pr(
+    gh: &mut dyn GhRunner,
+    candidate: &Candidate,
+    pr: u64,
+) -> Result<bool, MemoryError> {
+    let branch = worktree::branch_name(&candidate.issue);
+    let lookup = gh::open_pr_for_branch(gh, &candidate.issue.repo, &branch)?;
+    Ok(matches!(lookup, PrLookup::Found(open) if open.number == pr))
+}
+
 /// Clear a fix for a PR other than `open_pr`, the only open one on this
 /// branch. The next pass tries again if this fails or the issue is locked.
-fn withdraw_replaced_fix(db: &Database, candidate: &Candidate, open_pr: u64) {
+fn withdraw_replaced_fix(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    candidate: &Candidate,
+    open_pr: u64,
+) {
     let issue = &candidate.issue;
-    let withdraw = || -> Result<(), MemoryError> {
+    let mut withdraw = || -> Result<(), MemoryError> {
         let replaced = |db| -> Result<Option<u64>, MemoryError> {
             Ok(remediate::active_remediation(db, issue)?
                 .map(|fix| fix.pr_number)
@@ -1518,6 +1536,9 @@ fn withdraw_replaced_fix(db: &Database, candidate: &Candidate, open_pr: u64) {
             return Ok(());
         };
         if let Some(pr) = replaced(db)? {
+            if !still_the_open_pr(gh, candidate, open_pr)? {
+                return Ok(());
+            }
             remediate::withdraw_remediation(db, issue, pr, None)?;
         }
         Ok(())
@@ -1616,6 +1637,11 @@ fn carry_forward(
     if !config.dry_run && matches!(lookup, PrLookup::Found(_)) {
         match remediate::get_remediation(db, &candidate.issue) {
             Ok(Some(fix)) if fix.pr_number != pr_number => {
+                if !still_the_open_pr(gh_runner, candidate, pr_number)? {
+                    return Err(MemoryError::Validation(format!(
+                        "PR #{pr_number} is no longer the open PR on this branch"
+                    )));
+                }
                 end_fix(db, advanced, fix.pr_number, None, problems);
             }
             Ok(_) => {}
@@ -1764,6 +1790,7 @@ fn carry_forward(
                     && decision != super::evidence::Decision::Remediate
                     && a.hosted.is_none()
                     && a.is_judged()
+                    && !super::coordinator::unconfirmed(&a)
                     && super::assessment::review_results(db, &a.key, a.round)?
                         .iter()
                         .all(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
@@ -1970,7 +1997,9 @@ fn carry_forward(
             let issue = &candidate.issue;
             let latest = super::assessment::latest(db, &issue.repo, issue.number, pr_number);
             match merge::read_evidence(issue, pr_number, latest)?.flatten() {
-                Some(a) => {
+                // Someone has to look at a PR that keeps changing, or the next
+                // pass pays for another review and starts counting again.
+                Some(a) if !super::coordinator::kept_changing(&a) => {
                     let due = remediate::dispatchable(
                         db,
                         issue,
@@ -1985,7 +2014,7 @@ fn carry_forward(
                     )?
                     .unwrap_or(false)
                 }
-                None => false,
+                _ => false,
             }
         }
         _ => false,

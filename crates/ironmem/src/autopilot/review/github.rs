@@ -158,8 +158,9 @@ fn call_failure(
 fn inline_comment_line(entry: &str) -> String {
     use crate::autopilot::scrub::{scrub_secrets, strip_hidden};
     // Keep the escapes unless a hidden character was hiding a secret.
-    let (text, _) = match scrub_secrets(&strip_hidden(entry)) {
-        (text, true) => (text, true),
+    let (joined, was_hidden) = strip_hidden(entry);
+    let (text, _) = match scrub_secrets(&joined) {
+        (text, found) if found || was_hidden => (text, true),
         _ => scrub_secrets(entry),
     };
     let mut line = String::with_capacity(text.len());
