@@ -251,11 +251,20 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut secrets = Vec::new();
     // The gap can be further back in the word that a match starts in.
-    let word_start = |at: usize| joined[..at].trim_end_matches(word).len();
+    // Matches come in order, so only the text since the last one is read.
+    let word_start = |seen: &mut (usize, usize), at: usize| {
+        let ended = joined[seen.0..at].trim_end_matches(word).len();
+        if ended > 0 {
+            seen.1 = seen.0 + ended;
+        }
+        seen.0 = at;
+        seen.1
+    };
     for (pattern, next) in UNBOUNDED_RES.iter() {
         let mut from = 0;
+        let mut seen = (0, 0);
         while let Some(found) = pattern.find_at(&joined, from) {
-            if touches_gap(word_start(found.start()), found.end()) {
+            if touches_gap(word_start(&mut seen, found.start()), found.end()) {
                 secrets.push(found.range());
             }
             from = joined.floor_char_boundary(found.start() + next(found.as_str()));
@@ -263,6 +272,7 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
         }
     }
     let mut shared_end = 0;
+    let mut seen = (0, 0);
     for key in UNBOUNDED_KEY_RE.find_iter(&joined) {
         let rest = &joined[key.end()..];
         let quoted = rest.starts_with(['"', '\'']);
@@ -278,7 +288,7 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
         if !quoted {
             shared_end = value_end;
         }
-        if touches_gap(word_start(key.start()), value_end) {
+        if touches_gap(word_start(&mut seen, key.start()), value_end) {
             secrets.push(key.start()..value_end);
         }
     }
@@ -590,6 +600,9 @@ mod tests {
         ] {
             strip_hidden(&unit.repeat((64 << 10) / unit.len()));
         }
+        // One long word of secret shapes, with a hidden character before it.
+        let unit = format!("{}{}_", ["AK", "IA"].concat(), "A".repeat(16));
+        strip_hidden(&format!("\u{200b}{}", unit.repeat((8 << 20) / unit.len())));
         // It takes well under a second here. Quadratic work took over 40 s.
         assert!(started.elapsed().as_secs() < 20);
     }

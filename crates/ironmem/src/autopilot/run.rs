@@ -2594,6 +2594,26 @@ fn validate_dispatch_claim(
     implementer: Implementer,
 ) -> Result<Option<dispatch_state::Claim>, MemoryError> {
     let claim = dispatch_state::get_claim(db, issue)?;
+    // `a-b/c` and `a/b-c` share these records. Counting the other's attempts
+    // as this issue's, or the reverse, can lose a paid one.
+    let status = lineage::get_issue_status(db, issue)?;
+    let owners = [
+        claim.as_ref().map(|claim| &claim.state.issue),
+        status.as_ref().map(|status| &status.issue),
+    ];
+    if let Some(other) = owners
+        .into_iter()
+        .flatten()
+        .find(|owner| !remediate::same_issue(owner, issue))
+    {
+        return Err(MemoryError::Validation(format!(
+            "{} and {} share their stored records and worktree path, and the records here are \
+             for the second. Nothing was run. Use a separate database and worktree root for \
+             each repository",
+            issue.canonical(),
+            other.canonical()
+        )));
+    }
     if let Some(dispatch_state::Claim { state, .. }) = &claim {
         if state.phase() == Some(DispatchPhase::PausedCompletionUnproven) {
             return Err(MemoryError::Validation(format!(
@@ -3494,9 +3514,6 @@ pub fn run_issue(
         if recovered_outcome.is_none() {
             // No fix is left to run. This was only to record the last attempt.
             if succeeded && remediation.as_ref().is_none_or(|fix| fix.ended) {
-                if remediation.is_some() {
-                    remediate::clear_remediation(db, issue)?;
-                }
                 break TerminalReason::AlreadySucceeded {
                     commit_sha: status.as_ref().and_then(|s| s.best_commit_sha.clone()),
                 };
@@ -4406,6 +4423,10 @@ pub fn run_issue(
             if !dispatch_state::clear_claim_if_unchanged(db, owned)? {
                 return Err(taken_over());
             }
+        }
+        // An ended fix was only kept for the attempt that is recorded now.
+        if remediate::get_remediation(db, issue)?.is_some_and(|fix| fix.ended) {
+            remediate::clear_remediation(db, issue)?;
         }
     } else if let Disposition::Park(state_label) = disposition {
         write_state(
@@ -10028,9 +10049,30 @@ sleep 0.5
     }
 
     #[test]
+    fn a_run_refuses_records_that_another_repository_owns() {
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        assert_eq!(ours.slug(), theirs.slug());
+        let db = approved_db();
+        assert!(validate_dispatch_claim(&db, &ours, Implementer::Claude).is_ok());
+        lineage::upsert_issue_status(
+            &db,
+            &IssueStatus {
+                issue: theirs.clone(),
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some("a".repeat(40)),
+                cumulative_attempt_n: 9,
+            },
+        )
+        .unwrap();
+        let error = validate_dispatch_claim(&db, &ours, Implementer::Claude).unwrap_err();
+        assert!(error.to_string().contains("a/b-c#7"), "{error}");
+        assert!(validate_dispatch_claim(&db, &theirs, Implementer::Claude).is_ok());
+    }
+
+    #[test]
     fn an_ended_fix_only_has_its_last_attempt_recorded() {
         // An operator can also have cleared the fix by hand.
-        for cleared in [false, true] {
+        for (cleared, last) in [(false, not_met()), (true, not_met()), (false, met())] {
             let db = approved_db();
             let (_dir, wt) = fixture_worktree();
             lineage::upsert_issue_status(
@@ -10067,10 +10109,14 @@ sleep 0.5
             }
 
             let mut d = cli_script(Implementer::Codex, vec![met()]);
-            d.recovery = Some(InvocationRecovery::Finished(not_met()));
+            d.recovery = Some(InvocationRecovery::Finished(last.clone()));
             let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
             assert!(
-                matches!(run.terminal, TerminalReason::AlreadySucceeded { .. }),
+                if last.is_met() {
+                    matches!(run.terminal, TerminalReason::Met { .. })
+                } else {
+                    matches!(run.terminal, TerminalReason::AlreadySucceeded { .. })
+                },
                 "{:?}",
                 run.terminal
             );

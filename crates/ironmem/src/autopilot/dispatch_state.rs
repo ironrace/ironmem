@@ -101,7 +101,8 @@ impl DispatchState {
 
     /// Refuse a combination no harness writes: a Claude state carrying
     /// supervised-CLI invocation artifacts, whose artifacts every Claude path
-    /// would silently ignore. Checked where a state is written and where one
+    /// would silently ignore. The error quotes nothing from the record, which
+    /// can hold private text. Checked where a state is written and where one
     /// is read, so a hand-edited or corrupt drawer is refused at load
     /// rather than half-used.
     ///
@@ -110,25 +111,28 @@ impl DispatchState {
     /// then judges it on the process table alone.
     pub fn validate(&self) -> Result<(), MemoryError> {
         if self.session_claimed && self.session_uuid.trim().is_empty() {
-            return Err(MemoryError::Validation(format!(
-                "the dispatch state for {} claims a session but names no session uuid",
-                self.issue.canonical()
-            )));
+            return Err(MemoryError::Validation(
+                "a dispatch state claims a session but names no session uuid".into(),
+            ));
         }
         if self.implementer == Implementer::Claude && self.invocation_artifacts.is_some() {
-            return Err(MemoryError::Validation(format!(
-                "the dispatch state for {} is a Claude state carrying supervised-CLI invocation \
-                 artifacts, which no harness writes",
-                self.issue.canonical()
-            )));
+            return Err(MemoryError::Validation(
+                "a dispatch state is a Claude state carrying supervised-CLI invocation \
+                 artifacts, which no harness writes"
+                    .into(),
+            ));
         }
         // artifacts a state names must be the layout
         // `prepare_artifacts` makes for this issue, or recovery would
         // read and settle whatever files a forged drawer points at.
         if let Some(artifacts) = &self.invocation_artifacts {
-            artifacts
-                .check_layout(&self.issue)
-                .map_err(MemoryError::Validation)?;
+            artifacts.check_layout(&self.issue).map_err(|_| {
+                MemoryError::Validation(
+                    "a dispatch state names invocation artifacts that are not an Autopilot \
+                     invocation of its issue"
+                        .into(),
+                )
+            })?;
         }
         Ok(())
     }
@@ -1310,6 +1314,16 @@ mod tests {
             assert!(why.contains("invalid stored record"), "{why}");
             assert!(!why.contains("private"), "{why}");
         }
+        // Nor if it parses, but is not a state any run writes.
+        body["implementer"] = "claude".into();
+        body["repo"] = "a private name".into();
+        body["session_claimed"] = true.into();
+        body["session_uuid"] = "".into();
+        write_current(&db, &dispatch_state_key(&issue), &body.to_string()).unwrap();
+        let scan = scan_dispatch_states(&db, 10).unwrap();
+        let why = &scan.unreadable[0].1;
+        assert!(why.contains("names no session uuid"), "{why}");
+        assert!(!why.contains("private"), "{why}");
     }
 
     #[test]

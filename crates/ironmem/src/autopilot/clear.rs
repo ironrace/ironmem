@@ -444,7 +444,7 @@ pub(crate) fn claude_ic_process_holder<'a>(
 /// state is written with the count before that attempt, and recording it
 /// raises the count past it.
 fn attempt_recorded(db: &Database, state: &DispatchState) -> Result<bool, MemoryError> {
-    Ok(lineage::get_issue_status(db, &state.issue)?
+    Ok(remediate::own_status(db, &state.issue)?
         .is_some_and(|status| status.cumulative_attempt_n > state.attempt_n))
 }
 

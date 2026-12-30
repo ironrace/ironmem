@@ -497,7 +497,7 @@ pub struct MergeExecution {
     /// where a label failure is still an `Err`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label_error: Option<String>,
-    /// Whether the PR had landed, but another one is, or may be, open on its
+    /// Whether the PR had landed or closed, but another one is, or may be, open on its
     /// branch. The labels and the worktree are then left for that one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub branch_in_use: bool,
@@ -684,6 +684,8 @@ fn execute_live_once(
         // An unfinished review needs another run, not a human. Under advance
         // that is a PR that closed during its review and was then reopened.
         if !a.is_settled() && request.round_limit.is_none() {
+            // Another run cannot replace a round that is gone. That holds.
+            coordinator::check_history(db, &a.key)?;
             return Err(MemoryError::NotReady(
                 "The last review was set aside before it finished. Review the PR again".into(),
             ));
@@ -1335,10 +1337,19 @@ fn finish(
     let mut branch_in_use = false;
     let record_drawer_id;
 
+    // A PR that closed says nothing about one that replaced it. If that cannot
+    // be read, nothing is written and the next pass tries again.
+    if !request.dry_run && matches!(outcome.hold(), Some(MergeHold::PrNotOpen { .. })) {
+        branch_in_use = gh::has_successor(gh_runner, request.issue, request.pr_number)?;
+    }
+
     match (&outcome, request.dry_run) {
         // A rehearsal writes nothing to GitHub; the record is the only trace
         // it leaves, and a repeated rehearsal leaves none.
         (_, true) | (MergeOutcome::WouldMerge { .. }, _) => {
+            record_drawer_id = record_once(db, &record, repeat.as_ref())?;
+        }
+        (MergeOutcome::Held(_), _) if branch_in_use => {
             record_drawer_id = record_once(db, &record, repeat.as_ref())?;
         }
         // Recorded *before* the label write: by this point the merge has
@@ -3529,6 +3540,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("CLOSED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[]}"#)),
             Ok(GhOutput::ok("")),
             Ok(label_created()),
@@ -4306,6 +4318,7 @@ mod tests {
         let database = db();
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("CLOSED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[]}"#)),
             Ok(GhOutput::ok("")),
             Ok(label_created()),
@@ -4330,6 +4343,7 @@ mod tests {
         store_review(&database, 7, Some(HEAD), pass_outcome());
         let mut gh_runner = ScriptedGh::new(vec![
             Ok(pr_view_ok("CLOSED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[]}"#)),
             Ok(GhOutput::ok("")),
             Ok(label_created()),
@@ -4421,6 +4435,7 @@ mod tests {
             Ok(GhOutput::failed("", "Pull request is not mergeable")),
             // a human closed it while the merge was being attempted
             Ok(pr_view_ok("CLOSED", HEAD)),
+            Ok(GhOutput::ok("[]")),
             Ok(GhOutput::ok(r#"{"labels":[]}"#)),
             Ok(GhOutput::ok("")),
             Ok(label_created()),

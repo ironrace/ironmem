@@ -79,8 +79,9 @@
 //! stays in force and the next tick tries again, up to the cap.
 //! [`super::advance`] also ends one early, by deleting it, once its PR closes,
 //! merges or is replaced, the merge guard cannot confirm a fix it has just
-//! armed or refreshed, or every reviewer in a newer review of the same commit
-//! passes it. If a paid attempt at it is still to be recorded, it is only
+//! armed or refreshed, or every reviewer in a newer review of the same or a
+//! later commit passes it. A later commit only counts once it is green, or
+//! if the Lead has not tried the fix yet. If a paid attempt at it is still to be recorded, it is only
 //! marked `ended` until the Lead has done that. This is rung
 //! 10's lesson 46 pointed at a different question: *the claim is about a
 //! commit, not about a branch or a flag.*
@@ -252,8 +253,9 @@ pub fn review_rounds(
     Ok(rounds)
 }
 
-/// When the base moved under a review that asked for changes and the repeat
-/// asked for them again, the two are one round of the fix loop. Drop the older.
+/// When the base moved under a review that asked for changes, or an upgrade
+/// made it run again, and the repeat asked for them again, the two are one
+/// round of the fix loop. Drop the older.
 ///
 /// Every review that asked for changes settled one assessment, so the two
 /// lists are walked together from the newest. They part where the streak ends,
@@ -290,7 +292,7 @@ fn drop_base_only_repeats(
         if a.decision != Some(format!("{:?}", Decision::Remediate)) || !same_review {
             break;
         }
-        if newer.is_some_and(|newer| a.key.only_base_changed(&newer.key)) {
+        if newer.is_some_and(|newer| a.key.is_repeated_by(&newer.key)) {
             repeats.push(index);
         }
         newer = Some(a);
@@ -623,6 +625,14 @@ pub(super) fn withdraw_remediation(
         pr_number,
         head_sha,
     }))
+}
+
+/// Whether the Lead has recorded an attempt since this issue's fix was armed.
+/// It may then be working on the fix, so a review of what it pushed so far
+/// does not end it.
+pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    let attempts = own_status(db, issue)?.map_or(0, |s| s.cumulative_attempt_n);
+    Ok(active_remediation(db, issue)?.is_some_and(|fix| fix.armed_after_attempts < attempts))
 }
 
 /// Whether the Lead can still dispatch a fix for this PR and commit.

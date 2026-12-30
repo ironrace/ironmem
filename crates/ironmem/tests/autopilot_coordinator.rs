@@ -5315,19 +5315,105 @@ fn a_human_landing_leaves_the_pr_that_replaced_it_alone() {
 
 #[test]
 fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
+    // A person pushed it, or the Lead tried the fix and is not done with it.
+    for tried in [false, true] {
+        let f = Fixture::new("README.md");
+        f.reviewer("muse", "documentation", "needs_changes");
+        f.full(true, &["--remediate"]);
+        assert!(armed(&f));
+        let issue = IssueRef::new(REPO, 17);
+        let status = lineage::get_issue_status(&f.database(), &issue).unwrap();
+        f.push("more.md", "main");
+        // The Lead's own last success is still the commit before.
+        let mut status = status.unwrap();
+        status.cumulative_attempt_n += u32::from(tried);
+        lineage::upsert_issue_status(&f.database(), &status).unwrap();
+        let mut args = f.check().to_vec();
+        args.push("--remediate");
+        let step = f.full(true, &args);
+        assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{step}");
+        assert_eq!(armed(&f), tried, "{step}");
+    }
+}
+
+#[test]
+fn a_missing_round_reaches_a_human_while_the_next_is_unfinished() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    snapshot_with_new_base(&f);
+    f.reviewer("muse", "logic", "pass");
+    let low = ["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"];
+    f.run(false, &low);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    sql(
+        &f,
+        "DELETE FROM drawers WHERE json_valid(content)
+         AND json_extract(content, '$.round') = 1
+         AND json_extract(content, '$.required_roles') IS NOT NULL;",
+    );
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["hold"], "missing_evidence", "{step}");
+    assert!(f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn a_closed_pr_does_not_block_the_one_that_replaced_it() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let pr = fs::read_to_string(f.bin.join("pr")).unwrap();
+    fs::write(f.bin.join("pr_after"), pr.replace("42", "43")).unwrap();
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "CLOSED")).unwrap();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let once = gh.replace(
+        r#"*) cat "$FIX/pr";; esac;;"#,
+        r#"*) cat "$FIX/pr"; cp "$FIX/pr_after" "$FIX/pr";; esac;;"#,
+    );
+    assert_ne!(gh, once);
+    executable(&f.bin.join("gh"), &once);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["hold"], "pr_not_open", "{step}");
+    assert_eq!(step["merge"]["commented"], false, "{step}");
+    assert!(!f.bin.join("blocked").exists(), "{step}");
+}
+
+/// Leave every stored round as the policy before this one wrote it.
+fn under_the_earlier_policy(f: &Fixture) {
+    sql(
+        f,
+        "UPDATE drawers SET content = replace(content, '\"policy_version\":2', '\"policy_version\":1');",
+    );
+    assert_eq!(f.latest().key.policy_version, 1);
+}
+
+#[test]
+fn an_unanswered_objection_survives_a_policy_upgrade() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "needs_changes");
+    let low = ["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"];
+    f.run(false, &low);
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    under_the_earlier_policy(&f);
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "documentation", "pass");
+    }
+    f.run(false, &[]);
+    assert_eq!((f.latest().round, f.latest().tier), (2, Tier::Thorough));
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("muse independent"), "{prompt}");
+}
+
+#[test]
+fn a_review_repeated_for_a_policy_upgrade_is_not_another_fix_round() {
     let f = Fixture::new("README.md");
     f.reviewer("muse", "documentation", "needs_changes");
-    f.full(true, &["--remediate"]);
+    let args = ["--remediate", "--max-review-rounds", "2"];
+    f.full(true, &args);
     assert!(armed(&f));
-    let issue = IssueRef::new(REPO, 17);
-    let status = lineage::get_issue_status(&f.database(), &issue).unwrap();
-    f.push("more.md", "main");
-    // A person pushed it, so the Lead's own last success is unchanged.
-    lineage::upsert_issue_status(&f.database(), &status.unwrap()).unwrap();
-    assert!(armed(&f));
-    let mut args = f.check().to_vec();
-    args.push("--remediate");
+    under_the_earlier_policy(&f);
     let step = f.full(true, &args);
-    assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{step}");
-    assert!(!armed(&f), "{step}");
+    assert_eq!(f.latest().round, 2, "{step}");
+    assert!(armed(&f), "{step}");
+    assert!(!f.bin.join("blocked").exists(), "{step}");
 }

@@ -943,7 +943,9 @@ enum AutopilotCmd {
     /// A remediation is armed by `autopilot advance --remediate` when a
     /// reviewer returns NEEDS CHANGES, dispatched by `autopilot lead`, and
     /// ends by itself when the IC pushes a fix that goes green — there is
-    /// nothing to clear on the happy path. `--clear` is the human override: it
+    /// nothing to clear on the happy path. `advance` also ends one whose PR
+    /// closed, merged or was replaced, or whose finding a newer review passed.
+    /// It is kept as ended while its last attempt is still to be recorded. `--clear` is the human override: it
     /// drops the record, so the Lead stops re-dispatching from the next tick.
     ///
     /// It does **not** opt the issue out for good. The reviewer's NEEDS

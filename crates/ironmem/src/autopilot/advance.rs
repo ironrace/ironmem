@@ -965,7 +965,10 @@ fn clear_if_landed(
     else {
         return Ok(false);
     };
-    if dispatch_state::get_dispatch_state(db, issue)?.is_some() {
+    // The label waits for the dispatch, but a fix for a landed PR must end now
+    // or a run could still pay for it.
+    let dispatched = dispatch_state::get_dispatch_state(db, issue)?.is_some();
+    if dispatched && remediate::active_remediation(db, issue)?.is_none_or(|fix| fix.ended) {
         return Ok(false);
     }
     let Some(pr) = gh::closed_ready_pr(gh, issue)? else {
@@ -983,6 +986,9 @@ fn clear_if_landed(
     }
     // Before the label, so a failure here is tried again on the next pass.
     remediate::withdraw_for_ended_pr(db, issue, pr)?;
+    if dispatched {
+        return Ok(false);
+    }
     labels::apply_plan(
         gh,
         issue,
@@ -1859,9 +1865,12 @@ fn carry_forward(
         return Ok(());
     }
     if obsolete_fix {
-        // One armed for an earlier head too: this review passed what a push
-        // made of it.
-        end_fix(db, advanced, pr_number, None, problems);
+        // One armed for an earlier head too, if this review passed what a push
+        // made of it. The Lead can still be working on it while the head is
+        // not green.
+        let earlier = gate_green || !remediate::attempted(db, &candidate.issue)?;
+        let head = (!earlier).then_some(head_sha);
+        end_fix(db, advanced, pr_number, head, problems);
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
@@ -4515,6 +4524,58 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--repo", issue.repo.as_str()]));
         }
+    }
+
+    #[test]
+    fn a_landing_ends_its_fix_even_while_a_dispatch_state_is_left() {
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(GREEN));
+        remediate::arm_remediation(
+            &db,
+            &remediate::ArmRequest {
+                issue: &issue,
+                pr_number: 405,
+                head_sha: GREEN,
+                findings: Some("too late"),
+                attempt_cap: 5,
+                max_review_rounds: 3,
+            },
+        )
+        .unwrap();
+        let state = crate::autopilot::DispatchState {
+            implementer: Default::default(),
+            native_session_id: None,
+            invocation_artifacts: None,
+            issue: issue.clone(),
+            worktree_path: "/nowhere".into(),
+            ic_session_name: "ic".into(),
+            dispatch_class: "logic".into(),
+            attempt_n: 1,
+            state: "paused-daily-budget".into(),
+            started_at: "now".into(),
+            session_uuid: String::new(),
+            turn_n: 0,
+            session_claimed: false,
+            session_model: None,
+            resume_refusals: 0,
+            signing_held: false,
+        };
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        let mut gh = ScriptedGh::new(vec![
+            ok(CLOSED_READY),
+            ok(LANDED),
+            ok("[]"),
+            ok(CLOSED_READY),
+        ]);
+        assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+        assert_eq!(remediate::get_remediation(&db, &issue).unwrap(), None);
+        // The dispatch keeps its label, and nothing more is asked of GitHub.
+        assert_eq!(gh.seen.len(), 4);
+        assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+        assert_eq!(gh.seen.len(), 4);
     }
 
     #[test]

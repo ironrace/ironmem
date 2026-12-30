@@ -39,14 +39,24 @@ impl SnapshotKey {
         self.base != live.base && &updated == live
     }
 
-    /// Whether this is the same PR, base branch, requirements and policy,
-    /// whatever commits the base and head are at.
+    /// Whether a review of `newer` only repeats one of this: the head, issue
+    /// text and settings are the same, and the base or the policy version
+    /// moved on.
+    pub(super) fn is_repeated_by(&self, newer: &Self) -> bool {
+        self.head == newer.head
+            && self.same_review_scope(newer)
+            && (self.base != newer.base || self.policy_version != newer.policy_version)
+    }
+
+    /// Whether this is the same PR, base branch, requirements and settings,
+    /// whatever commits the base and head are at. The policy version does not
+    /// count.
     pub(super) fn same_review_scope(&self, live: &Self) -> bool {
         self.requirements_sha256 == live.requirements_sha256 && self.same_head_policy(live, false)
     }
 
-    /// Whether this is the same PR head, base branch and policy, whatever the
-    /// base tip and the issue text are.
+    /// Whether this is the same PR head, base branch and settings, whatever the
+    /// base tip, the issue text and the policy version are.
     pub(super) fn same_head(&self, live: &Self) -> bool {
         self.same_head_policy(live, true)
     }

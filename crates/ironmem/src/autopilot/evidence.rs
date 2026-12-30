@@ -389,7 +389,7 @@ fn derive_stored(
         return Ok(Decision::Hold);
     }
     // A clean vote on a new base says nothing about a defect an earlier
-    // reviewer reported in this same head.
+    // reviewer reported in this PR.
     if preliminary == Decision::Satisfied
         && !unverified_findings(db, key, current.round)?.is_empty()
     {
