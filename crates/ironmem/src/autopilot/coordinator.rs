@@ -379,7 +379,7 @@ impl History {
                 evidence::Decision::Hold,
                 &self.checks[..index],
             )?;
-            let open = evidence::open_findings(votes, &self.checks[index]).collect::<Vec<_>>();
+            let open = evidence::open_findings(votes, &self.replays[index]).collect::<Vec<_>>();
             report.reviewers.retain(|r| {
                 if seen.contains(&r.slot) {
                     return false;
@@ -694,7 +694,16 @@ fn verify(
             check,
             verification,
         };
-        if let Err(error) = assessment::record_check(db, key, a.round, &evidence) {
+        // A pass now does not say what a lost run found.
+        let settled = reproduced || !rerun;
+        let saved = assessment::record_check_and_clear(
+            db,
+            key,
+            a.round,
+            &evidence,
+            settled.then_some(marker.as_str()),
+        );
+        if let Err(error) = saved {
             let error = without_record_contents(error);
             return Err(MemoryError::NotReady(if reproduced {
                 format!(
@@ -708,8 +717,7 @@ fn verify(
                 )
             }));
         }
-        // A pass now does not say what the lost run found.
-        if reproduced || !rerun {
+        if settled {
             missing.retain(|m| *m != marker);
         }
     }
@@ -731,9 +739,14 @@ fn recover(db: &Database, a: Assessment) -> Result<Assessment, MemoryError> {
     let Some(batch) = &a.active_batch else {
         return Ok(a);
     };
-    let started = super::budget::batch_started(db, &batch.date, &batch.id)?;
+    let started = super::budget::started_reviews(db, &batch.date, &batch.id)?;
+    let saved = assessment::review_results(db, &a.key, a.round)?
+        .iter()
+        .filter(|r| r.source.review_id == batch.id)
+        .count()
+        + usize::from(a.hosted.is_some());
     super::budget::release_unused_reviews(db, &batch.date, &batch.id)?;
-    let missing = if started {
+    let missing = if started > saved {
         vec![REVIEW_INTERRUPTED.into()]
     } else {
         vec![]
@@ -761,7 +774,6 @@ fn initialize(
         .cloned()
         .collect();
     if let Some(a) = previous {
-        let a = recover(db, a)?;
         if a.resumes(key) {
             return Ok(a);
         }
@@ -769,11 +781,6 @@ fn initialize(
             .round
             .checked_add(1)
             .ok_or_else(|| MemoryError::Validation("assessment round overflow".into()))?;
-        // Recovery can have added one since the history was read.
-        if a.key.same_commit(key) {
-            let found = a.missing_or_skipped.iter().filter(|m| lost_evidence(m));
-            lost.extend(found.cloned());
-        }
         if matches!(a.state, State::Incomplete | State::DeferredBudget) {
             assessment::settle(db, &a, State::Held, assessment::SUPERSEDED.into())?;
         }
@@ -1182,6 +1189,10 @@ fn run_round(
     request: &ReviewRequest,
 ) -> Result<PrReview, MemoryError> {
     let key = snapshot.key();
+    // First, because it can add or clear what the history says is lost.
+    if let Some(a) = assessment::latest(db, &key.repo, key.issue, key.pr)? {
+        recover(db, a)?;
+    }
     let history = History::load(db, key)?;
     let (round, prompt) = context(db, snapshot, request, settings.selected(), history.as_ref())?;
     let history = history.unwrap_or_default();

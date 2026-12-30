@@ -4568,11 +4568,10 @@ fn an_unreadable_fix_does_not_stop_a_review() {
         &f,
         "UPDATE drawers SET content = '{' WHERE content LIKE '%old finding%'",
     );
-    let result = advance_with_problems(&f, &[]);
-    assert_eq!(
-        result["advanced"][0]["review"]["outcome"]["verdict"], "pass",
-        "{result}"
-    );
+    let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+    let step = &result["advanced"][0];
+    assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{result}");
+    assert_eq!(step["merge"]["outcome"], "merged", "{result}");
     assert!(result["problems"].to_string().contains("read the fix"));
 }
 
@@ -4737,4 +4736,134 @@ fn an_unreadable_fix_of_a_closed_pr_is_deleted() {
     fs::write(f.bin.join("pr"), "[]").unwrap();
     f.full(true, &args);
     assert!(!armed(&f));
+}
+
+#[test]
+fn a_saved_check_result_never_looks_lost() {
+    let f = Fixture::new("README.md");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    // Once the result is saved, one more write to the round fails.
+    sql(
+        &f,
+        "CREATE TABLE saved (n INTEGER);
+         CREATE TRIGGER count_saved AFTER INSERT ON drawers
+         WHEN json_extract(NEW.content, '$.verification') IS NOT NULL
+         BEGIN INSERT INTO saved VALUES (1); END;
+         CREATE TRIGGER fail_after BEFORE INSERT ON drawers
+         WHEN EXISTS (SELECT 1 FROM saved)
+          AND json_extract(NEW.content, '$.required_checks') IS NOT NULL
+          AND json_array_length(NEW.content, '$.checks') = 1
+          AND EXISTS (SELECT 1 FROM drawers
+           WHERE json_extract(content, '$.required_checks') IS NOT NULL
+            AND json_array_length(content, '$.checks') = 1)
+         BEGIN SELECT RAISE(ABORT, 'round write failed'); END;",
+    );
+    let first = advance_with_problems(&f, &args);
+    assert!(
+        first["problems"].to_string().contains("round write failed"),
+        "{first}"
+    );
+    sql(&f, "DROP TRIGGER fail_after; DROP TRIGGER count_saved;");
+    f.full(true, &args[..4]);
+    let round = f.latest();
+    assert_eq!(round.state, assessment::State::Complete, "{round:?}");
+    assert_eq!(round.checks.len(), 1);
+}
+
+#[test]
+fn a_review_that_was_set_aside_does_not_settle_a_finding() {
+    let f = Fixture::new("README.md");
+    pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    // The check passes in the next review, but the issue is edited meanwhile.
+    let before = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+    let edited = before.replace(r#""body":"text""#, r#""body":"other""#);
+    fs::write(f.bin.join("edited"), edited).unwrap();
+    f.reviewer("muse", "documentation", "pass");
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    executable(
+        &f.bin.join("muse"),
+        &format!("{muse}cat \"$dir/edited\" > \"$dir/snapshot\"\n"),
+    );
+    snapshot_with_new_base(&f);
+    let check = f.check();
+    f.run(false, &check[2..]);
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().checks.len(), 1);
+    // Without a toolchain the check cannot run again.
+    executable(&f.bin.join("muse"), &muse);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(f.latest().round, 3);
+    assert_held_unmerged(&f, &step);
+}
+
+#[test]
+fn an_outdated_review_is_no_baseline_for_the_next() {
+    let f = Fixture::new("README.md");
+    let before = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+    let edited = before.replace(r#""body":"text""#, r#""body":"other""#);
+    fs::write(f.bin.join("edited"), edited).unwrap();
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    executable(
+        &f.bin.join("muse"),
+        &format!("{muse}cat \"$dir/edited\" > \"$dir/snapshot\"\n"),
+    );
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    executable(&f.bin.join("muse"), &muse);
+    f.push("more.md", "main");
+    let review = f.run(false, &[]);
+    assert_eq!(review["round"]["kind"], "whole", "{review}");
+}
+
+#[test]
+fn an_unreadable_fix_is_deleted_once_its_pr_closed_between_passes() {
+    let f = Fixture::new("README.md");
+    arm_for(&f, 42);
+    sql(
+        &f,
+        "UPDATE drawers SET content = '{' WHERE content LIKE '%old finding%'",
+    );
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "CLOSED")).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    f.full(true, &[]);
+    assert!(!armed(&f));
+}
+
+#[test]
+fn a_stop_after_every_started_reviewer_voted_loses_nothing() {
+    let f = Fixture::new("billing.rs");
+    // The issue is edited after the first vote, so the second reviewer never
+    // starts, and the write that closes the batch fails.
+    let before = fs::read_to_string(f.bin.join("snapshot")).unwrap();
+    let edited = before.replace(r#""body":"text""#, r#""body":"other""#);
+    fs::write(f.bin.join("edited"), &edited).unwrap();
+    let claude = fs::read_to_string(f.bin.join("claude")).unwrap();
+    executable(
+        &f.bin.join("claude"),
+        &format!("{claude}cat \"$dir/edited\" > \"$dir/snapshot\"\n"),
+    );
+    sql(
+        &f,
+        "CREATE TRIGGER keep_batch BEFORE INSERT ON drawers
+         WHEN json_extract(NEW.content, '$.required_roles') IS NOT NULL
+          AND json_array_length(NEW.content, '$.reviews') = 1
+          AND json_extract(NEW.content, '$.active_batch') IS NULL
+         BEGIN SELECT RAISE(ABORT, 'batch close failed'); END;",
+    );
+    let first = advance_with_problems(&f, &[]);
+    assert!(
+        first["problems"].to_string().contains("batch close failed"),
+        "{first}"
+    );
+    assert_eq!(f.log(), "claude\n");
+    sql(&f, "DROP TRIGGER keep_batch");
+    executable(&f.bin.join("claude"), &claude);
+    f.full(true, &f.check());
+    assert_eq!(f.latest().round, 2);
+    assert_eq!(f.latest().missing_or_skipped, Vec::<String>::new());
+    assert_eq!(f.log(), "claude\nclaude\nmuse\n");
 }

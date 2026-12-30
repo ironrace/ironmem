@@ -1505,7 +1505,14 @@ fn withdraw_fix_for_closed_prs(
             .map(|fix| fix.pr_number)
             .filter(|pr| closed.contains(pr)))
     };
-    if armed_for_one(db)?.is_none() {
+    let unreadable = |found: &Result<Option<u64>, MemoryError>| {
+        matches!(
+            found,
+            Err(MemoryError::Json(_) | MemoryError::Validation(_))
+        )
+    };
+    let found = armed_for_one(db);
+    if !unreadable(&found) && found?.is_none() {
         return Ok(None);
     }
     let super::issue_lock::IssueLockAttempt::Acquired(_lock) =
@@ -1514,7 +1521,14 @@ fn withdraw_fix_for_closed_prs(
         tracing::info!(issue = %candidate.issue.canonical(), "a fix for a closed PR stays armed until the issue is unlocked");
         return Ok(None);
     };
-    let Some(pr) = armed_for_one(db)? else {
+    let found = armed_for_one(db);
+    if unreadable(&found) {
+        // This branch has no open PR, so there is nothing it could be for.
+        tracing::warn!(issue = %candidate.issue.canonical(), "deleting the unreadable fix of a closed PR");
+        remediate::clear_remediation(db, &candidate.issue)?;
+        return Ok(None);
+    }
+    let Some(pr) = found? else {
         return Ok(None);
     };
     // The listing covers every state, and a PR can be reopened between reads.
@@ -1569,11 +1583,20 @@ fn carry_forward(
                 end_fix(db, advanced, fix.pr_number, None, problems);
             }
             Ok(_) => {}
-            // It cannot be dispatched, so it must not stop the review either.
-            Err(error) => problems.push(AdvanceProblem::new(
-                format!("read the fix for {}", candidate.issue.canonical()),
-                super::coordinator::without_record_contents(error),
-            )),
+            // It cannot be dispatched, and left there it would stop this
+            // issue's merge and the Lead's planning. A review that still asks
+            // for the fix arms a new one.
+            Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+                remediate::clear_remediation(db, &candidate.issue)?;
+                problems.push(AdvanceProblem::new(
+                    format!(
+                        "read the fix for {}. The record is deleted",
+                        candidate.issue.canonical()
+                    ),
+                    super::coordinator::without_record_contents(error),
+                ));
+            }
+            Err(error) => return Err(error),
         }
     }
     // #408: post the follow-ups this PR is still owed at its current head —
@@ -1919,7 +1942,12 @@ fn carry_forward(
                         head_sha,
                         config.attempt_cap,
                     )?;
-                    due && super::evidence::reproduced_at_head(db, snapshot.key(), a.round)?
+                    due && merge::read_evidence(
+                        issue,
+                        pr_number,
+                        super::evidence::reproduced_at_head(db, snapshot.key(), a.round),
+                    )?
+                    .unwrap_or(false)
                 }
                 None => false,
             }

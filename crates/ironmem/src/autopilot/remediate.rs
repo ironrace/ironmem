@@ -142,7 +142,7 @@ use super::lineage::{self, AttemptOutcome};
 use super::merge::{self, MergeHold};
 use super::review::{self, RecordedReviewSummary, ReviewVerdict};
 use super::scrub::scrub_and_bound;
-use super::{read_current, validate_repo, write_current, IssueRef};
+use crate::autopilot::{read_current, validate_repo, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -378,9 +378,15 @@ fn remediation_key(issue: &IssueRef) -> String {
 /// if there is one. `a-b/c` and `a/b-c` share a slug.
 fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, MemoryError> {
     Ok(read_current(db, &remediation_key(issue))?
-        // An unreadable record has no known owner, so it can be replaced.
-        .and_then(|drawer| serde_json::from_str::<RemediationBody>(&drawer.content).ok())
-        .map(|body| IssueRef::new(body.repo, body.issue))
+        // The rest of the record can be broken and still have an owner. One
+        // without a readable owner can be replaced.
+        .and_then(|drawer| serde_json::from_str::<serde_json::Value>(&drawer.content).ok())
+        .and_then(|body| {
+            Some(IssueRef::new(
+                body["repo"].as_str()?,
+                body["issue"].as_u64()?,
+            ))
+        })
         .filter(|owner| !same_issue(owner, issue)))
 }
 
@@ -400,13 +406,6 @@ pub fn upsert_remediation(
     record: &RemediationRecord,
 ) -> Result<String, MemoryError> {
     validate_repo(&record.issue.repo)?;
-    if let Some(owner) = other_owner(db, &record.issue)? {
-        return Err(MemoryError::Validation(format!(
-            "{} has a fix stored under the same key as {}. Clear that one first",
-            owner.canonical(),
-            record.issue.canonical()
-        )));
-    }
     let findings = record
         .findings
         .as_deref()
@@ -421,11 +420,19 @@ pub fn upsert_remediation(
         armed_after_attempts: record.armed_after_attempts,
         armed_at_commit: record.armed_at_commit.clone(),
     };
-    write_current(
-        db,
-        &remediation_key(&record.issue),
-        &serde_json::to_string(&body)?,
-    )
+    let content = serde_json::to_string(&body)?;
+    // The issue locks of two such repositories differ, so only the
+    // transaction keeps the other one from writing in between.
+    db.with_immediate_transaction(|tx| {
+        if let Some(owner) = other_owner(db, &record.issue)? {
+            return Err(MemoryError::Validation(format!(
+                "{} has a fix stored under the same key as {}. Clear that one first",
+                owner.canonical(),
+                record.issue.canonical()
+            )));
+        }
+        super::write_current_tx(tx, &remediation_key(&record.issue), &content)
+    })
 }
 
 /// Read an issue's remediation record, in force or not. Another repository's
@@ -434,6 +441,9 @@ pub fn get_remediation(
     db: &Database,
     issue: &IssueRef,
 ) -> Result<Option<RemediationRecord>, MemoryError> {
+    if other_owner(db, issue)?.is_some() {
+        return Ok(None);
+    }
     let Some(drawer) = read_current(db, &remediation_key(issue))? else {
         return Ok(None);
     };
@@ -479,11 +489,11 @@ pub fn get_remediation(
 ///
 /// Idempotent: clearing an issue with no remediation is `Ok(false)`.
 pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
-    if other_owner(db, issue)?.is_some() {
-        return Ok(false);
-    }
     let id = super::logical_drawer_id(&remediation_key(issue));
-    db.with_transaction(|tx| {
+    db.with_immediate_transaction(|tx| {
+        if other_owner(db, issue)?.is_some() {
+            return Ok(false);
+        }
         let deleted = Database::delete_drawer_tx(tx, &id)?;
         Database::wal_log_tx(
             tx,
@@ -937,6 +947,7 @@ mod tests {
     use crate::autopilot::review::{
         record_review, HoldReason, MergeDecision, ReviewOutcome, ReviewRecord, RiskClass,
     };
+    use crate::autopilot::write_current;
 
     const REPO: &str = "ironrace/test-ironmem";
     const HEAD: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
@@ -1061,6 +1072,18 @@ mod tests {
         assert!(refused.unwrap_err().to_string().contains("a-b/c#7"));
         let fix = get_remediation(&db, &ours).unwrap().unwrap();
         assert_eq!(fix.findings.as_deref(), Some("our finding"));
+
+        // A broken field does not make the record ownerless.
+        let key = remediation_key(&ours);
+        let mut body: serde_json::Value =
+            serde_json::from_str(&read_current(&db, &key).unwrap().unwrap().content).unwrap();
+        body["armed_after_attempts"] = "broken".into();
+        write_current(&db, &key, &body.to_string()).unwrap();
+        withdraw_for_ended_pr(&db, &theirs, 12).unwrap();
+        assert_eq!(get_remediation(&db, &theirs).unwrap(), None);
+        assert!(read_current(&db, &key).unwrap().is_some());
+        withdraw_for_ended_pr(&db, &ours, 12).unwrap();
+        assert!(read_current(&db, &key).unwrap().is_none());
     }
 
     #[test]

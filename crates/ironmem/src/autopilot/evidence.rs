@@ -556,7 +556,12 @@ pub(super) fn unverified_findings(
             continue;
         }
         let reviews = assessment::review_results(db, &a.key, round)?;
-        let checks = assessment::check_results(db, &a.key, round)?;
+        // A pass from an earlier review that was set aside settles nothing.
+        let checks = if round < through {
+            replay_checks(db, &a)?
+        } else {
+            assessment::check_results(db, &a.key, round)?
+        };
         open.retain(|u| !verified(&u.finding, &checks));
         open.extend(open_findings(&reviews, &checks).map(|f| Unverified {
             round,
@@ -647,7 +652,9 @@ pub(super) fn settle_round(
     let judgment = outcome.judgment();
     let held_votes: Vec<_> = reviews
         .iter()
-        .filter(|_| outcome.verdict.is_none())
+        // Votes on a PR that has since changed are no baseline for the next
+        // review. The assessment still quotes their objections.
+        .filter(|_| outcome.verdict.is_none() && !super::coordinator::outdated(supplied))
         .map(|r| r.result.judgment.verdict)
         .collect();
     let record = (outcome.verdict.is_some() || !held_votes.is_empty()).then(|| ReviewRecord {

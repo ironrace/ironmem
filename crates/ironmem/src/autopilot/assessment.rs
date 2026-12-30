@@ -604,6 +604,18 @@ pub fn record_check(
     round: u64,
     e: &CheckEvidence,
 ) -> Result<(), MemoryError> {
+    record_check_and_clear(db, key, round, e, None)
+}
+
+/// As [`record_check`], and drop `marker` from what the round is missing in
+/// the same write, so a saved result never looks lost.
+pub(super) fn record_check_and_clear(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    e: &CheckEvidence,
+    marker: Option<&str>,
+) -> Result<(), MemoryError> {
     if !safe_check(&e.check)
         || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
         || e.verification.artifact.as_ref().is_some_and(|artifact| {
@@ -648,6 +660,9 @@ pub fn record_check(
         let mut stored = e.clone();
         stored.verification.reason = clean(&stored.verification.reason);
         stored.verification.command = stored.verification.command.as_deref().map(clean);
+        if let Some(marker) = marker.map(clean) {
+            a.missing_or_skipped.retain(|m| *m != marker);
+        }
         put(tx, &evidence, &stored)?;
         if previous.is_none() {
             a.checks.push(evidence);

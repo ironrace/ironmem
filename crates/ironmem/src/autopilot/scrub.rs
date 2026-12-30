@@ -172,9 +172,10 @@ static URL_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Drop hidden characters, so that no output needs to. Call it before
-/// scrubbing, because one can split a secret. One can also be all that marks
-/// where a secret starts, as in `x<hidden>Bearer ...`. There it becomes a
-/// space, or the scrubber would no longer see the secret.
+/// scrubbing, because one can split a secret. One can also be all that keeps
+/// a secret apart from other text, as in `x<hidden>Bearer ...`. There it
+/// becomes a space, or the scrubber would no longer see the secret. Each one
+/// goes whichever way leaves less text after scrubbing.
 pub(crate) fn strip_hidden(text: &str) -> String {
     const REACH: usize = 512;
     let hidden = crate::sanitize::is_forgeable_invisible;
@@ -182,21 +183,19 @@ pub(crate) fn strip_hidden(text: &str) -> String {
         return text.to_owned();
     }
     let joined: String = text.chars().filter(|c| !hidden(*c)).collect();
-    let (scrubbed, _) = scrub_secrets(&joined);
+    let left_over = |text: &str| {
+        let (clean, _) = scrub_secrets(text);
+        let marks = clean.matches(REDACTED).count() * REDACTED.len();
+        clean.chars().filter(|c| !c.is_whitespace()).count() - marks
+    };
     let mut out = String::with_capacity(joined.len());
     let mut start = 0;
-    for (index, part) in text.split(hidden).filter(|p| !p.is_empty()).enumerate() {
-        if index > 0 {
+    for part in text.split(hidden).filter(|p| !p.is_empty()) {
+        if start > 0 {
+            let skip = out.chars().count().saturating_sub(REACH);
+            let behind: String = out.chars().skip(skip).collect();
             let ahead: String = joined[start..].chars().take(REACH).collect();
-            let (clean, found) = scrub_secrets(&ahead);
-            let same = ahead
-                .chars()
-                .zip(clean.chars())
-                .take_while(|(a, b)| a == b)
-                .count();
-            // Up to and into the first secret that starts from here.
-            let lead: String = ahead.chars().take(same + 8).collect();
-            if found && scrubbed.contains(&lead) {
+            if left_over(&format!("{behind} {ahead}")) < left_over(&format!("{behind}{ahead}")) {
                 out.push(' ');
             }
         }
@@ -406,17 +405,30 @@ mod tests {
             .flat_map(|(a, b)| [a, b])
             .collect();
         let (head, tail) = (format!("ghp{}{body}", '_'), body.to_uppercase());
-        for text in [
+        // Name the case, not its text: a failure must not print a secret.
+        for (case, text) in [
             "x\u{200b}Bearer abcdefgh1234 end".to_string(),
             "Bea\u{200b}rer abcdefgh1234 end".to_string(),
             format!("{head}\u{200b}{tail} end"),
             format!("{head}\u{200b}{tail} x\u{200b}Bearer abcdefgh1234 end"),
             "\u{200b}x\u{200b}\u{200b}Bearer abcdefgh1234\u{200b} end".to_string(),
-        ] {
+            "Bearer mnopqrst\u{200b}Bearer abcdefgh end".to_string(),
+            format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (clean, found) = scrub_secrets(&strip_hidden(&text));
-            assert!(found && clean.ends_with(" end"), "{clean}");
-            for part in ["abcdefgh", &body[..8], &tail[..8], "\u{200b}"] {
-                assert!(!clean.contains(part), "{clean}");
+            assert!(found && clean.ends_with(" end"), "case {case}");
+            for part in [
+                "abcdefgh",
+                "mnopqrst",
+                "MNOPQRST",
+                &body[..8],
+                &tail[..8],
+                "\u{200b}",
+            ] {
+                assert!(!clean.contains(part), "case {case}");
             }
         }
         assert_eq!(strip_hidden("so\u{ad}ft words"), "soft words");
