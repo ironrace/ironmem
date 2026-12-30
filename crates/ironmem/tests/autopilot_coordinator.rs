@@ -5316,8 +5316,16 @@ fn a_human_landing_leaves_the_pr_that_replaced_it_alone() {
 #[test]
 fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
     // A person pushed it, or the Lead tried the fix and is not done with it.
-    // A timeout records no attempt, but leaves a dispatch state.
-    for (tried, timed_out) in [(false, false), (true, false), (true, true)] {
+    // A timeout records no attempt, but leaves a dispatch state. So does a run
+    // that launched nothing.
+    for (tried, turns, cap) in [
+        (false, None, "5"),
+        (true, None, "5"),
+        (true, Some(1), "5"),
+        (false, Some(0), "5"),
+        // No attempt is left, so a human has to go on with it.
+        (true, None, "1"),
+    ] {
         let f = Fixture::new("README.md");
         f.reviewer("muse", "documentation", "needs_changes");
         f.full(true, &["--remediate"]);
@@ -5327,18 +5335,22 @@ fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
         f.push("more.md", "main");
         // The Lead's own last success is still the commit before.
         let mut status = status.unwrap();
-        status.cumulative_attempt_n += u32::from(tried && !timed_out);
+        status.cumulative_attempt_n += u32::from(tried && turns.is_none());
         lineage::upsert_issue_status(&f.database(), &status).unwrap();
-        if timed_out {
-            leave_dispatch_state(&f, None);
+        if let Some(turns) = turns {
+            leave_dispatch_state(&f, turns);
         }
         let mut args = f.check().to_vec();
-        args.extend(["--remediate", "--merge"]);
+        args.extend(["--remediate", "--merge", "--attempt-cap", cap]);
         let step = f.full(true, &args);
         assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{step}");
         assert_eq!(armed(&f), tried, "{step}");
         // The Lead needs the issue to stay ready to go on with it.
-        assert_eq!(f.bin.join("blocked").exists(), !tried, "{step}");
+        assert_eq!(
+            f.bin.join("blocked").exists(),
+            !tried || cap == "1",
+            "{step}"
+        );
     }
 }
 
@@ -5446,6 +5458,7 @@ fn an_objection_stored_with_a_split_secret_is_scrubbed_before_it_is_quoted() {
     f.run(false, &[]);
     let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
     assert!(prompt.contains("Recheck objections"), "{prompt}");
+    assert!(prompt.contains("see [REDACTED]"), "the reason is quoted");
     assert!(!prompt.contains("abcdefgh1234"));
 }
 
@@ -5502,16 +5515,15 @@ fn a_hold_between_two_base_repeats_does_not_make_them_two_rounds() {
     assert!(!f.bin.join("blocked").exists(), "{step}");
 }
 
-/// A dispatch of the issue that stopped at attempt 1, with the invocation it
-/// still has to record, if any.
-fn leave_dispatch_state(f: &Fixture, invocation: Option<ironmem::autopilot::InvocationArtifacts>) {
+/// A dispatch of the issue that stopped at attempt 1 after `turn_n` turns.
+fn leave_dispatch_state(f: &Fixture, turn_n: u32) {
     use ironmem::autopilot::implementer::Implementer;
     ironmem::autopilot::dispatch_state::upsert_dispatch_state(
         &f.database(),
         &ironmem::autopilot::DispatchState {
             implementer: Implementer::Codex,
             native_session_id: None,
-            invocation_artifacts: invocation,
+            invocation_artifacts: None,
             issue: IssueRef::new(REPO, 17),
             worktree_path: "/nowhere".into(),
             ic_session_name: "ic".into(),
@@ -5520,7 +5532,7 @@ fn leave_dispatch_state(f: &Fixture, invocation: Option<ironmem::autopilot::Invo
             state: "paused-infrastructure-failure".into(),
             started_at: "2026-12-30T00:00:00Z".into(),
             session_uuid: String::new(),
-            turn_n: 1,
+            turn_n,
             session_claimed: false,
             session_model: None,
             resume_refusals: 0,
@@ -5558,4 +5570,55 @@ fn a_commit_that_went_green_while_the_pass_waited_is_judged_green() {
     let step = f.full(true, &["--merge"]);
     assert_eq!(step["step"]["gate_green"], true, "{step}");
     assert!(!f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn a_finished_hold_over_lost_review_evidence_is_reported() {
+    let f = Fixture::new("README.md");
+    f.run(false, &[]);
+    let key = f.latest().reviews[0].clone();
+    sql(
+        &f,
+        &format!("DELETE FROM drawers WHERE source_file = 'logical:{key}';"),
+    );
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["merge"]["hold"], "missing_evidence", "{step}");
+    assert!(f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn a_human_told_by_the_merge_command_gets_a_new_review_after_a_requeue() {
+    let f = Fixture::new("README.md");
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    for _ in 1..=3 {
+        snapshot_with_new_base(&f);
+        executable(&f.bin.join("muse"), &muse);
+        move_base_during_review(&f);
+        f.command(true, &[]).arg("--json").output().unwrap();
+    }
+    let output = f.merge_output(&[]);
+    assert!(f.bin.join("blocked").exists(), "{output:?}");
+    fs::remove_file(f.bin.join("blocked")).unwrap();
+    executable(&f.bin.join("muse"), &muse);
+    let paid = f.log();
+    f.full(true, &["--merge"]);
+    assert_ne!(f.log(), paid);
+}
+
+#[test]
+fn a_check_of_a_later_commit_does_not_clear_a_finding_when_the_push_is_undone() {
+    let f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    let first = worktree::resolve_commit(&path, "HEAD").unwrap();
+    pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
+    f.run(false, &[]);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    f.reviewer("muse", "documentation", "pass");
+    f.push("more.md", "main");
+    f.run(false, &f.check()[2..]);
+    assert_eq!(f.latest().state, assessment::State::Complete);
+    git(&path, &["reset", "-q", "--hard", &first]);
+    f.publish("main");
+    let step = f.full(true, &["--merge"]);
+    assert_held_unmerged(&f, &step);
 }

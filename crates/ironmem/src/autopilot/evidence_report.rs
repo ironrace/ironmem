@@ -67,7 +67,13 @@ impl From<ReviewerResult> for Reviewer {
             actual_model: clean(&result.actual_model),
             reviewed_sha: result.reviewed_sha,
             verdict: result.judgment.verdict,
-            reason: result.judgment.reason,
+            // An earlier version may have stored it with less scrubbing. Do it
+            // before anything cuts the text, or part of a secret can be left.
+            reason: super::scrub::scrub_joined(
+                &result.judgment.reason,
+                super::scrub::scrub_secrets,
+            )
+            .0,
             risk_class: result.judgment.risk_class,
             total_cost_usd: result.total_cost_usd,
             findings: result.judgment.findings,

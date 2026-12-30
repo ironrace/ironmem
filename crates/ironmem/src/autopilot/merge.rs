@@ -1549,6 +1549,17 @@ fn finish(
                 record_drawer_id = record_once(db, &record, repeat.as_ref())?;
                 label_plan = apply_hold_labels(gh_runner, request.issue, &current, disposition)?;
             }
+            // Not propagated either: the hold is finished. Without this, one
+            // requeue of a PR that keeps changing is held again.
+            if let Err(error) = super::coordinator::handed_off(db, request.issue, request.pr_number)
+            {
+                let error = super::coordinator::without_record_contents(error);
+                tracing::warn!(
+                    %error,
+                    issue = %request.issue.canonical(),
+                    "autopilot could not record that a human was told"
+                );
+            }
         }
     }
 

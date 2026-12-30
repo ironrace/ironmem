@@ -441,7 +441,9 @@ fn quoted_again(text: &str) -> Result<String, MemoryError> {
 
 /// The round a PR that keeps changing was handed to a human for.
 fn handoff_key(issue: &IssueRef, pr: u64) -> String {
-    format!("autopilot:kept-changing-handoff:{}:{pr}", issue.canonical())
+    // Lowercase, as GitHub names are the same in any case.
+    let issue = issue.canonical().to_ascii_lowercase();
+    format!("autopilot:kept-changing-handoff:{issue}:{pr}")
 }
 
 /// Whether the latest round was settled because the PR keeps changing, and
@@ -449,7 +451,8 @@ fn handoff_key(issue: &IssueRef, pr: u64) -> String {
 /// Another review would start the count again.
 pub(super) fn handoff_due(db: &Database, issue: &IssueRef, pr: u64) -> Result<bool, MemoryError> {
     let latest = assessment::latest(db, &issue.repo, issue.number, pr)?;
-    let Some(a) = latest.filter(kept_changing) else {
+    // One that was not settled yet still is by the review itself.
+    let Some(a) = latest.filter(|a| kept_changing(a) && a.is_settled()) else {
         return Ok(false);
     };
     let told = super::read_current(db, &handoff_key(issue, pr))?;

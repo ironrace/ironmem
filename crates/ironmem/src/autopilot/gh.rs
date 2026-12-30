@@ -1552,7 +1552,8 @@ pub fn issue_comments(
 /// commit a review read is still the PR head, and rung 10 decides whether a
 /// PR *needs* reviewing by asking whether a review exists at this SHA. A
 /// listing without it could name a PR but never advance it.
-pub const PR_LIST_HEAD_FIELDS: &str = "number,headRefName,headRefOid,baseRefName,isDraft,url";
+pub const PR_LIST_HEAD_FIELDS: &str =
+    "number,headRefName,headRefOid,baseRefName,isDraft,url,isCrossRepository";
 
 /// `gh pr list --repo R --head B --state open --json <PR_LIST_HEAD_FIELDS>`.
 ///
@@ -1632,11 +1633,25 @@ pub struct PrForBranch {
 /// never issues one, so its only source is a malformed response, and a `#0`
 /// reaching [`super::merge::execute_merge`] would name a PR no human command
 /// can.
+///
+/// A fork's PR is dropped too. Anyone can open one from a branch with the same
+/// name, and Autopilot opens its own from this repository.
 pub fn parse_pr_list_head(stdout: &str) -> Result<Vec<PrForBranch>, MemoryError> {
-    let prs: Vec<PrForBranch> = serde_json::from_str(stdout.trim()).map_err(|e| {
+    #[derive(Deserialize)]
+    struct Listed {
+        #[serde(flatten)]
+        pr: PrForBranch,
+        #[serde(default, rename = "isCrossRepository")]
+        from_fork: bool,
+    }
+    let prs: Vec<Listed> = serde_json::from_str(stdout.trim()).map_err(|e| {
         MemoryError::Validation(format!("could not parse `gh pr list --json`: {e}"))
     })?;
-    Ok(prs.into_iter().filter(|p| p.number != 0).collect())
+    Ok(prs
+        .into_iter()
+        .filter(|listed| listed.pr.number != 0 && !listed.from_fork)
+        .map(|listed| listed.pr)
+        .collect())
 }
 
 /// Why [`open_pr_for_branch`] could not name exactly one PR.
@@ -3118,6 +3133,23 @@ mod tests {
         // A merged or closed PR on this branch is not work waiting to
         // advance, and the exclusion must not depend on a CLI default.
         assert!(argv.windows(2).any(|w| w == ["--state", "open"]));
+    }
+
+    #[test]
+    fn a_fork_pr_from_a_branch_with_the_same_name_is_not_the_issues_pr() {
+        assert!(PR_LIST_HEAD_FIELDS.contains("isCrossRepository"));
+        let issue = IssueRef::new("owner/repo", 17);
+        let listing = |fork: bool| {
+            ScriptedGh::new(vec![Ok(GhOutput::ok(&format!(
+                r#"[{{"number":9,"isCrossRepository":{fork}}}]"#
+            )))])
+        };
+        assert!(!has_successor(&mut listing(true), &issue, 5).unwrap());
+        assert!(has_successor(&mut listing(false), &issue, 5).unwrap());
+        assert_eq!(
+            open_pr_for_branch(&mut listing(true), "owner/repo", "b").unwrap(),
+            PrLookup::None
+        );
     }
 
     #[test]

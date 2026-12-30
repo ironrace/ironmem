@@ -223,8 +223,10 @@ static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// One can also be all that keeps a secret apart from other text, as in
 /// `x<hidden>Bearer ...`, and [`scrub_secrets`] would no longer see that
 /// secret. So anything secret-shaped that held or touched a hidden character
-/// is redacted here, whether or not it stands alone. That can redact too much,
-/// which is the safe direction.
+/// is redacted here, whether or not it stands alone. So is anything
+/// secret-shaped that overlaps it, or part of that secret would be left
+/// without the prefix that identifies it. That can redact too much, which is
+/// the safe direction.
 ///
 /// Returns the text and whether anything was redacted.
 pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
@@ -249,7 +251,8 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
         gaps.get(next).is_some_and(|gap| *gap <= end)
     };
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut secrets = Vec::new();
+    // Everything secret-shaped, and whether a hidden character touched it.
+    let mut shapes = Vec::new();
     // The gap can be further back in the word that a match starts in.
     // Matches come in order, so only the text since the last one is read.
     let word_start = |seen: &mut (usize, usize), at: usize| {
@@ -264,9 +267,8 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
         let mut from = 0;
         let mut seen = (0, 0);
         while let Some(found) = pattern.find_at(&joined, from) {
-            if touches_gap(word_start(&mut seen, found.start()), found.end()) {
-                secrets.push(found.range());
-            }
+            let touched = touches_gap(word_start(&mut seen, found.start()), found.end());
+            shapes.push((found.range(), touched));
             from = joined.floor_char_boundary(found.start() + next(found.as_str()));
             from = from.max(found.start() + 1);
         }
@@ -288,28 +290,36 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
         if !quoted {
             shared_end = value_end;
         }
-        if touches_gap(word_start(&mut seen, key.start()), value_end) {
-            secrets.push(key.start()..value_end);
-        }
+        let touched = touches_gap(word_start(&mut seen, key.start()), value_end);
+        shapes.push((key.start()..value_end, touched));
     }
     for found in ENTROPY_CANDIDATE_RE.find_iter(&joined) {
         // Its entropy says little, since part of it may be ordinary text.
         if touches_gap(found.start(), found.end()) && !is_low_signal_token(found.as_str()) {
-            secrets.push(found.range());
+            shapes.push((found.range(), true));
         }
     }
+    shapes.sort_by_key(|(range, _)| range.start);
+    let mut secrets: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (range, touched) in shapes {
+        match secrets.last_mut() {
+            Some((last, any)) if range.start < last.end => {
+                last.end = last.end.max(range.end);
+                *any |= touched;
+            }
+            _ => secrets.push((range, touched)),
+        }
+    }
+    secrets.retain(|(_, touched)| *touched);
     if secrets.is_empty() {
         return (joined, false);
     }
-    secrets.sort_by_key(|range| range.start);
     let mut out = String::with_capacity(joined.len());
     let mut copied = 0;
-    for range in secrets {
-        if range.start >= copied {
-            out.push_str(&joined[copied..range.start]);
-            out.push_str(REDACTED);
-        }
-        copied = copied.max(range.end);
+    for (range, _) in secrets {
+        out.push_str(&joined[copied..range.start]);
+        out.push_str(REDACTED);
+        copied = range.end;
     }
     out.push_str(&joined[copied..]);
     (out, true)
@@ -541,6 +551,8 @@ mod tests {
             "Bea\u{0}rer abcdefgh1234 end".to_string(),
             "x\u{1b}Bea\u{180b}rer\u{7f}abcdefgh end".to_string(),
             "x\u{200b}KEY=\"1 2\u{200b}KEY=3\"abcdefgh end".to_string(),
+            "TO\u{200b}KEN: Bearer abcdefgh1234 end".to_string(),
+            "TO\u{200b}KEN: Basic abcdefgh1234 end".to_string(),
             format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
         ]
         .into_iter()

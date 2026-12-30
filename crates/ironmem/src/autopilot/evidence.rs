@@ -500,6 +500,8 @@ pub(super) fn aggregate(
 pub(super) struct Unverified {
     pub round: u64,
     pub finding: super::review::structured::Finding,
+    /// Whether it was reported about the commit asked about.
+    at_head: bool,
 }
 
 /// The defects passing votes reported in one round that its own checks leave
@@ -539,7 +541,9 @@ fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidenc
 /// Every defect a passing vote reported about this PR, up to and including
 /// round `through`, that no check has settled since. It holds the PR for a
 /// human until a check settles it. A push, a new base, new issue text or a
-/// later clean vote does not clear it, since none shows that it is gone.
+/// later clean vote does not clear it, since none shows that it is gone. A check
+/// that ran on another commit does not clear it either if the PR is back at the
+/// commit it was reported about.
 pub(super) fn unverified_findings(
     db: &crate::db::schema::Database,
     key: &super::snapshot::SnapshotKey,
@@ -560,10 +564,12 @@ pub(super) fn unverified_findings(
         } else {
             assessment::check_results(db, &a.key, round)?
         };
-        open.retain(|u| !verified(&u.finding, &checks));
+        let at_head = a.key.same_head(key);
+        open.retain(|u| (u.at_head && !at_head) || !verified(&u.finding, &checks));
         open.extend(open_findings(&reviews, &checks).map(|f| Unverified {
             round,
             finding: f.clone(),
+            at_head,
         }));
     }
     Ok(open)

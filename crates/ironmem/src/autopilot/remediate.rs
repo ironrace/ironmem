@@ -380,7 +380,7 @@ struct RemediationBody {
     ended: bool,
 }
 
-fn remediation_key(issue: &IssueRef) -> String {
+pub(super) fn remediation_key(issue: &IssueRef) -> String {
     format!("remediation:{}", issue.slug())
 }
 
@@ -575,18 +575,32 @@ pub(super) fn refresh_findings(
 }
 
 /// Whether the Lead ran an attempt at this issue and stopped before recording
-/// it. It recovers that paid attempt only while the issue has a fix to run.
+/// it. It recovers that paid attempt only while the issue has a fix to run. An
+/// unreadable dispatch counts, so that nothing is deleted because of it.
 pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    Ok(unrecorded_attempt(db, issue)?.unwrap_or(true))
+}
+
+/// The same, but an unreadable dispatch does not count: nothing can record it,
+/// so waiting for that would never end.
+pub(super) fn attempt_unrecorded(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    Ok(unrecorded_attempt(db, issue)?.unwrap_or(false))
+}
+
+/// `None` if the dispatch is unreadable.
+fn unrecorded_attempt(db: &Database, issue: &IssueRef) -> Result<Option<bool>, MemoryError> {
     Ok(match dispatch_state::read_dispatch_state(db, issue)? {
-        dispatch_state::StateRead::Absent => false,
+        dispatch_state::StateRead::Absent => Some(false),
         // Another repository's, under the key they share.
-        dispatch_state::StateRead::Readable(state) if !same_issue(&state.issue, issue) => false,
+        dispatch_state::StateRead::Readable(state) if !same_issue(&state.issue, issue) => {
+            Some(false)
+        }
         dispatch_state::StateRead::Readable(state) => {
             // Another repository's count would make it look recorded.
             let status = own_status(db, issue)?;
-            state.is_unrecorded(status.map_or(0, |s| s.cumulative_attempt_n))
+            Some(state.is_unrecorded(status.map_or(0, |s| s.cumulative_attempt_n)))
         }
-        dispatch_state::StateRead::Unreadable(_) => true,
+        dispatch_state::StateRead::Unreadable(_) => None,
     })
 }
 
@@ -631,8 +645,9 @@ pub(super) fn withdraw_remediation(
 /// Whether the Lead has tried this issue's fix since it was armed. It may then
 /// be working on it, so a review of what it pushed so far does not end it.
 ///
-/// A timeout or a failed launch records no attempt, but leaves a dispatch
-/// state. A success clears that, so one that is there belongs to the fix.
+/// A timeout records no attempt, but leaves a dispatch state. A success clears
+/// that, so one that is there belongs to the fix. A run can also stop before
+/// it launches anything, for example on the daily budget, which is no attempt.
 pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     let Some(fix) = active_remediation(db, issue)? else {
         return Ok(false);
@@ -641,7 +656,12 @@ pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryE
     Ok(fix.armed_after_attempts < attempts
         || match dispatch_state::read_dispatch_state(db, issue)? {
             dispatch_state::StateRead::Absent => false,
-            dispatch_state::StateRead::Readable(state) => same_issue(&state.issue, issue),
+            dispatch_state::StateRead::Readable(state) => {
+                same_issue(&state.issue, issue)
+                    && (state.invocation_artifacts.is_some()
+                        || state.session_claimed
+                        || state.turn_n > 0)
+            }
             dispatch_state::StateRead::Unreadable(_) => true,
         })
 }

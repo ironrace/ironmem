@@ -1061,6 +1061,40 @@ fn read_branch_tip(dir: &Path, branch: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// The commit the issue branch pointed at when a recovered invocation ended.
+/// Someone can have added commits since, and its gate never saw those. `None`
+/// if git's reflog cannot tell, so the success then names no commit.
+fn branch_tip_at_end(worktree: &Worktree, artifacts: &InvocationArtifacts) -> Option<String> {
+    let ended = std::fs::symlink_metadata(&artifacts.exit_path)
+        .and_then(|meta| meta.modified())
+        .inspect_err(|error| tracing::warn!(%error, "cannot read when the invocation ended"))
+        .ok()?;
+    let ended = chrono::DateTime::<chrono::Utc>::from(ended).format("%Y-%m-%d %H:%M:%S +0000");
+    let mut command = std::process::Command::new(crate::launcher::cached_launcher("git"));
+    crate::git_env::scrub_git_environment(&mut command);
+    let output = command
+        .args([
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}@{{{ended}}}", worktree.branch),
+        ])
+        .current_dir(&worktree.path)
+        .output()
+        .inspect_err(|error| tracing::warn!(%error, "git could not be run"))
+        .ok()?;
+    // Git only warns if the reflog starts later, and names its oldest commit.
+    if !output.status.success() || !output.stderr.is_empty() {
+        tracing::warn!(
+            branch = %worktree.branch,
+            detail = %worktree::bounded_stderr(&output.stderr),
+            "cannot tell which commit a recovered success is for; it is recorded without one"
+        );
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
 /// How much of the model's own reason a `met` the guard refused keeps.
 const MODEL_REASON_CHARS: usize = 500;
 
@@ -3185,6 +3219,8 @@ pub fn run_issue(
         .as_ref()
         .is_some_and(|s| s.phase() == Some(DispatchPhase::PausedSessionInUse));
     let mut recovered_outcome = None;
+    // The commit that outcome is for.
+    let mut recovered_commit = None;
     // A policy that cannot be read stops the run here, before recovery or
     // any dispatch: the guard would refuse every `met` as an infrastructure
     // failure, so a dispatch would be paid for and then discarded. So does a
@@ -3314,6 +3350,13 @@ pub fn run_issue(
         )? {
             Recovered::Done(run) => return Ok(run),
             Recovered::Continue(outcome) => recovered_outcome = outcome,
+        }
+        if recovered_outcome.is_some() {
+            recovered_commit = claim
+                .state
+                .invocation_artifacts
+                .as_ref()
+                .and_then(|artifacts| branch_tip_at_end(worktree, artifacts));
         }
     }
     // Record a signing policy that is on before any dispatch, so an agent
@@ -4275,7 +4318,13 @@ pub fn run_issue(
             .then_some(config.implementer);
         match classification {
             DispatchClassification::Met => {
-                let commit_sha = recorded_commit_sha.unwrap_or_else(|| branch_tip(worktree));
+                let commit_sha = recorded_commit_sha.unwrap_or_else(|| {
+                    if recovered {
+                        recovered_commit.take()
+                    } else {
+                        branch_tip(worktree)
+                    }
+                });
                 if !record_and_advance(
                     db,
                     &AttemptRecord {
@@ -5850,6 +5899,39 @@ sleep 0.5
             .unwrap()
             .is_none());
     }
+    #[test]
+    fn a_recovered_success_is_for_the_commit_its_invocation_ended_at() {
+        // Someone commits after the invocation ended, or git cannot tell when.
+        for (logged, moved) in [(true, true), (true, false), (false, true)] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+            let state = pending_invocation(Implementer::Codex, &db, &wt, None);
+            let exit = state.invocation_artifacts.unwrap().exit_path;
+            let after = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+            std::fs::File::options()
+                .write(true)
+                .open(exit)
+                .unwrap()
+                .set_modified(after)
+                .unwrap();
+            if moved {
+                std::thread::sleep(std::time::Duration::from_millis(2100));
+                git_in(&wt.path, &["commit", "--allow-empty", "-m", "by hand"]);
+            }
+            if !logged {
+                let log = wt.path.join(".git/logs/refs/heads").join(&wt.branch);
+                std::fs::remove_file(log).unwrap();
+            }
+            let mut d = cli_script(Implementer::Codex, vec![]);
+            d.recovery = Some(InvocationRecovery::Finished(met()));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(matches!(run.terminal, TerminalReason::Met { .. }));
+            let status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
+            assert_eq!(status.best_commit_sha, logged.then_some(gated));
+        }
+    }
+
     /// The cap is decided where the invocation is reserved, in the same
     /// transaction, so a full day launches nothing and leaves nothing behind:
     /// no prepared invocation directory, no artifacts in the stored state,
