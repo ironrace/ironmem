@@ -1441,14 +1441,14 @@ pub(super) fn closed_ready_pr(
     .then_some(pr.number))
 }
 
-/// A fork can use an identical head branch name.
-pub(super) fn confirms_landing(
+/// The head that this repository's own PR landed at, if it is merged. A fork
+/// can use an identical head branch name.
+pub(super) fn landed_head(
     gh: &mut dyn GhRunner,
     repo: &str,
     number: u64,
     branch: &str,
-    green: &str,
-) -> Result<bool, MemoryError> {
+) -> Result<Option<String>, MemoryError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Landing {
@@ -1469,12 +1469,12 @@ pub(super) fn confirms_landing(
     ])?;
     let pr: Landing =
         serde_json::from_str(out.require_success("gh pr view for cleanup", GhFailure::NotFound)?)?;
-    Ok(pr.number == number
+    Ok((pr.number == number
         && pr.state == "MERGED"
         && !pr.is_cross_repository
         && pr.head_ref_name == branch
-        && !green.is_empty()
-        && pr.head_ref_oid.eq_ignore_ascii_case(green))
+        && !pr.head_ref_oid.is_empty())
+    .then_some(pr.head_ref_oid))
 }
 
 /// `gh issue view N --repo R --json comments`.

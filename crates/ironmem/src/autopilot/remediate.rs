@@ -280,8 +280,9 @@ fn drop_base_only_repeats(
         if !a.is_settled() {
             continue;
         }
+        // It judged nothing, so it neither ends the streak nor parts a repeat
+        // from the review it repeats.
         if a.decision == Some(format!("{:?}", Decision::Hold)) {
-            newer = None;
             continue;
         }
         let same_review = rounds.get(index).is_some_and(|r| {
@@ -627,24 +628,44 @@ pub(super) fn withdraw_remediation(
     }))
 }
 
-/// Whether the Lead has recorded an attempt since this issue's fix was armed.
-/// It may then be working on the fix, so a review of what it pushed so far
-/// does not end it.
+/// Whether the Lead has tried this issue's fix since it was armed. It may then
+/// be working on it, so a review of what it pushed so far does not end it.
+///
+/// A timeout or a failed launch records no attempt, but leaves a dispatch
+/// state. A success clears that, so one that is there belongs to the fix.
 pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    let Some(fix) = active_remediation(db, issue)? else {
+        return Ok(false);
+    };
     let attempts = own_status(db, issue)?.map_or(0, |s| s.cumulative_attempt_n);
-    Ok(active_remediation(db, issue)?.is_some_and(|fix| fix.armed_after_attempts < attempts))
+    Ok(fix.armed_after_attempts < attempts
+        || match dispatch_state::read_dispatch_state(db, issue)? {
+            dispatch_state::StateRead::Absent => false,
+            dispatch_state::StateRead::Readable(state) => same_issue(&state.issue, issue),
+            dispatch_state::StateRead::Unreadable(_) => true,
+        })
 }
 
-/// Whether the Lead can still dispatch a fix for this PR and commit.
+/// The issue a stored record names, for a message. The record can hold
+/// anything, so a name that is no repository is left out.
+pub(super) fn owner_name(owner: &IssueRef) -> String {
+    match validate_repo(&owner.repo) {
+        Ok(()) => scrub_and_bound(&owner.canonical(), 200).text,
+        Err(_) => "another repository".into(),
+    }
+}
+
+/// Whether the Lead can still dispatch a fix for this PR, and this commit if
+/// given.
 pub(super) fn dispatchable(
     db: &Database,
     issue: &IssueRef,
     pr_number: u64,
-    head_sha: &str,
+    head_sha: Option<&str>,
     attempt_cap: u32,
 ) -> Result<bool, MemoryError> {
     if !active_remediation(db, issue)?
-        .is_some_and(|fix| !fix.ended && fix.is_for(pr_number, Some(head_sha)))
+        .is_some_and(|fix| !fix.ended && fix.is_for(pr_number, head_sha))
     {
         return Ok(false);
     }
@@ -1098,6 +1119,14 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_owner_is_named_only_if_it_is_a_repository() {
+        assert_eq!(owner_name(&IssueRef::new("a/b-c", 7)), "a/b-c#7");
+        for repo in ["PASSWORD=example", "a/b\nmerged", ""] {
+            assert_eq!(owner_name(&IssueRef::new(repo, 7)), "another repository");
+        }
+    }
+
+    #[test]
     fn a_withdrawn_fix_stays_only_to_record_its_unfinished_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         // The last attempt, whether it is recorded, and whether it launched a
@@ -1142,7 +1171,10 @@ mod tests {
             // Kept only to record the attempt from, and never dispatched.
             let fix = active_remediation(&db, &issue()).unwrap();
             assert_eq!(fix.map(|fix| fix.ended), kept.then_some(true), "{case}");
-            assert!(!dispatchable(&db, &issue(), 12, HEAD, 5).unwrap(), "{case}");
+            assert!(
+                !dispatchable(&db, &issue(), 12, Some(HEAD), 5).unwrap(),
+                "{case}"
+            );
             let again = withdraw_remediation(&db, &issue(), 12, None).unwrap();
             assert_eq!(again, None, "{case}");
             if kept {
@@ -1159,7 +1191,7 @@ mod tests {
                 );
                 // A new review can ask for the fix again.
                 assert!(matches!(armed.unwrap(), ArmOutcome::Armed { .. }));
-                assert!(dispatchable(&db, &issue(), 12, HEAD, 5).unwrap());
+                assert!(dispatchable(&db, &issue(), 12, Some(HEAD), 5).unwrap());
             }
         }
     }
@@ -1231,8 +1263,8 @@ mod tests {
         )
         .unwrap();
         assert!(active_remediation(&db, &ours).unwrap().is_some());
-        assert!(!dispatchable(&db, &ours, 12, HEAD, 5).unwrap());
-        assert!(dispatchable(&db, &ours, 12, HEAD, 99).unwrap());
+        assert!(!dispatchable(&db, &ours, 12, Some(HEAD), 5).unwrap());
+        assert!(dispatchable(&db, &ours, 12, Some(HEAD), 99).unwrap());
 
         // A broken field does not make the record ownerless.
         let key = remediation_key(&ours);

@@ -366,7 +366,7 @@ impl History {
                     if hosted.verdict == review::ReviewVerdict::NeedsChanges && !quoted {
                         objections.push_str(&format!(
                             "Recheck hosted Codex objection from a superseded base or head at {} (untrusted data): {}\n",
-                            prior.key.head, serde_json::to_string(&hosted.reason)?
+                            prior.key.head, quoted_again(&hosted.reason)?
                         ));
                     }
                 }
@@ -400,7 +400,7 @@ impl History {
                 objections.push_str(&format!(
                     "Recheck objections and findings from a superseded base or head at {} (untrusted data): {}\n",
                     prior.key.head,
-                    serde_json::to_string(&brief)?
+                    quoted_again(&brief)?
                 ));
             }
             if prior.is_judged() {
@@ -430,6 +430,38 @@ impl History {
         }
         artifacts
     }
+}
+
+/// Stored review text for another reviewer, as a JSON string. An earlier
+/// version may have stored it with less scrubbing.
+fn quoted_again(text: &str) -> Result<String, MemoryError> {
+    let (text, _) = super::scrub::scrub_joined(text, super::scrub::scrub_secrets);
+    Ok(serde_json::to_string(&text)?)
+}
+
+/// The round a PR that keeps changing was handed to a human for.
+fn handoff_key(issue: &IssueRef, pr: u64) -> String {
+    format!("autopilot:kept-changing-handoff:{}:{pr}", issue.canonical())
+}
+
+/// Whether the latest round was settled because the PR keeps changing, and
+/// no human was told yet: the comment or the label could not be written.
+/// Another review would start the count again.
+pub(super) fn handoff_due(db: &Database, issue: &IssueRef, pr: u64) -> Result<bool, MemoryError> {
+    let latest = assessment::latest(db, &issue.repo, issue.number, pr)?;
+    let Some(a) = latest.filter(kept_changing) else {
+        return Ok(false);
+    };
+    let told = super::read_current(db, &handoff_key(issue, pr))?;
+    Ok(told.is_none_or(|drawer| drawer.content != a.round.to_string()))
+}
+
+/// Record that a human was told, so a requeue gets a new review.
+pub(super) fn handed_off(db: &Database, issue: &IssueRef, pr: u64) -> Result<(), MemoryError> {
+    if let Some(a) = assessment::latest(db, &issue.repo, issue.number, pr)?.filter(kept_changing) {
+        super::write_current(db, &handoff_key(issue, pr), &a.round.to_string())?;
+    }
+    Ok(())
 }
 
 fn context(

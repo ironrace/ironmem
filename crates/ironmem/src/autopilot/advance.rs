@@ -575,7 +575,7 @@ pub fn dispatch_class(risk_label: Option<&str>) -> String {
 /// `advance` argument, and rung 6 does not see them.
 pub(super) fn advance_would_track(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(gate_config::is_gate_config_approved(db, &issue.repo)?
-        && lineage::get_issue_status(db, issue)?
+        && remediate::own_status(db, issue)?
             .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success)))
 }
 
@@ -638,7 +638,8 @@ pub fn plan_advance(
                 });
                 continue;
             }
-            let status = lineage::get_issue_status(db, &issue)?;
+            // Never another repository's green commit, under a key they share.
+            let status = remediate::own_status(db, &issue)?;
             let Some(status) = status.filter(|s| s.best_verdict == Some(AttemptOutcome::Success))
             else {
                 skipped.push(Skipped {
@@ -968,14 +969,20 @@ fn clear_if_landed(
     // The label waits for the dispatch, but a fix for a landed PR must end now
     // or a run could still pay for it.
     let dispatched = dispatch_state::get_dispatch_state(db, issue)?.is_some();
-    if dispatched && remediate::active_remediation(db, issue)?.is_none_or(|fix| fix.ended) {
+    let fix_left = remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended);
+    if dispatched && !fix_left {
         return Ok(false);
     }
     let Some(pr) = gh::closed_ready_pr(gh, issue)? else {
         return Ok(false);
     };
     let branch = worktree::branch_name(issue);
-    if !gh::confirms_landing(gh, &issue.repo, pr, &branch, &green)?
+    let Some(landed) = gh::landed_head(gh, &issue.repo, pr, &branch)? else {
+        return Ok(false);
+    };
+    // Someone can land another commit. The label then stays, but no fix does.
+    let is_green = landed.eq_ignore_ascii_case(&green);
+    if (!is_green && !fix_left)
         || !matches!(
             gh::open_pr_for_branch(gh, &issue.repo, &branch)?,
             PrLookup::None
@@ -986,7 +993,7 @@ fn clear_if_landed(
     }
     // Before the label, so a failure here is tried again on the next pass.
     remediate::withdraw_for_ended_pr(db, issue, pr)?;
-    if dispatched {
+    if dispatched || !is_green {
         return Ok(false);
     }
     labels::apply_plan(
@@ -1127,7 +1134,7 @@ fn reconcile_held(
     if !advance_would_track(db, issue)? {
         return Ok(None);
     }
-    let Some(green) = lineage::get_issue_status(db, issue)?.and_then(|s| s.best_commit_sha) else {
+    let Some(green) = remediate::own_status(db, issue)?.and_then(|s| s.best_commit_sha) else {
         return Ok(None);
     };
     if dispatch_state::get_dispatch_state(db, issue)?
@@ -1398,7 +1405,7 @@ fn advance_issue_with(
         }
     }
 
-    let (pr_number, head_sha, gate_green) = match &step {
+    let (pr_number, head_sha, mut gate_green) = match &step {
         // `NeedsPr` is listed for exhaustiveness and is unreachable:
         // `open_pull_request` never returns it. Grouped with the genuine
         // terminals rather than given an `unreachable!`, because the cost of
@@ -1459,6 +1466,37 @@ fn advance_issue_with(
         }
     };
 
+    // The Lead can have recorded a green commit while this pass was busy with
+    // another issue. Judging the PR by the old one would block it.
+    let refreshed;
+    let candidate = if issue_lock.is_some() {
+        refreshed = Candidate {
+            green_commit_sha: remediate::own_status(db, &candidate.issue)?
+                .and_then(|status| status.best_commit_sha),
+            ..candidate.clone()
+        };
+        &refreshed
+    } else {
+        candidate
+    };
+    // Recording the last attempt at a fix ends that fix. So wait for it, or it
+    // would end one that this pass arms from a new review.
+    // An unreadable fix is dealt with below.
+    let fix = merge::read_evidence(
+        &candidate.issue,
+        pr_number,
+        remediate::active_remediation(db, &candidate.issue),
+    )?
+    .flatten();
+    if issue_lock.is_some()
+        && fix.is_some_and(|fix| !fix.ended && fix.is_for(pr_number, None))
+        && remediate::dispatch_unfinished(db, &candidate.issue)?
+    {
+        return Err(MemoryError::NotReady(format!(
+            "an attempt at the fix for PR #{pr_number} is not recorded yet. The Lead records it \
+             when it next runs the issue"
+        )));
+    }
     if let (Some(snapshot), PrLookup::Found(pr)) = (&snapshot, &lookup) {
         // Another controller reviewed a newer version while this one waited.
         // Reviewing the older one now would retire that paid review.
@@ -1477,6 +1515,28 @@ fn advance_issue_with(
             config.attempt_cap,
             Some(snapshot.key()),
         )?;
+        if let AdvanceStep::Review {
+            gate_green: now, ..
+        }
+        | AdvanceStep::Merge {
+            gate_green: now, ..
+        } = &step
+        {
+            gate_green = *now;
+        }
+        // Tell the human first. Another review would only start the count of
+        // a PR that keeps changing again.
+        if config.merge
+            && !config.dry_run
+            && matches!(step, AdvanceStep::Review { .. })
+            && super::coordinator::handoff_due(db, &candidate.issue, pr.number)?
+        {
+            step = AdvanceStep::Merge {
+                pr_number,
+                head_sha: head_sha.clone(),
+                gate_green,
+            };
+        }
     }
     // Re-read under the lock: a prior Claude dispatch may have released its
     // controller lock while a tool still holds the checkout/output pipe.
@@ -2051,16 +2111,26 @@ fn carry_forward(
                         db,
                         issue,
                         pr_number,
-                        head_sha,
+                        Some(head_sha),
                         config.attempt_cap,
                     )?;
-                    due && merge::read_evidence(
-                        issue,
-                        pr_number,
-                        super::evidence::reproduction_at_head(db, snapshot.key(), a.round),
-                    )?
-                    .flatten()
-                    .unwrap_or(false)
+                    // The Lead can also be partway through a fix for an
+                    // earlier commit, with a head that is not green yet.
+                    let unfinished = !due
+                        && !gate_green
+                        && remediate::attempted(db, issue)?
+                        && remediate::dispatchable(db, issue, pr_number, None, config.attempt_cap)?
+                        && remediate::get_remediation(db, issue)?
+                            .is_some_and(|fix| !fix.is_for(pr_number, Some(head_sha)));
+                    unfinished
+                        || due
+                            && merge::read_evidence(
+                                issue,
+                                pr_number,
+                                super::evidence::reproduction_at_head(db, snapshot.key(), a.round),
+                            )?
+                            .flatten()
+                            .unwrap_or(false)
                 }
                 _ => false,
             }
@@ -2130,6 +2200,11 @@ fn carry_forward(
             UnconfiguredMerge::GuardChain => merge::exercise_guard_chain(db, gh_runner, &request)?,
         },
     };
+
+    // The hold was commented and labeled, or this would have been an error.
+    if !request_dry_run && execution.outcome.hold().is_some() {
+        super::coordinator::handed_off(db, &candidate.issue, pr_number)?;
+    }
 
     // The PR can also close, merge or change between arming and the guard.
     let not_open = execution.outcome.landed()
@@ -2627,7 +2702,7 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
             let kept = format!(
                 "cleanup skipped: {} shares this issue's worktree path and has a dispatch \
                  there, so {path} is left in place",
-                claim.state.issue.canonical(),
+                remediate::owner_name(&claim.state.issue),
             );
             (None, Some(kept))
         }
@@ -4527,34 +4602,36 @@ mod tests {
     }
 
     #[test]
-    fn a_landing_ends_its_fix_even_while_a_dispatch_state_is_left() {
+    fn a_pr_waits_until_the_last_attempt_at_its_fix_is_recorded() {
         let db = approved_db();
-        let (repo, roots) = checkout_with_worktree();
-        let cfg = config(roots.path(), repo.path());
-        let issue = IssueRef::new(REPO, 403);
-        record_success(&db, &issue, Some(GREEN));
+        record_success(&db, &issue(), Some(GREEN));
         remediate::arm_remediation(
             &db,
             &remediate::ArmRequest {
-                issue: &issue,
-                pr_number: 405,
+                issue: &issue(),
+                pr_number: 322,
                 head_sha: GREEN,
-                findings: Some("too late"),
+                findings: Some("finding"),
                 attempt_cap: 5,
                 max_review_rounds: 3,
             },
         )
         .unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(run.path());
+        let artifacts = serde_json::to_string(&artifacts)
+            .unwrap()
+            .replace("owner-repo-42", &issue().slug());
         let state = crate::autopilot::DispatchState {
-            implementer: Default::default(),
+            implementer: crate::autopilot::implementer::Implementer::Codex,
             native_session_id: None,
-            invocation_artifacts: None,
-            issue: issue.clone(),
+            invocation_artifacts: Some(serde_json::from_str(&artifacts).unwrap()),
+            issue: issue(),
             worktree_path: "/nowhere".into(),
             ic_session_name: "ic".into(),
             dispatch_class: "logic".into(),
-            attempt_n: 1,
-            state: "paused-daily-budget".into(),
+            attempt_n: 9,
+            state: "dispatching".into(),
             started_at: "now".into(),
             session_uuid: String::new(),
             turn_n: 0,
@@ -4564,18 +4641,105 @@ mod tests {
             signing_held: false,
         };
         dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        cfg.merge = true;
+        cfg.remediate = true;
+        // The issue list and the PR lookup, and nothing after them.
         let mut gh = ScriptedGh::new(vec![
-            ok(CLOSED_READY),
-            ok(LANDED),
-            ok("[]"),
-            ok(CLOSED_READY),
+            ok(&issue_list_json(
+                283,
+                &["agent:ready", "risk:documentation"],
+            )),
+            ok(&pr_list_json(322, GREEN)),
         ]);
-        assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
-        assert_eq!(remediate::get_remediation(&db, &issue).unwrap(), None);
-        // The dispatch keeps its label, and nothing more is asked of GitHub.
-        assert_eq!(gh.seen.len(), 4);
-        assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
-        assert_eq!(gh.seen.len(), 4);
+        let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+        assert!(report.advanced.is_empty());
+        assert!(report.problems[0].detail.contains("not recorded yet"));
+        assert_eq!(gh.seen.len(), 2);
+    }
+
+    #[test]
+    fn a_landing_ends_its_fix_whatever_else_is_left() {
+        // A dispatch state is left, or someone landed a commit nobody gated.
+        for dispatched in [true, false] {
+            let db = approved_db();
+            let (repo, roots) = checkout_with_worktree();
+            let cfg = config(roots.path(), repo.path());
+            let issue = IssueRef::new(REPO, 403);
+            record_success(&db, &issue, Some(GREEN));
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue,
+                    pr_number: 405,
+                    head_sha: GREEN,
+                    findings: Some("too late"),
+                    attempt_cap: 5,
+                    max_review_rounds: 3,
+                },
+            )
+            .unwrap();
+            let state = crate::autopilot::DispatchState {
+                implementer: Default::default(),
+                native_session_id: None,
+                invocation_artifacts: None,
+                issue: issue.clone(),
+                worktree_path: "/nowhere".into(),
+                ic_session_name: "ic".into(),
+                dispatch_class: "logic".into(),
+                attempt_n: 1,
+                state: "paused-daily-budget".into(),
+                started_at: "now".into(),
+                session_uuid: String::new(),
+                turn_n: 0,
+                session_claimed: false,
+                session_model: None,
+                resume_refusals: 0,
+                signing_held: false,
+            };
+            if dispatched {
+                dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+            }
+            let landed = if dispatched {
+                LANDED.to_string()
+            } else {
+                LANDED.replace(GREEN, &"b".repeat(40))
+            };
+            let mut gh = ScriptedGh::new(vec![
+                ok(CLOSED_READY),
+                ok(&landed),
+                ok("[]"),
+                ok(CLOSED_READY),
+            ]);
+            assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+            assert_eq!(remediate::get_remediation(&db, &issue).unwrap(), None);
+            // The label stays, and nothing was written to GitHub.
+            assert_eq!(gh.seen.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_green_commit_of_a_colliding_repo_slug_is_not_this_issues() {
+        let db = approved_db();
+        let ours = IssueRef::new("foo/bar-baz", 1);
+        let theirs = IssueRef::new("foo-bar/baz", 1);
+        assert_eq!(ours.slug(), theirs.slug());
+        gate_config::propose_gate_config(&db, &ours.repo, vec!["true".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, &ours.repo).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(root.path(), root.path());
+        cfg.targets[0].repo = ours.repo.clone();
+        let backlogs = [queue::RepoBacklog {
+            repo: ours.repo.clone(),
+            issues: vec![listing(1, &["agent:ready"])],
+        }];
+        for (owner, planned) in [(&theirs, 0), (&ours, 1)] {
+            record_success(&db, owner, Some(GREEN));
+            let (candidates, _) = plan_advance(&db, &backlogs, &cfg).unwrap();
+            assert_eq!(candidates.len(), planned, "{}", owner.canonical());
+            assert_eq!(advance_would_track(&db, &ours).unwrap(), planned == 1);
+        }
     }
 
     #[test]
@@ -4602,11 +4766,19 @@ mod tests {
 
     #[test]
     fn closed_ready_compares_commit_ids_case_insensitively() {
-        let mut gh = ScriptedGh::new(vec![ok(LANDED)]);
-        let branch = worktree::branch_name(&IssueRef::new(REPO, 403));
-        assert!(
-            gh::confirms_landing(&mut gh, REPO, 405, &branch, &GREEN.to_ascii_uppercase()).unwrap()
-        );
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(&GREEN.to_ascii_uppercase()));
+        let mut gh = ScriptedGh::new(vec![
+            ok(CLOSED_READY),
+            ok(LANDED),
+            ok("[]"),
+            ok(CLOSED_READY),
+            ok(""),
+        ]);
+        assert!(clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
     }
 
     #[test]

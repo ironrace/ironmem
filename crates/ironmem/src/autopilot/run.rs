@@ -2611,7 +2611,7 @@ fn validate_dispatch_claim(
              for the second. Nothing was run. Use a separate database and worktree root for \
              each repository",
             issue.canonical(),
-            other.canonical()
+            remediate::owner_name(other)
         )));
     }
     if let Some(dispatch_state::Claim { state, .. }) = &claim {
@@ -4425,8 +4425,15 @@ pub fn run_issue(
             }
         }
         // An ended fix was only kept for the attempt that is recorded now.
-        if remediate::get_remediation(db, issue)?.is_some_and(|fix| fix.ended) {
-            remediate::clear_remediation(db, issue)?;
+        // The run is over and paid for, so a failure here must not hide it.
+        // `advance` deletes the record on a later pass.
+        let cleared = remediate::get_remediation(db, issue).and_then(|fix| {
+            fix.filter(|fix| fix.ended)
+                .map_or(Ok(false), |_| remediate::clear_remediation(db, issue))
+        });
+        if let Err(error) = cleared {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "could not delete a fix that ended");
         }
     } else if let Disposition::Park(state_label) = disposition {
         write_state(

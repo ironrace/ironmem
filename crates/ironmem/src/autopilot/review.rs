@@ -2900,6 +2900,10 @@ pub(super) fn later_round_context(
         }
         earlier_follow_ups.extend(review.follow_up.filter(|text| !text.trim().is_empty()));
     }
+    // An earlier version may have stored them with less scrubbing.
+    for text in earlier_findings.iter_mut().chain(&mut earlier_follow_ups) {
+        *text = super::scrub::scrub_joined(text, super::scrub::scrub_secrets).0;
+    }
     Ok(Ok(LaterRoundContext {
         last_judged_head,
         head_sha: head_sha.to_string(),

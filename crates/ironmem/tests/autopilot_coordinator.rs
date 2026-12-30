@@ -5316,7 +5316,8 @@ fn a_human_landing_leaves_the_pr_that_replaced_it_alone() {
 #[test]
 fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
     // A person pushed it, or the Lead tried the fix and is not done with it.
-    for tried in [false, true] {
+    // A timeout records no attempt, but leaves a dispatch state.
+    for (tried, timed_out) in [(false, false), (true, false), (true, true)] {
         let f = Fixture::new("README.md");
         f.reviewer("muse", "documentation", "needs_changes");
         f.full(true, &["--remediate"]);
@@ -5326,13 +5327,18 @@ fn a_passing_review_of_a_push_ends_the_fix_for_the_commit_before() {
         f.push("more.md", "main");
         // The Lead's own last success is still the commit before.
         let mut status = status.unwrap();
-        status.cumulative_attempt_n += u32::from(tried);
+        status.cumulative_attempt_n += u32::from(tried && !timed_out);
         lineage::upsert_issue_status(&f.database(), &status).unwrap();
+        if timed_out {
+            leave_dispatch_state(&f, None);
+        }
         let mut args = f.check().to_vec();
-        args.push("--remediate");
+        args.extend(["--remediate", "--merge"]);
         let step = f.full(true, &args);
         assert_eq!(step["review"]["outcome"]["verdict"], "pass", "{step}");
         assert_eq!(armed(&f), tried, "{step}");
+        // The Lead needs the issue to stay ready to go on with it.
+        assert_eq!(f.bin.join("blocked").exists(), !tried, "{step}");
     }
 }
 
@@ -5415,5 +5421,141 @@ fn a_review_repeated_for_a_policy_upgrade_is_not_another_fix_round() {
     let step = f.full(true, &args);
     assert_eq!(f.latest().round, 2, "{step}");
     assert!(armed(&f), "{step}");
+    assert!(!f.bin.join("blocked").exists(), "{step}");
+}
+
+#[test]
+fn an_objection_stored_with_a_split_secret_is_scrubbed_before_it_is_quoted() {
+    let f = Fixture::new("README.md");
+    f.reviewer("muse", "logic", "needs_changes");
+    let low = ["--daily-budget-usd", "0.01", "--max-review-budget-usd", "1"];
+    f.run(false, &low);
+    assert_eq!(f.latest().state, assessment::State::DeferredBudget);
+    under_the_earlier_policy(&f);
+    // That version kept a credential that a hidden character split.
+    let split = ["Bea", "rer abcdefgh1234"].join("\u{200b}");
+    sql(
+        &f,
+        &format!(
+            "UPDATE drawers SET content = replace(content, 'muse independent', 'see {split}');"
+        ),
+    );
+    for name in ["muse", "claude"] {
+        f.reviewer(name, "documentation", "pass");
+    }
+    f.run(false, &[]);
+    let prompt = fs::read_to_string(f.bin.join("claude.prompt")).unwrap();
+    assert!(prompt.contains("Recheck objections"), "{prompt}");
+    assert!(!prompt.contains("abcdefgh1234"));
+}
+
+#[test]
+fn a_failed_handoff_of_a_pr_that_keeps_changing_is_tried_again() {
+    let f = Fixture::new("README.md");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let failing = gh.replace(
+        r#"touch "$FIX/blocked";;"#,
+        r#"if [ -e "$FIX/fail-block" ]; then rm "$FIX/fail-block"; echo 'label failed' >&2; exit 1; fi; touch "$FIX/blocked";;"#,
+    );
+    assert_ne!(gh, failing);
+    executable(&f.bin.join("gh"), &failing);
+    fs::write(f.bin.join("fail-block"), "").unwrap();
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    for _ in 1..=3 {
+        snapshot_with_new_base(&f);
+        executable(&f.bin.join("muse"), &muse);
+        move_base_during_review(&f);
+        advance_with_problems(&f, &["--merge"]);
+    }
+    assert!(
+        !f.bin.join("fail-block").exists(),
+        "the third one is a hold"
+    );
+    assert!(!f.bin.join("blocked").exists());
+    let paid = f.log();
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(f.log(), paid, "no review is paid for before a human knows");
+    assert!(f.bin.join("blocked").exists(), "{step}");
+    // Once a human requeues it, it gets a new review.
+    fs::remove_file(f.bin.join("blocked")).unwrap();
+    executable(&f.bin.join("muse"), &muse);
+    f.full(true, &["--merge"]);
+    assert_ne!(f.log(), paid);
+}
+
+#[test]
+fn a_hold_between_two_base_repeats_does_not_make_them_two_rounds() {
+    let f = Fixture::new("README.md");
+    let args = ["--remediate", "--max-review-rounds", "2"];
+    f.reviewer("muse", "documentation", "needs_changes");
+    f.full(true, &args);
+    assert!(armed(&f));
+    snapshot_with_new_base(&f);
+    pass_with_unverified_finding(&f, "documentation", &[]);
+    f.full(true, &args);
+    assert_eq!(f.latest().state, assessment::State::Held);
+    snapshot_with_new_base(&f);
+    f.reviewer("muse", "documentation", "needs_changes");
+    let step = f.full(true, &args);
+    assert_eq!(f.latest().round, 3, "{step}");
+    assert!(armed(&f), "{step}");
+    assert!(!f.bin.join("blocked").exists(), "{step}");
+}
+
+/// A dispatch of the issue that stopped at attempt 1, with the invocation it
+/// still has to record, if any.
+fn leave_dispatch_state(f: &Fixture, invocation: Option<ironmem::autopilot::InvocationArtifacts>) {
+    use ironmem::autopilot::implementer::Implementer;
+    ironmem::autopilot::dispatch_state::upsert_dispatch_state(
+        &f.database(),
+        &ironmem::autopilot::DispatchState {
+            implementer: Implementer::Codex,
+            native_session_id: None,
+            invocation_artifacts: invocation,
+            issue: IssueRef::new(REPO, 17),
+            worktree_path: "/nowhere".into(),
+            ic_session_name: "ic".into(),
+            dispatch_class: "documentation".into(),
+            attempt_n: 1,
+            state: "paused-infrastructure-failure".into(),
+            started_at: "2026-12-30T00:00:00Z".into(),
+            session_uuid: String::new(),
+            turn_n: 1,
+            session_claimed: false,
+            session_model: None,
+            resume_refusals: 0,
+            signing_held: false,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_commit_that_went_green_while_the_pass_waited_is_judged_green() {
+    let f = Fixture::new("README.md");
+    let issue = IssueRef::new(REPO, 17);
+    let path = worktree::worktree_path(&f.trees, &issue);
+    let before = worktree::resolve_commit(&path, "HEAD~1").unwrap();
+    let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+    f.run(false, &[]);
+    let mut status = lineage::get_issue_status(&f.database(), &issue)
+        .unwrap()
+        .unwrap();
+    status.best_commit_sha = Some(before.clone());
+    lineage::upsert_issue_status(&f.database(), &status).unwrap();
+    // The Lead records the head as green after this pass chose its issues.
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let raced = gh.replace(
+        r#""api graphql") cat "$FIX/snapshot";;"#,
+        &format!(
+            r#""api graphql") cat "$FIX/snapshot"
+    PATH=/usr/bin:/bin sqlite3 '{}' "UPDATE drawers SET content = replace(content, '{before}', '{head}') WHERE content LIKE '%best_commit_sha%';";;"#,
+            f.db.display()
+        ),
+    );
+    assert_ne!(gh, raced);
+    executable(&f.bin.join("gh"), &raced);
+    let step = f.full(true, &["--merge"]);
+    assert_eq!(step["step"]["gate_green"], true, "{step}");
     assert!(!f.bin.join("blocked").exists(), "{step}");
 }
