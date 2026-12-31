@@ -2541,7 +2541,7 @@ pub fn merges_for_issue(
         };
         let body: MergeBody = serde_json::from_str(&drawer.content)?;
         records.push(RecordedMergeSummary {
-            evidence: body.evidence,
+            evidence: body.evidence.map(Report::scrubbed),
             drawer_id: object_entity.name.clone(),
             issue: body.issue,
             pr_number: body.pr_number,

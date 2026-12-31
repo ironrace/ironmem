@@ -714,6 +714,14 @@ fn verify(
             missing.push("verification deadline exhausted".into());
             break;
         };
+        // The gate can lose its approval while the reviewers run. A skipped
+        // check would settle the round, and its votes would be lost.
+        if !gate_config::is_gate_config_approved(db, repo)? {
+            return Err(MemoryError::NotReady(format!(
+                "the gate of {repo} is not approved, so {} did not run. The votes are saved",
+                check.name
+            )));
+        }
         let bin = settings.toolchain_bin.as_deref().unwrap_or(Path::new(""));
         let expected = carried.iter().find(|artifact| artifact.check == check);
         let marker = format!("{CHECK_INTERRUPTED} {}", check.name);

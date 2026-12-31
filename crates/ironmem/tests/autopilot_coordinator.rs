@@ -4424,6 +4424,53 @@ fn a_finding_stored_with_a_credential_is_scrubbed_before_it_is_reported() {
 }
 
 #[test]
+fn an_old_hold_with_a_credential_is_scrubbed_when_the_pr_lands() {
+    let f = Fixture::new("billing.rs");
+    let mut args = f.check().to_vec();
+    args.push("--merge");
+    let held = f.full(true, &args);
+    assert_eq!(held["merge"]["hold"], "deep_human_required", "{held}");
+    // An earlier version did not know a quoted key.
+    let stored = ["{\\\"pass", "word\\\":\\\"abcdefgh\\\"}"].concat();
+    sql(
+        &f,
+        &format!("UPDATE drawers SET content = replace(content, 'muse independent', '{stored}');"),
+    );
+    let before = drawers_with(&f, "abcdefgh");
+    assert_ne!(before, 0);
+    let path = f.bin.join("view");
+    let merged = fs::read_to_string(&path).unwrap().replace("OPEN", "MERGED");
+    fs::write(&path, merged).unwrap();
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    let landed = f.full(true, &args);
+    assert_eq!(landed["merge"]["outcome"], "already_merged");
+    // Case names only, because a failure must not print the credential.
+    assert!(!landed.to_string().contains("abcdefgh"), "report");
+    assert_eq!(drawers_with(&f, "abcdefgh"), before, "new record");
+}
+
+#[test]
+fn no_pr_is_opened_for_an_issue_taken_back_during_the_pass() {
+    let f = Fixture::new("README.md");
+    fs::write(f.bin.join("pr"), "[]").unwrap();
+    fs::write(f.bin.join("view"), "").unwrap();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let raced = gh.replace(
+        r#"*) cat "$FIX/pr";; esac;;"#,
+        r#"*) cat "$FIX/pr"; touch "$FIX/blocked";; esac;;"#,
+    );
+    assert_ne!(gh, raced);
+    executable(&f.bin.join("gh"), &raced);
+    let result = advance_with_problems(&f, &[]);
+    assert!(
+        result["problems"].to_string().contains("no longer queued"),
+        "{result}"
+    );
+    let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    assert!(!calls.contains("pr create"), "{calls}");
+}
+
+#[test]
 fn a_check_name_that_mentions_a_token_does_not_break_the_hold() {
     let f = Fixture::new("README.md");
     pass_with_unverified_finding(&f, "documentation", &["auth::refresh_token::expires"]);
@@ -5777,20 +5824,109 @@ fn an_issue_taken_back_during_the_pass_is_left_alone() {
 }
 
 #[test]
+fn a_pr_that_a_person_merges_during_the_pass_is_recorded() {
+    // After the pass listed it, or while its review ran. The merge closes the
+    // issue too.
+    for during_review in [false, true] {
+        let f = Fixture::new("README.md");
+        let merge = r#"for f in snapshot view; do sed 's/"state":"OPEN"/"state":"MERGED"/' "$D/$f" > "$D/$f.new"; mv "$D/$f.new" "$D/$f"; done; touch "$D/closed_late""#;
+        if during_review {
+            let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+            let merge = merge.replace("$D", "$dir");
+            executable(&f.bin.join("muse"), &format!("{muse}{merge}\n"));
+        } else {
+            let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+            let merge = merge.replace("$D", "$FIX");
+            let raced = gh.replace(
+                r#""api graphql") cat "$FIX/snapshot";;"#,
+                &format!(r#""api graphql") cat "$FIX/snapshot"; {merge};;"#),
+            );
+            assert_ne!(gh, raced);
+            executable(&f.bin.join("gh"), &raced);
+        }
+        let out = f.command(true, &["--merge", "--json"]).output().unwrap();
+        assert!(out.status.success());
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["problems"], json!([]), "{result}");
+        assert_eq!(
+            result["advanced"][0]["merge"]["outcome"], "already_merged",
+            "{during_review}: {result}"
+        );
+        assert_eq!(f.log().is_empty(), !during_review);
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert!(!calls.contains("pr merge"), "{calls}");
+    }
+}
+
+/// Shell that blocks or closes the issue, or revokes the gate's approval.
+fn withdraw(f: &Fixture, cause: &str) -> String {
+    if cause != "gate" {
+        return format!("touch '{}'", f.bin.join(cause).display());
+    }
+    format!(
+        "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.state', 'pending', '\\$.approved_at', NULL) WHERE json_extract(content, '\\$.state') = 'approved';\"",
+        f.db.display()
+    )
+}
+
+#[test]
+fn an_issue_or_gate_withdrawn_just_before_the_merge_stops_it() {
+    for cause in ["blocked", "closed_late", "gate"] {
+        let f = Fixture::new("README.md");
+        let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+        // The last thing that is read before the merge is confirmed.
+        let raced = gh.replace(
+            r#"/protection) echo '{}';;"#,
+            &format!("/protection) echo '{{}}'; {};;", withdraw(&f, cause)),
+        );
+        assert_ne!(gh, raced);
+        executable(&f.bin.join("gh"), &raced);
+        let result = advance_with_problems(&f, &["--merge"]);
+        let problems = result["problems"].to_string();
+        assert!(problems.contains("no longer"), "{cause}: {result}");
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert!(calls.contains("/protection"), "{cause}: {calls}");
+        for write in ["pr merge", "issue edit", "issue comment"] {
+            assert!(!calls.contains(write), "{cause}: {calls}");
+        }
+    }
+}
+
+#[test]
+fn a_gate_revoked_during_a_review_does_not_cost_the_review() {
+    let f = Fixture::new("README.md");
+    let args = f.check();
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    let revoke = withdraw(&f, "gate");
+    executable(&f.bin.join("muse"), &format!("{muse}{revoke}\n"));
+    let result = advance_with_problems(&f, &args);
+    assert!(
+        result["problems"].to_string().contains("is not approved"),
+        "{result}"
+    );
+    f.check();
+    let review = f.run(true, &args);
+    assert_eq!(
+        review["evidence"]["checks"][0]["outcome"], "not_reproduced",
+        "{review}"
+    );
+    assert_eq!(review["decision"]["decision"], "eligible_for_merge");
+    assert_eq!(f.log(), "muse\n");
+}
+
+#[test]
 fn a_review_acts_on_nothing_once_its_issue_or_gate_is_withdrawn() {
     for verdict in ["pass", "needs_changes"] {
         for cause in ["blocked", "closed_late", "gate"] {
             let f = Fixture::new("README.md");
             f.reviewer("muse", "documentation", verdict);
             let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
-            let withdraw = if cause == "gate" {
-                format!(
-                    "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.state', 'pending', '\\$.approved_at', NULL) WHERE json_extract(content, '\\$.state') = 'approved';\"",
-                    f.db.display()
-                )
-            } else {
-                format!("touch \"$dir/{cause}\"")
-            };
+            let withdraw = withdraw(&f, cause);
+            // With a finding that is posted on the PR.
+            let typo = json!([{"category":"other","location":"README.md:1","expected":"b","observed":"a typo","reproduction_steps":["d"],"proposed_checks":[]}]);
+            let typo = typo.to_string().replace('"', "\\\"");
+            let muse = muse.replace(r#"\"findings\":[]"#, &format!(r#"\"findings\":{typo}"#));
+            assert!(muse.contains("a typo"), "{muse}");
             executable(&f.bin.join("muse"), &format!("{muse}{withdraw}\n"));
             let result = advance_with_problems(&f, &["--merge", "--remediate"]);
             let problems = result["problems"].to_string();
@@ -5798,7 +5934,7 @@ fn a_review_acts_on_nothing_once_its_issue_or_gate_is_withdrawn() {
             assert_eq!(f.log(), "muse\n");
             assert!(!armed(&f), "{cause}: {result}");
             let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
-            for write in ["pr merge", "issue edit", "issue comment"] {
+            for write in ["pr merge", "pr comment", "issue edit", "issue comment"] {
                 assert!(!calls.contains(write), "{cause}: {calls}");
             }
         }

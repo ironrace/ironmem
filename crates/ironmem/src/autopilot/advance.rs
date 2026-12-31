@@ -1480,7 +1480,7 @@ fn advance_issue_with(
     // A person or another pass can have taken the issue out of the queue since
     // this pass listed it. Reviewing or merging its PR now would undo that.
     if issue_lock.is_some() && snapshot.is_some() {
-        merge::still_queued(db, gh_runner, &candidate.issue)?;
+        still_queued_or_merged(db, gh_runner, &candidate.issue, pr_number)?;
     }
     // The Lead can have recorded a green commit while this pass was busy with
     // another issue. Judging the PR by the old one would block it.
@@ -1627,6 +1627,26 @@ fn advance_issue_with(
         }
         Err(error) => Err(error),
     }
+}
+
+/// [`merge::still_queued`], but go on if the PR has merged. That closes its
+/// issue, and only the merge guard records the landing and cleans up.
+fn still_queued_or_merged(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    let Err(error) = merge::still_queued(db, gh, issue) else {
+        return Ok(());
+    };
+    if gh::pr_snapshot(gh, &issue.repo, pr_number)?
+        .state
+        .eq_ignore_ascii_case("merged")
+    {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// Whether `pr` is still the only open one on this issue's branch. The listing
@@ -1875,8 +1895,22 @@ fn carry_forward(
                 .assessment
                 .as_ref()
                 .is_some_and(|a| !a.reviews.is_empty());
+        // A review can take long enough for a person to take the issue back.
+        // Then post nothing, arm no fix and write no hold. A PR that merged is
+        // still recorded.
+        let queued = if !config.dry_run
+            && snapshot.is_some()
+            && (done.dispatched() || done.checked)
+            && done.retry.is_none()
+        {
+            still_queued_or_merged(db, gh_runner, &candidate.issue, pr_number)
+        } else {
+            Ok(())
+        };
         let mut receipt = Ok(());
-        if (done.dispatched() && done.outcome.judged()) || projected_votes {
+        if queued.is_err() {
+            // The next pass that finds this PR posts the follow-up.
+        } else if (done.dispatched() && done.outcome.judged()) || projected_votes {
             (done.follow_up_comment, receipt) = post_follow_up(
                 db,
                 gh_runner,
@@ -1890,6 +1924,7 @@ fn carry_forward(
         }
         // Keep the review even if recording its follow-up failed.
         advanced.review = Some(done);
+        queued?;
         receipt?;
     }
 
@@ -1963,17 +1998,6 @@ fn carry_forward(
             .is_some_and(|retry| retry.reason != review::RetryReason::PrNotOpen)
     }) {
         return Ok(());
-    }
-    // A review can take long enough for a person to take the issue back. Then
-    // arm no fix and write no hold. A PR that ended is still recorded.
-    if !config.dry_run
-        && snapshot.is_some()
-        && advanced
-            .review
-            .as_ref()
-            .is_some_and(|r| (r.dispatched() || r.checked) && r.retry.is_none())
-    {
-        merge::still_queued(db, gh_runner, &candidate.issue)?;
     }
     if obsolete_fix {
         // One armed for an earlier head too, if this review passed what a push
@@ -2591,6 +2615,8 @@ fn open_pull_request(
     if config.dry_run {
         return Ok(AdvanceStep::WouldOpenPr { base_branch: base });
     }
+    // A person can have taken the issue back since this pass listed it.
+    merge::still_queued(db, gh_runner, &candidate.issue)?;
 
     match gh::create_pr(
         gh_runner,
@@ -3449,6 +3475,9 @@ mod tests {
 
     // ── the pull request nothing used to open ───────────────────────────
 
+    /// `gh issue view --json labels,state`, read just before a PR is opened.
+    const STILL_READY: &str = r#"{"state":"OPEN","labels":[{"name":"agent:ready"}]}"#;
+
     /// `gh repo view --json defaultBranchRef`.
     fn default_branch_json(name: &str) -> String {
         format!(r#"{{"defaultBranchRef":{{"name":"{name}"}}}}"#)
@@ -3484,6 +3513,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341\n"),
             ],
         );
@@ -3540,6 +3570,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341"),
             ],
         );
@@ -3573,6 +3604,7 @@ mod tests {
             ok("[]"),
             ok("[]"),
             ok(&default_branch_json("main")),
+            ok(STILL_READY),
             ok("https://github.com/ironrace/ironmem/pull/341"),
         ]);
         let report = advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &config).unwrap();
@@ -3638,6 +3670,7 @@ mod tests {
             &db,
             vec![
                 ok("[]"),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341\n"),
             ],
         );
@@ -3954,6 +3987,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ran_and_failed("GraphQL: No commits between main and autopilot/x"),
             ],
         );
@@ -3982,6 +4016,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ran_and_failed(
                     "a pull request for branch \"autopilot/x\" already exists: https://x/pull/9",
                 ),
@@ -4019,6 +4054,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("trunk")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341"),
             ],
         );

@@ -96,6 +96,29 @@ fn hosted(a: &Assessment) -> Option<assessment::HostedReview> {
 }
 
 impl Report {
+    /// One read back from a merge record. An earlier version may have stored
+    /// it with less scrubbing.
+    pub(super) fn scrubbed(mut self) -> Self {
+        if let Some(hosted) = &mut self.hosted {
+            hosted.reason = clean(&hosted.reason);
+        }
+        for reviewer in &mut self.reviewers {
+            reviewer.reason = clean(&reviewer.reason);
+            reviewer
+                .findings
+                .iter_mut()
+                .for_each(assessment::scrub_finding);
+        }
+        for check in &mut self.checks {
+            check.reason = clean(&check.reason);
+            check
+                .replayed_findings
+                .iter_mut()
+                .for_each(assessment::scrub_finding);
+        }
+        self
+    }
+
     /// What is known without reading the round's evidence, for a review that
     /// was paid for and whose evidence cannot be read back.
     pub(super) fn without_evidence(a: &Assessment) -> Self {

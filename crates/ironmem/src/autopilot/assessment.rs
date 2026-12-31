@@ -254,18 +254,21 @@ pub(super) fn scrub_result(raw: &ReviewerResult) -> ReviewerResult {
         reason.text.push_str(marker);
     }
     result.judgment.reason = reason.text;
-    for finding in &mut result.judgment.findings {
-        finding.location = clean(&finding.location);
-        finding.expected = clean(&finding.expected);
-        finding.observed = clean(&finding.observed);
-        finding.reproduction_steps = finding
-            .reproduction_steps
-            .iter()
-            .map(|s| clean(s))
-            .collect();
-        finding.proposed_checks = finding.proposed_checks.iter().map(|s| clean(s)).collect();
-    }
+    result.judgment.findings.iter_mut().for_each(scrub_finding);
     result
+}
+
+pub(super) fn scrub_finding(finding: &mut super::review::structured::Finding) {
+    finding.location = clean(&finding.location);
+    finding.expected = clean(&finding.expected);
+    finding.observed = clean(&finding.observed);
+    for text in finding
+        .reproduction_steps
+        .iter_mut()
+        .chain(&mut finding.proposed_checks)
+    {
+        *text = clean(text);
+    }
 }
 
 fn invalid(message: &str) -> MemoryError {
