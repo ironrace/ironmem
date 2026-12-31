@@ -271,7 +271,8 @@ impl GhCli {
         };
         Ok(GhOutput {
             stdout: read(stdout)?,
-            stderr: read(stderr)?,
+            // It ends up in reports and logs. `gh` can print a request there.
+            stderr: super::scrub::scrub_credentials_and_bound(&read(stderr)?, usize::MAX).text,
             success: status.success(),
             code: status.code(),
         })

@@ -568,8 +568,14 @@ fn dispatch(
     // cannot be read. The caller reads it again and reports which.
     let proceed = || match snapshot.live(gh, issue) {
         Ok(live) => {
-            live == Live::Unchanged
-                && (!from_queue || super::merge::still_ready(db, gh, issue).is_ok())
+            let ready = match from_queue && live == Live::Unchanged {
+                true => super::merge::still_ready(db, gh, issue),
+                false => Ok(()),
+            };
+            if let Err(error) = &ready {
+                tracing::warn!(pr = key.pr, %error, "not starting the next reviewer");
+            }
+            live == Live::Unchanged && ready.is_ok()
         }
         Err(error) => {
             tracing::warn!(pr = key.pr, %error, "cannot recheck the PR before the next reviewer");
@@ -727,7 +733,7 @@ fn verify(
         });
         if !approved {
             return Err(MemoryError::NotReady(format!(
-                "the gate of {repo} is not approved or changed, so {} did not run. The votes are saved",
+                "the gate of {repo} was replaced or is no longer approved, so {} did not run. The votes are saved",
                 check.name
             )));
         }

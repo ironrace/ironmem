@@ -1480,7 +1480,12 @@ fn advance_issue_with(
     // A person or another pass can have taken the issue out of the queue since
     // this pass listed it. Reviewing or merging its PR now would undo that.
     if issue_lock.is_some() && snapshot.is_some() {
-        still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number)?;
+        if let Err(error) = still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number) {
+            // An armed fix of a PR that this one replaced would be paid for
+            // meanwhile, and `regate` refuses while it is there.
+            withdraw_fix_for_replaced_pr(db, gh_runner, candidate, &lookup, pr_number)?;
+            return Err(error);
+        }
     }
     // The Lead can have recorded a green commit while this pass was busy with
     // another issue. Judging the PR by the old one would block it.
@@ -1512,19 +1517,7 @@ fn advance_issue_with(
     if issue_lock.is_some() && remediate::attempt_unrecorded(db, &candidate.issue)? {
         // Or neither the Lead nor `autopilot run` could record the attempt.
         remediate::drop_unreadable(db, &candidate.issue)?;
-        let fix = merge::read_evidence(
-            &candidate.issue,
-            pr_number,
-            remediate::active_remediation(db, &candidate.issue),
-        )?
-        .flatten()
-        .filter(|fix| fix.pr_number != pr_number);
-        // Or the Lead would go on to pay for a fix of the closed PR.
-        if let (Some(fix), PrLookup::Found(_)) = (fix, &lookup) {
-            if still_the_open_pr(gh_runner, candidate, pr_number)? {
-                remediate::withdraw_remediation(db, &candidate.issue, fix.pr_number, None)?;
-            }
-        }
+        withdraw_fix_for_replaced_pr(db, gh_runner, candidate, &lookup, pr_number)?;
         return Err(MemoryError::NotReady(format!(
             "the last attempt at {} is not recorded yet. The Lead records it when it next runs \
              the issue. If the Lead does not run it, `ironmem autopilot run` does. If that \
@@ -1627,6 +1620,31 @@ fn advance_issue_with(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Withdraw a fix armed for another PR if `pr_number` is now the open PR of the
+/// branch. The other one is closed, and the Lead would go on to pay for it.
+fn withdraw_fix_for_replaced_pr(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    candidate: &Candidate,
+    lookup: &PrLookup,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    let fix = merge::read_evidence(
+        &candidate.issue,
+        pr_number,
+        remediate::active_remediation(db, &candidate.issue),
+    )?
+    .flatten()
+    .filter(|fix| fix.pr_number != pr_number);
+    // Or the Lead would go on to pay for a fix of the closed PR.
+    if let (Some(fix), PrLookup::Found(_)) = (fix, lookup) {
+        if still_the_open_pr(gh_runner, candidate, pr_number)? {
+            remediate::withdraw_remediation(db, &candidate.issue, fix.pr_number, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`merge::still_ready`], but go on if the PR has merged. That closes its

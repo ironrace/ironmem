@@ -85,7 +85,7 @@ esac
         let issue = IssueRef::new(REPO, 17);
         let path = worktree::worktree_path(&self.trees, &issue);
         let head = worktree::resolve_commit(&path, "HEAD").unwrap();
-        let pr = json!({"number":42,"state":"OPEN","isDraft":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","baseRefName":base,"headRefName":worktree::branch_name(&issue),"headRefOid":head,"reviewDecision":"APPROVED","url":"u","baseRef":{"target":{"oid":self.base}}});
+        let pr = json!({"number":42,"state":"OPEN","isDraft":false,"isCrossRepository":false,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","baseRefName":base,"headRefName":worktree::branch_name(&issue),"headRefOid":head,"reviewDecision":"APPROVED","url":"u","baseRef":{"target":{"oid":self.base}}});
         fs::write(self.bin.join("snapshot"), json!({"data":{"repository":{"pullRequest":pr,"issue":{"title":"edit","body":"text"}}}}).to_string()).unwrap();
         fs::write(self.bin.join("pr"), json!([pr]).to_string()).unwrap();
         fs::write(self.bin.join("view"), pr.to_string()).unwrap();
@@ -5858,8 +5858,25 @@ fn a_pr_that_a_person_merges_during_the_pass_is_recorded() {
     }
 }
 
-/// Shell that blocks or closes the issue, or revokes the gate's approval.
+/// Record that the green commit passed the gate `command`.
+fn name_gate(f: &Fixture, command: &str) {
+    let gate = ironmem::autopilot::gate_config::commands_sha256(&[command.to_string()]);
+    sql(
+        f,
+        &format!("UPDATE drawers SET content = json_set(content, '$.best_gate', '{gate}') WHERE json_extract(content, '$.best_verdict') IS NOT NULL;"),
+    );
+}
+
+/// Shell that blocks or closes the issue, or replaces the gate or revokes its
+/// approval.
 fn withdraw(f: &Fixture, cause: &str) -> String {
+    if cause == "replaced" {
+        name_gate(f, "cargo test");
+        return format!(
+            "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.gate_commands[0]', 'cargo test --workspace') WHERE json_extract(content, '\\$.gate_commands') IS NOT NULL;\"",
+            f.db.display()
+        );
+    }
     if cause != "gate" {
         return format!("touch '{}'", f.bin.join(cause).display());
     }
@@ -5871,8 +5888,9 @@ fn withdraw(f: &Fixture, cause: &str) -> String {
 
 #[test]
 fn an_issue_or_gate_withdrawn_just_before_the_merge_stops_it() {
-    for cause in ["blocked", "closed_late", "gate"] {
+    for cause in ["blocked", "closed_late", "gate", "replaced"] {
         let f = Fixture::new("README.md");
+        f.check();
         let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
         // The last thing that is read before the merge is confirmed.
         let raced = gh.replace(
@@ -5883,7 +5901,12 @@ fn an_issue_or_gate_withdrawn_just_before_the_merge_stops_it() {
         executable(&f.bin.join("gh"), &raced);
         let result = advance_with_problems(&f, &["--merge"]);
         let problems = result["problems"].to_string();
-        assert!(problems.contains("no longer"), "{cause}: {result}");
+        let why = if cause == "replaced" {
+            "regate"
+        } else {
+            "no longer"
+        };
+        assert!(problems.contains(why), "{cause}: {result}");
         let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
         assert!(calls.contains("/protection"), "{cause}: {calls}");
         for write in ["pr merge", "issue edit", "issue comment"] {
@@ -5894,14 +5917,20 @@ fn an_issue_or_gate_withdrawn_just_before_the_merge_stops_it() {
 
 #[test]
 fn no_second_reviewer_is_paid_once_the_issue_is_withdrawn() {
-    for cause in ["blocked", "closed_late", "gate"] {
+    for cause in ["blocked", "closed_late", "gate", "replaced"] {
         let f = Fixture::new("billing.rs");
+        f.check();
         let claude = fs::read_to_string(f.bin.join("claude")).unwrap();
         let withdraw = withdraw(&f, cause);
         executable(&f.bin.join("claude"), &format!("{claude}{withdraw}\n"));
         let result = advance_with_problems(&f, &["--merge"]);
         let problems = result["problems"].to_string();
-        assert!(problems.contains("no longer"), "{cause}: {result}");
+        let why = if cause == "replaced" {
+            "regate"
+        } else {
+            "no longer"
+        };
+        assert!(problems.contains(why), "{cause}: {result}");
         assert_eq!(f.log(), "claude\n", "{cause}");
         // The vote is still there when the issue comes back.
         executable(&f.bin.join("claude"), &claude);
@@ -5951,24 +5980,14 @@ fn a_hold_with_a_multiline_reason_is_recorded_once() {
 
 #[test]
 fn a_pr_that_passed_a_replaced_gate_waits_for_the_new_one() {
-    use ironmem::autopilot::gate_config::{self, commands_sha256};
-    let name_gate = |f: &Fixture, command: &str| {
-        let gate = commands_sha256(&[command.to_string()]);
-        sql(
-            f,
-            &format!("UPDATE drawers SET content = json_set(content, '$.best_gate', '{gate}') WHERE json_extract(content, '$.best_verdict') IS NOT NULL;"),
-        );
-    };
+    use ironmem::autopilot::gate_config;
     for during_review in [false, true] {
         let f = Fixture::new("README.md");
         f.check();
         name_gate(&f, "cargo test");
         let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
         if during_review {
-            let replace = format!(
-                "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.gate_commands[0]', 'cargo test --workspace') WHERE json_extract(content, '\\$.gate_commands') IS NOT NULL;\"",
-                f.db.display()
-            );
+            let replace = withdraw(&f, "replaced");
             executable(&f.bin.join("muse"), &format!("{muse}{replace}\n"));
         } else {
             gate_config::propose_gate_config(
@@ -5988,14 +6007,52 @@ fn a_pr_that_passed_a_replaced_gate_waits_for_the_new_one() {
         for write in ["pr merge", "issue edit", "issue comment"] {
             assert!(!calls.contains(write), "{calls}");
         }
-        // As `regate` records it. The saved review is used.
+        // The saved review is used once the new gate has passed.
         executable(&f.bin.join("muse"), &muse);
-        name_gate(&f, "cargo test --workspace");
+        executable(
+            &f.bin.join("cargo"),
+            "#!/bin/sh\n[ \"$*\" = 'test --workspace' ]\n",
+        );
+        let out = ironmem()
+            .args(["autopilot", "regate", REPO, "17", "--path"])
+            .arg(&f.repo)
+            .arg("--worktree-root")
+            .arg(&f.trees)
+            .arg("--db")
+            .arg(&f.db)
+            .env("PATH", isolated_path(&f.bin))
+            .env("FIX", &f.bin)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         f.full(true, &["--merge"]);
         let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
         assert!(calls.contains("pr merge"), "{calls}");
         assert_eq!(f.log(), "muse\n");
     }
+}
+
+#[test]
+fn a_replaced_gate_does_not_keep_the_fix_of_a_replaced_pr() {
+    let f = Fixture::new("README.md");
+    f.check();
+    arm_for(&f, 41);
+    let replace = withdraw(&f, "replaced");
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &replace])
+        .status()
+        .unwrap();
+    assert!(out.success());
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"].to_string().contains("regate"),
+        "{result}"
+    );
+    assert!(!armed(&f));
 }
 
 #[test]
@@ -6007,7 +6064,7 @@ fn a_gate_revoked_during_a_review_does_not_cost_the_review() {
     executable(&f.bin.join("muse"), &format!("{muse}{revoke}\n"));
     let result = advance_with_problems(&f, &args);
     assert!(
-        result["problems"].to_string().contains("is not approved"),
+        result["problems"].to_string().contains("votes are saved"),
         "{result}"
     );
     f.check();
@@ -6049,21 +6106,35 @@ fn a_review_acts_on_nothing_once_its_issue_or_gate_is_withdrawn() {
 
 #[test]
 fn a_failed_landing_comment_does_not_leave_a_fix_armed() {
-    let f = Fixture::new("README.md");
-    arm_for(&f, 42);
-    let view = fs::read_to_string(f.bin.join("view")).unwrap();
-    fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
-    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
-    let failing = gh.replace(
-        r#"  "issue edit")"#,
-        "  \"issue comment\") exit 1;;\n  \"issue edit\")",
-    );
-    assert_ne!(gh, failing);
-    executable(&f.bin.join("gh"), &failing);
-    assert_eq!(drawers_with(&f, "already_merged"), 0);
-    assert!(!f.merge_output(&[]).status.success());
-    assert!(!armed(&f));
-    assert_ne!(drawers_with(&f, "already_merged"), 0);
+    let refuse = [
+        "echo 'refused Authorization: Bea",
+        "rer abcdefgh12345678' >&2",
+    ]
+    .concat();
+    for edit in ["", "exit 1;"] {
+        let f = Fixture::new("README.md");
+        arm_for(&f, 42);
+        let view = fs::read_to_string(f.bin.join("view")).unwrap();
+        fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
+        let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+        // GitHub can refuse the label change too, and quote the request.
+        let failing = gh.replace(
+            r#"  "issue edit")"#,
+            &format!("  \"issue comment\") {refuse}; exit 1;;\n  \"issue edit\") {edit}"),
+        );
+        assert_ne!(gh, failing);
+        executable(&f.bin.join("gh"), &failing);
+        assert_eq!(drawers_with(&f, "already_merged"), 0);
+        let out = f.merge_output(&[]);
+        assert!(!out.status.success());
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            text.contains("refused") && !text.contains("abcdefgh"),
+            "case {edit}"
+        );
+        assert!(!armed(&f));
+        assert_ne!(drawers_with(&f, "already_merged"), 0);
+    }
 }
 
 #[test]

@@ -638,12 +638,17 @@ pub(super) fn still_ready(
     issue: &IssueRef,
 ) -> Result<(), MemoryError> {
     still_queued(db, gh, issue)?;
+    passed_approved_gate(db, issue)
+}
+
+fn passed_approved_gate(db: &Database, issue: &IssueRef) -> Result<(), MemoryError> {
     let approved = super::run::approved_gate_commands(db, &issue.repo)?;
     let approved = super::gate_config::commands_sha256(&approved);
     if super::lineage::green_gate(db, issue)?.is_some_and(|passed| passed != approved) {
         return Err(MemoryError::NotReady(format!(
             "the gate of {} was replaced after {} passed it. `ironmem autopilot regate {} {}` \
-             runs the new gate on the PR",
+             runs the new gate on the PR. If a fix is armed, the next attempt runs it, or \
+             `ironmem autopilot remediate --clear` ends the fix",
             issue.repo,
             issue.canonical(),
             issue.repo,
@@ -869,7 +874,11 @@ fn execute_live_once(
             .live(gh, request.issue)
             .map_err(|e| MemoryError::NotReady(e.to_string()))?
         {
-            Live::Unchanged => queued,
+            // GitHub took a while to answer. Reading the gate again does not.
+            Live::Unchanged => queued.and_then(|()| match advance_snapshot {
+                Some(_) => passed_approved_gate(db, request.issue),
+                None => Ok(()),
+            }),
             Live::NotOpen => Err(no_longer_open(&live.key().head)),
             Live::BaseMoved | Live::Changed => Err(MemoryError::NotReady(
                 "The PR changed just before the merge. Run the command again".into(),
@@ -1480,11 +1489,8 @@ fn finish(
                     // The issue may not be listed again, so do not leave the
                     // Lead a fix to pay for.
                     end_landed_fix(db, request);
-                    // Nor lose the landing. With its labels still there, the
-                    // next pass finds the issue and tries both again.
-                    if label_error.is_none() {
-                        record_once(db, &record, repeat.as_ref())?;
-                    }
+                    // Nor lose the landing.
+                    record_once(db, &record, repeat.as_ref())?;
                     return Err(error);
                 }
                 commented = true;

@@ -136,38 +136,32 @@ fn redact_assignments(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Where the value at `start..end` ends if it is itself the key of another
-/// credential, as in `API_KEY: DB_PASSWORD = value`. Redacting only that inner
-/// key would leave its value in the text.
-fn nested_value_end(text: &str, mut start: usize, mut end: usize) -> usize {
-    static SEPARATOR_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*(?:=>|[:=])\s*").unwrap());
-    static CREDENTIAL_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL").unwrap()
+/// Where the value at `start..end` ends if it holds the key of another
+/// credential, as in `API_KEY: DB_PASSWORD = value`. The value of that key can
+/// go on after the end. Redacting only the key would leave it in the text.
+fn nested_value_end(text: &str, start: usize, mut end: usize) -> usize {
+    static KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*(?:=>|[:=])\s*",
+        )
+        .unwrap()
     });
-    loop {
-        // The value can include the inner separator, but not a space after it.
-        let key = text[start..end].trim_end_matches([':', '=', '>']);
-        let word = key
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .map_or(key, |i| &key[i..]);
-        let after_key = start + key.len();
-        let Some(separator) = SEPARATOR_RE.find(&text[after_key..]) else {
-            return end;
-        };
-        if !CREDENTIAL_WORD_RE.is_match(word) {
-            return end;
+    let mut from = start;
+    while let Some(key) = KEY_RE.find_at(text, from) {
+        if key.start() >= end {
+            break;
         }
-        let inner = after_key + separator.end();
-        let Some(value) = BARE_VALUE_RE.find(&text[inner..]) else {
-            return end;
-        };
-        // Within the value there is nothing left to find.
-        if inner + value.end() <= end {
-            return end;
+        from = key.end();
+        let rest = &text[key.end()..];
+        // Without a quote it ends where the outer value does, at a space.
+        if key.end() < end && !rest.starts_with(['"', '\'', '\\']) {
+            continue;
         }
-        (start, end) = (inner, inner + value.end());
+        if let Some(value) = BARE_VALUE_RE.find(rest) {
+            end = end.max(key.end() + value.end());
+        }
     }
+    end
 }
 
 fn redact_bare_assignments(text: &str) -> Option<String> {
@@ -882,6 +876,11 @@ mod tests {
             "API_KEY: PASSWORD => hunter2",
             "API_KEY: DB_PASSWORD = AUTH_TOKEN = hunter2",
             "a API_KEY: DB_PASSWORD = AUTH_TOKEN: hunter2 b",
+            "API_KEY: DB_PASSWORD=\"first hunter2\"",
+            "API_KEY: DB_PASSWORD='first hunter2'",
+            "API_KEY: x,DB_PASSWORD=\\\"first hunter2\\\"",
+            "API_KEY: PASSWORD=\"first hunter2\"",
+            "API_KEY: DB_PASSWORD=AUTH_TOKEN=\"first hunter2\"",
         ]
         .into_iter()
         .enumerate()

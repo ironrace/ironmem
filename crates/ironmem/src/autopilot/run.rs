@@ -3200,8 +3200,18 @@ pub fn run_issue(
     // a new one. The spec's crash-safe-state section is why the session uuid
     // lives in the drawer rather than in the caller's memory: "any Lead can
     // resume any IC".
+    //
+    // Except a Claude session that was told to pass another gate. Its goal
+    // stays the old one when it is resumed, so a success would not be for the
+    // gate approved now. Its IC was found idle above, or will be below.
+    let gate = gate_config::commands_sha256(&gate_commands);
+    let gate_replaced = !config.implementer.recovers_invocations()
+        && existing_claim.as_ref().is_some_and(|claim| {
+            claim.state.session_claimed && claim.gate.as_ref().is_some_and(|given| *given != gate)
+        });
     let session_uuid = existing_state
         .as_ref()
+        .filter(|_| !gate_replaced)
         .map(|state| state.session_uuid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // A drawer existing is *not* proof the session exists: crash safety
@@ -3410,7 +3420,7 @@ pub fn run_issue(
     let mut resuming = recovered_session_used
         || existing_state
             .as_ref()
-            .is_some_and(|state| state.session_claimed);
+            .is_some_and(|state| state.session_claimed && !gate_replaced);
     let started_at = existing_state
         .as_ref()
         .map(|state| state.started_at.clone())
@@ -3453,10 +3463,17 @@ pub fn run_issue(
     // invocation, releasing its slot while it may still run.
     let taken_over = || taken_over(issue);
     // A recovered run was given the gate of its own claim. Every fresh dispatch
-    // below is given the one approved now.
-    let gate = gate_config::commands_sha256(&gate_commands);
-    let claim_gate = std::cell::RefCell::new(match (&recovered_outcome, &existing_claim) {
-        (Some(_), Some(claim)) => claim.gate.clone(),
+    // below is given the one approved now. Which one a resumed Claude session
+    // of an older version was given is not known.
+    let claim_gate = std::cell::RefCell::new(match &existing_claim {
+        Some(claim) if recovered_outcome.is_some() => claim.gate.clone(),
+        Some(claim)
+            if !config.implementer.recovers_invocations()
+                && claim.state.session_claimed
+                && claim.gate.is_none() =>
+        {
+            None
+        }
         _ => Some(gate.clone()),
     });
     let next_claim = |attempt_n: u32,
@@ -11484,6 +11501,31 @@ satisfies it on its own"
         );
         // Checked at the start and again right before the launch.
         assert_eq!(b.recovered, 2);
+    }
+
+    /// Its goal stays the one it was opened with, so a session that was told
+    /// to pass another gate cannot vouch for the one approved now.
+    #[test]
+    fn a_claude_session_of_a_replaced_gate_is_not_resumed() {
+        let approved = gate_config::commands_sha256(&["cargo test --workspace".to_string()]);
+        for (given, resumed, recorded) in [
+            (Some("other".to_string()), false, Some(approved.clone())),
+            (Some(approved.clone()), true, Some(approved)),
+            (None, true, None),
+        ] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let old = claude_in_flight_state(&db, &wt);
+            let mut a = old.clone();
+            a.gate = given;
+            assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &a).unwrap());
+            let mut b = ClaudeEvidence::new(&db, Vec::new());
+            b.outcomes.push_back(met());
+            run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b).unwrap();
+            let session = b.seen[0].session.clone();
+            assert_eq!(matches!(session, SessionMode::Resume { .. }), resumed);
+            assert_eq!(lineage::green_gate(&db, &issue()).unwrap(), recorded);
+        }
     }
 
     /// An IC for the issue that starts after the run read nothing (a fresh
