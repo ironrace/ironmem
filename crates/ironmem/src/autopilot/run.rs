@@ -542,7 +542,9 @@ pub enum TerminalReason {
     /// ⟨rung 11⟩ Not returned when a remediation is in force
     /// ([`super::remediate::active_remediation`]): a reviewer that asked for
     /// changes is the spec's own reason to re-dispatch a succeeded issue, and
-    /// the attempt cap below is what bounds it.
+    /// the attempt cap below is what bounds it. A run that only recorded the
+    /// last attempt at a fix that ended also returns this, unless that attempt
+    /// succeeded.
     AlreadySucceeded { commit_sha: Option<String> },
     /// The per-issue attempt cap was reached — for a remediation, its own cap
     /// counted from the issue's first success. Terminal: per the spec,
@@ -1012,8 +1014,8 @@ fn serialize_issue<S: serde::Serializer>(
     state.end()
 }
 
-/// The commit the issue branch (`refs/heads/<branch>`) points at, for the
-/// lineage record's `commit_sha`. It is the branch tip, not `HEAD`, because
+/// The commit the issue branch (`refs/heads/<branch>`) points at. Read when a
+/// run ends, it becomes the lineage record's `commit_sha`. It is the branch tip, not `HEAD`, because
 /// the PR is opened from the branch and the IC may have left `HEAD` on
 /// another checkout; it is the same tip the signing guard checked. Best-effort: an IC
 /// that satisfied a read-only gate without committing anything is a
@@ -1061,26 +1063,36 @@ fn read_branch_tip(dir: &Path, branch: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// The commit a success is for: the one its supervisor recorded when the run
-/// ended. Someone can have committed since, and its gate never saw that.
+/// The commit the branch was at when a run ended. Read it as soon as the run
+/// is over: someone can commit after that, and the gate never saw it.
 ///
-/// `None` if the branch no longer holds that commit: the signing guard checked
-/// the commits on the branch as it is now. If none was recorded, a run that
-/// just ended is for the tip, but for a recovered one that is not known.
-fn success_commit(
+/// A supervised run recorded it. One without a record ended just now, unless it
+/// was recovered: then the commit is not known.
+fn ended_at(
     worktree: &Worktree,
     artifacts: Option<&InvocationArtifacts>,
     recovered: bool,
 ) -> Option<String> {
-    let now = branch_tip(&worktree.path, &worktree.branch);
-    let recorded = artifacts.and_then(super::invocation::recorded_branch_tip);
-    if recorded.is_none() && !recovered {
-        return now;
+    match artifacts.and_then(super::invocation::recorded_branch_tip) {
+        Some(recorded) => recorded,
+        None if recovered => None,
+        None => branch_tip(&worktree.path, &worktree.branch),
     }
-    let held = recorded.filter(|tip| {
-        now.is_some_and(|now| {
-            worktree::commit_is_ancestor(&worktree.path, tip, &now).unwrap_or(false)
-        })
+}
+
+/// The commit a success is for, given the one its run ended at. `None` if the
+/// branch no longer holds that commit: the signing guard checked the commits
+/// on the branch as it is now.
+fn success_commit(worktree: &Worktree, ended_at: Option<String>) -> Option<String> {
+    let now = branch_tip(&worktree.path, &worktree.branch);
+    let held = ended_at.zip(now).and_then(|(ended_at, now)| {
+        match worktree::commit_is_ancestor(&worktree.path, &ended_at, &now) {
+            Ok(held) => held.then_some(ended_at),
+            Err(error) => {
+                tracing::warn!(branch = %worktree.branch, %error, "cannot compare the commit a run ended at with its branch");
+                None
+            }
+        }
     });
     if held.is_none() {
         tracing::warn!(
@@ -3113,12 +3125,15 @@ pub fn run_issue(
     // for every dispatch of this run — a remediation cannot arrive mid-run,
     // because arming one requires a review of a PR this run is still writing
     // commits to.
+    let unrecorded = existing_state.as_ref().is_some_and(|state| {
+        state.is_unrecorded(status.as_ref().map_or(0, |s| s.cumulative_attempt_n))
+    });
+    if unrecorded {
+        remediate::drop_unreadable(db, issue)?;
+    }
     let remediation = remediate::active_remediation(db, issue)?;
     if let Some(existing) = &status {
         // An attempt nobody recorded is recovered first, fix or no fix.
-        let unrecorded = existing_state
-            .as_ref()
-            .is_some_and(|state| state.is_unrecorded(existing.cumulative_attempt_n));
         if existing.best_verdict == Some(AttemptOutcome::Success)
             && remediation.is_none()
             && !unrecorded
@@ -3215,8 +3230,6 @@ pub fn run_issue(
         .as_ref()
         .is_some_and(|s| s.phase() == Some(DispatchPhase::PausedSessionInUse));
     let mut recovered_outcome = None;
-    // The invocation that outcome is from.
-    let mut recovered_artifacts = None;
     // A policy that cannot be read stops the run here, before recovery or
     // any dispatch: the guard would refuse every `met` as an infrastructure
     // failure, so a dispatch would be paid for and then discarded. So does a
@@ -3346,9 +3359,6 @@ pub fn run_issue(
         )? {
             Recovered::Done(run) => return Ok(run),
             Recovered::Continue(outcome) => recovered_outcome = outcome,
-        }
-        if recovered_outcome.is_some() {
-            recovered_artifacts.clone_from(&claim.state.invocation_artifacts);
         }
     }
     // Record a signing policy that is on before any dispatch, so an agent
@@ -4017,6 +4027,13 @@ pub fn run_issue(
             if recovered {
                 unpriced_dispatches += 1;
             }
+        }
+        // Before anything below gives someone else time to commit.
+        let mut ended_commit = None;
+        if outcome.is_met() {
+            ended_commit = ended_at(worktree, invocation_artifacts.as_ref(), recovered);
+        }
+        if config.implementer.recovers_invocations() {
             invocation_artifacts = None;
         }
         // A harness that refuses to resume the session it is handed fails
@@ -4312,12 +4329,7 @@ pub fn run_issue(
             DispatchClassification::Met => {
                 let commit_sha = recorded_commit_sha.unwrap_or_else(|| {
                     // After the signing guard, so it covers this commit.
-                    let artifacts = if recovered {
-                        recovered_artifacts.take()
-                    } else {
-                        invocation_artifacts.clone()
-                    };
-                    success_commit(worktree, artifacts.as_ref(), recovered)
+                    success_commit(worktree, ended_commit.take())
                 });
                 if !record_and_advance(
                     db,
@@ -5894,6 +5906,55 @@ sleep 0.5
             .is_none());
     }
     #[test]
+    fn a_commit_made_after_a_run_ended_is_not_taken_as_green() {
+        /// Ends at the branch tip. Then a person commits.
+        struct CommitAfterExit(CliScript);
+        impl Dispatcher for CommitAfterExit {
+            fn implementer(&self) -> Implementer {
+                self.0.implementer()
+            }
+            fn recover(
+                &mut self,
+                repo: &Path,
+                state: &DispatchState,
+            ) -> Result<InvocationRecovery, MemoryError> {
+                self.0.recover(repo, state)
+            }
+            fn dispatch(
+                &mut self,
+                repo: &Path,
+                spec: &DispatchSpec,
+            ) -> Result<DispatchOutcome, MemoryError> {
+                let outcome = self.0.dispatch(repo, spec)?;
+                let exit = serde_json::json!({
+                    "exit_code": 0, "timed_out": false, "limit_exceeded": null,
+                    "branch_tip": git_in(repo, &["rev-parse", "HEAD"]),
+                });
+                let a = spec.invocation_artifacts.as_ref().unwrap();
+                std::fs::write(&a.exit_path, exit.to_string()).unwrap();
+                git_in(repo, &["commit", "--allow-empty", "-m", "by hand"]);
+                Ok(outcome)
+            }
+        }
+        for (implementer, c) in [
+            (Implementer::Codex, codex_config()),
+            (Implementer::Muse, muse_config()),
+        ] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+            let mut d = CommitAfterExit(cli_script(implementer, vec![met()]));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &c, &mut d).unwrap();
+            assert_eq!(
+                run.terminal,
+                TerminalReason::Met {
+                    commit_sha: Some(gated)
+                }
+            );
+        }
+    }
+
+    #[test]
     fn a_success_is_for_the_commit_recorded_when_the_run_ended() {
         let db = approved_db();
         let (_dir, wt) = fixture_worktree();
@@ -5903,20 +5964,25 @@ sleep 0.5
             .unwrap();
         git_in(&wt.path, &["commit", "--allow-empty", "-m", "by hand"]);
         let tip = git_in(&wt.path, &["rev-parse", "HEAD"]);
-        // Nothing recorded: only a run that just ended is for the tip.
-        assert_eq!(success_commit(&wt, Some(&a), false), Some(tip.clone()));
-        assert_eq!(success_commit(&wt, None, false), Some(tip));
-        assert_eq!(success_commit(&wt, Some(&a), true), None);
-        let exit = serde_json::json!({
-            "exit_code": 0, "timed_out": false, "limit_exceeded": null, "branch_tip": gated,
-        });
-        std::fs::write(&a.exit_path, exit.to_string()).unwrap();
-        for recovered in [false, true] {
-            assert_eq!(
-                success_commit(&wt, Some(&a), recovered),
-                Some(gated.clone())
-            );
+        let commit = |recovered| success_commit(&wt, ended_at(&wt, Some(&a), recovered));
+        // No record: only a run that just ended is for the tip.
+        assert_eq!(commit(false), Some(tip.clone()));
+        assert_eq!(success_commit(&wt, ended_at(&wt, None, false)), Some(tip));
+        assert_eq!(commit(true), None);
+        // A record without the commit does not make it the tip either.
+        let mut exit =
+            serde_json::json!({"exit_code": 0, "timed_out": false, "limit_exceeded": null});
+        for known in [false, true] {
+            if known {
+                exit["branch_tip"] = gated.clone().into();
+            }
+            std::fs::write(&a.exit_path, exit.to_string()).unwrap();
+            for recovered in [false, true] {
+                assert_eq!(commit(recovered), known.then(|| gated.clone()));
+            }
         }
+        std::fs::write(&a.exit_path, "{").unwrap();
+        assert_eq!(commit(false), None);
     }
 
     #[test]
@@ -10177,8 +10243,13 @@ sleep 0.5
 
     #[test]
     fn an_ended_fix_only_has_its_last_attempt_recorded() {
-        // An operator can also have cleared the fix by hand.
-        for (cleared, last) in [(false, not_met()), (true, not_met()), (false, met())] {
+        // An operator can also have cleared the fix by hand, or it cannot be read.
+        for (cleared, unreadable, last) in [
+            (false, false, not_met()),
+            (true, false, not_met()),
+            (false, true, not_met()),
+            (false, false, met()),
+        ] {
             let db = approved_db();
             let (_dir, wt) = fixture_worktree();
             lineage::upsert_issue_status(
@@ -10212,6 +10283,10 @@ sleep 0.5
             assert!(withdrawn.is_some());
             if cleared {
                 remediate::clear_remediation(&db, &issue()).unwrap();
+            }
+            if unreadable {
+                let key = remediate::remediation_key(&issue());
+                super::super::write_current(&db, &key, "{").unwrap();
             }
 
             let mut d = cli_script(Implementer::Codex, vec![met()]);

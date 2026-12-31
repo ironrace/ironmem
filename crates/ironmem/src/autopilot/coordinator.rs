@@ -1163,6 +1163,10 @@ fn before_settling(
             return retry(RetryReason::PrNotOpen, "The PR is no longer open".into())
         }
         Some(reason) => reason,
+        // A settled round is reused, but not to call a closed PR eligible.
+        None if !snapshot.is_open() => {
+            return retry(RetryReason::PrNotOpen, "The PR is no longer open".into())
+        }
         None if !p.settle || !p.a.has_votes() => return Ok(None),
         None => match snapshot.live(gh, request.issue) {
             Ok(Live::NotOpen) => {

@@ -43,6 +43,7 @@ fn open_head(
         out.require_success("gh pr list for regate", gh::GhFailure::NotFound)?,
     )
     .map_err(|_| refused("expected exactly one open PR with complete head information"))?;
+    gh::require_whole_pr_list(heads.len())?;
     // Anyone can open one from a fork's branch of the same name.
     heads.retain(|head| !head.is_cross_repository);
     let [head]: [Head; 1] = heads
@@ -195,7 +196,36 @@ fn run_command(
 mod tests {
     use std::time::Duration;
 
-    use crate::autopilot::regate::{gate_shell, run_command};
+    use crate::autopilot::regate::{gate_shell, open_head, run_command};
+    use crate::autopilot::{gh, IssueRef};
+
+    #[test]
+    fn regate_ignores_forks_but_refuses_a_list_that_can_be_cut_off() {
+        struct Listing(String);
+        impl gh::GhRunner for Listing {
+            fn run(&mut self, _: &[String]) -> Result<gh::GhOutput, crate::error::MemoryError> {
+                Ok(gh::GhOutput {
+                    success: true,
+                    stdout: self.0.clone(),
+                    stderr: String::new(),
+                    code: Some(0),
+                })
+            }
+        }
+        let pr = |fork: bool| {
+            serde_json::json!({
+                "number": 1, "headRefName": "b", "headRefOid": "a".repeat(40),
+                "baseRefName": "main", "isCrossRepository": fork,
+            })
+        };
+        for (forks, accepted) in [(0, true), (98, true), (99, false)] {
+            let mut prs = vec![pr(false)];
+            prs.extend((0..forks).map(|_| pr(true)));
+            let mut gh = Listing(serde_json::to_string(&prs).unwrap());
+            let head = open_head(&mut gh, &IssueRef::new("o/r", 1), "b");
+            assert_eq!(head.is_ok(), accepted, "{forks} forks");
+        }
+    }
 
     #[test]
     fn regate_cannot_inherit_a_noop_shell_or_overridden_command() {

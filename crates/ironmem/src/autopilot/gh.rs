@@ -1630,6 +1630,17 @@ pub struct PrForBranch {
     pub url: String,
 }
 
+/// Refuse a full list. Forks' PRs could have pushed this repository's own off
+/// it.
+pub(super) fn require_whole_pr_list(listed: usize) -> Result<(), MemoryError> {
+    if listed >= PR_LIST_LIMIT {
+        return Err(MemoryError::Validation(format!(
+            "`gh pr list` returned {listed} PRs, so some can be missing"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse `gh pr list --json` output.
 ///
 /// A PR numbered 0 is dropped on [`parse_issue_list`]'s reasoning: GitHub
@@ -1650,13 +1661,7 @@ pub fn parse_pr_list_head(stdout: &str) -> Result<Vec<PrForBranch>, MemoryError>
     let prs: Vec<Listed> = serde_json::from_str(stdout.trim()).map_err(|e| {
         MemoryError::Validation(format!("could not parse `gh pr list --json`: {e}"))
     })?;
-    // Forks' PRs could then have pushed this repository's own off the list.
-    if prs.len() >= PR_LIST_LIMIT {
-        return Err(MemoryError::Validation(format!(
-            "`gh pr list` returned {} PRs, so some can be missing",
-            prs.len()
-        )));
-    }
+    require_whole_pr_list(prs.len())?;
     Ok(prs
         .into_iter()
         .filter(|listed| listed.pr.number != 0 && !listed.from_fork)

@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - If a person merged another commit, Autopilot keeps the worktree and records no green gate for it. It also keeps the worktree while a paid attempt is unrecorded or another PR is open on the branch.
   - Hidden characters such as soft hyphens, tag characters and variation selectors are removed from structured and hosted reviews before they are stored. A collab abandon `reason` with one is refused.
   - Autopilot compares the full PR snapshot once more just before it merges. Require up-to-date branches on GitHub to rule out a base change after that.
+  - A success is recorded for the commit its run ended at. Commits made after that are not taken as green.
+  - Pull requests from forks are ignored. If GitHub lists 100 or more for an issue branch, Autopilot stops for that issue.
+  - Credentials with a quoted key, as in JSON, are redacted, also in findings stored earlier.
   - Reports name the selected reviewer that Opus replaces at Thorough. `advance` prints one `review reason (<reviewer>):` line for each reviewer that asks for changes.
   - **Upgrading existing PRs.** Refresh the base and head in your trusted checkout, then run `autopilot review` again for PRs with only legacy verdicts, or whose review finished under an earlier version. For ready issues with an approved gate and a successful attempt, `advance` can review again. Budget for new reviews. Thorough and Deep require Claude Opus, `ANTHROPIC_API_KEY` and focused checks. Deep also requires a human merge on GitHub.
   - For standalone `autopilot merge`, repeat the original checkout, database, reviewer and evidence settings. Rehearse with `--dry-run` first. See the [upgrade steps](docs/AUTOPILOT.md#upgrading-an-existing-review).

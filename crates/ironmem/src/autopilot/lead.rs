@@ -1067,7 +1067,13 @@ fn dispatch_one(
     run::preflight_worktree_provisioning(db, &queued.issue, config.run.implementer, dispatcher)?;
 
     let mut run_config = config.run.clone();
-    let (class, classification) = resolve_class(db, advisor, queued, &target.path, config)?;
+    // Do not pay for advice on a run that dispatches nothing.
+    let (class, classification) = if super::remediate::only_records_attempt(db, &queued.issue)? {
+        let label = queued.risk_label.as_deref();
+        (class_for(label, &config.run.dispatch_class), None)
+    } else {
+        resolve_class(db, advisor, queued, &target.path, config)?
+    };
     if let Some(classification) = classification {
         advice.push(classification);
     }

@@ -75,10 +75,11 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// of scope here.
 ///
 /// A quoted value can hold escaped quotes. If its last quote is an escaped one,
-/// it is read as if a backslash were an ordinary character.
+/// it is read as if a backslash were an ordinary character. In JSON that is
+/// itself in a string, three backslashes escape a quote and four are one.
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
     )
     .unwrap()
 });
@@ -88,7 +89,7 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// follows it in minified JSON would be lost. Not part of [`looks_secret`].
 static QUOTED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)(?P<prefix>\\?["'][A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_-]*\\?["']\s*(?:=>|[:=])\s*)(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*')"#,
+        r#"(?i)(?P<prefix>\\?["'][A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_-]*\\?["']\s*(?:=>|[:=])\s*)(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*')"#,
     )
     .unwrap()
 });
@@ -102,8 +103,32 @@ static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
+    Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
 });
+
+fn redact_assignments(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut copied, mut from) = (0, 0);
+    while let Some(caps) = ASSIGNMENT_RE.captures_at(text, from) {
+        let (Some(prefix), Some(value)) = (caps.name("prefix"), caps.name("value")) else {
+            break;
+        };
+        if prefix.as_str().ends_with(':') && value.as_str().starts_with(':') {
+            // Rust path separator. What follows it can still be a credential.
+            from = value.start() + 1;
+            continue;
+        }
+        out.push_str(&text[copied..prefix.end()]);
+        out.push_str(REDACTED);
+        copied = value.end();
+        from = copied;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
 
 fn redact_bare_assignments(text: &str) -> Option<String> {
     let mut out = String::new();
@@ -408,13 +433,9 @@ fn redact_credentials(input: &str) -> (String, bool) {
             .into_owned();
     }
 
-    if ASSIGNMENT_RE.is_match(&text) {
+    if let Some(scrubbed) = redact_assignments(&text) {
         redacted = true;
-        text = ASSIGNMENT_RE
-            .replace_all(&text, |caps: &Captures<'_>| {
-                format!("{}{REDACTED}", &caps["prefix"])
-            })
-            .into_owned();
+        text = scrubbed;
     }
 
     if let Some(scrubbed) = redact_bare_assignments(&text) {
@@ -567,6 +588,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_rust_path_is_no_credential_but_can_lead_to_one() {
+        let path = "auth::refresh_token::rejects_expired";
+        assert_eq!(scrub_secrets(path), (path.to_owned(), false));
+        let (clean, _) = scrub_secrets("auth::refresh_token::db_password=abcdefgh end");
+        assert!(!clean.contains("defgh") && clean.ends_with(" end"));
+    }
+
+    #[test]
+    fn text_right_after_an_escaped_quote_is_redacted_too() {
+        for key in ["password", "db_password"] {
+            let (clean, _) = scrub_secrets(&format!(r#"{key}=\"abc\"defgh end"#));
+            assert!(!clean.contains("defgh") && clean.ends_with(" end"), "{key}");
+        }
+    }
+
+    #[test]
     fn a_quoted_key_names_a_credential_too() {
         for (case, text) in [
             r#"{"password":"abcdefgh"} end"#,
@@ -576,6 +613,8 @@ mod tests {
             r#"{"password":"abc\"defgh"} end"#,
             r#"{"password":"abc\" defgh \\"} end"#,
             r#"password='abc\' defgh' end"#,
+            r#"{\"api_key\":\"abc\\\" defgh\"} end"#,
+            r#"password=\"abc\\\\\\\" defgh\" end"#,
             r#"password="abc defgh\" end"#,
         ]
         .into_iter()

@@ -1264,7 +1264,11 @@ fn took_a_step(advanced: &Advanced) -> bool {
                 && m.outcome.hold().is_some_and(|h| {
                     // A rehearsal here waits for a fix that is not finished.
                     h.awaits_approval()
-                        || m.rehearsed
+                        || (m.rehearsed
+                            && matches!(
+                                advanced.remediation,
+                                None | Some(ArmOutcome::AlreadyArmed { .. })
+                            ))
                         || matches!(
                             h,
                             merge::MergeHold::DeepHumanRequired
@@ -1356,7 +1360,7 @@ fn advance_issue_with(
                 // This pass ends here. Do not leave the Lead a fix to pay for
                 // whose PR this one replaced.
                 if !config.dry_run {
-                    withdraw_replaced_fix(db, gh_runner, candidate, pr.number);
+                    withdraw_replaced_fix(db, gh_runner, candidate, pr.number, problems);
                 }
             })?;
             if !snapshot.key().head.eq_ignore_ascii_case(&pr.head_sha)
@@ -1499,6 +1503,8 @@ fn advance_issue_with(
     // also so if its fix ended, was cleared or cannot be read, or was for a PR
     // that this one replaced.
     if issue_lock.is_some() && remediate::attempt_unrecorded(db, &candidate.issue)? {
+        // Or neither the Lead nor `autopilot run` could record the attempt.
+        remediate::drop_unreadable(db, &candidate.issue)?;
         let fix = merge::read_evidence(
             &candidate.issue,
             pr_number,
@@ -1514,7 +1520,8 @@ fn advance_issue_with(
         }
         return Err(MemoryError::NotReady(format!(
             "the last attempt at {} is not recorded yet. The Lead records it when it next runs \
-             the issue. If the Lead does not run it, `ironmem autopilot run` does",
+             the issue. If the Lead does not run it, `ironmem autopilot run` does. If that \
+             cannot recover it, use `ironmem autopilot clear-dispatch`",
             candidate.issue.canonical()
         )));
     }
@@ -1635,6 +1642,7 @@ fn withdraw_replaced_fix(
     gh: &mut dyn GhRunner,
     candidate: &Candidate,
     open_pr: u64,
+    problems: &mut Vec<AdvanceProblem>,
 ) {
     let issue = &candidate.issue;
     let mut withdraw = || -> Result<(), MemoryError> {
@@ -1660,8 +1668,13 @@ fn withdraw_replaced_fix(
         Ok(())
     };
     if let Err(error) = withdraw() {
-        let error = super::coordinator::without_record_contents(error);
-        tracing::warn!(issue = %issue.canonical(), %error, "cannot withdraw the fix of a replaced PR");
+        problems.push(AdvanceProblem::new(
+            format!(
+                "withdraw the fix of a replaced PR for {}",
+                issue.canonical()
+            ),
+            super::coordinator::without_record_contents(error),
+        ));
     }
 }
 
@@ -2905,7 +2918,7 @@ mod tests {
     #[test]
     fn repeated_deep_hold_does_not_use_an_advance_slot() {
         let issue = IssueRef::new(REPO, 7);
-        let advanced = Advanced {
+        let mut advanced = Advanced {
             issue: issue.clone(),
             dispatch_class: "documentation".into(),
             step: AdvanceStep::Merge {
@@ -2933,6 +2946,16 @@ mod tests {
             }),
         };
         assert!(!took_a_step(&advanced));
+        // Nor does waiting for a fix that is not finished, but arming one does.
+        advanced.merge.as_mut().unwrap().outcome =
+            merge::MergeOutcome::Held(merge::MergeHold::Review(review::HoldReason::NeedsChanges));
+        assert!(!took_a_step(&advanced));
+        advanced.remediation = Some(ArmOutcome::Armed {
+            pr_number: 42,
+            head_sha: "head".into(),
+            has_findings: true,
+        });
+        assert!(took_a_step(&advanced));
     }
 
     #[test]
@@ -4691,17 +4714,24 @@ mod tests {
             ]);
             let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
             assert!(report.problems[0].detail.contains("not recorded yet"));
-            // And if a person cleared the fix.
-            remediate::clear_remediation(&db, &issue()).unwrap();
-            let mut gh = ScriptedGh::new(vec![
-                ok(&issue_list_json(
-                    283,
-                    &["agent:ready", "risk:documentation"],
-                )),
-                ok(&pr_list_json(322, GREEN)),
-            ]);
-            let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
-            assert!(report.problems[0].detail.contains("not recorded yet"));
+            // And if a person cleared the fix, or it cannot be read.
+            for unreadable in [false, true] {
+                remediate::clear_remediation(&db, &issue()).unwrap();
+                if unreadable {
+                    let key = remediate::remediation_key(&issue());
+                    crate::autopilot::write_current(&db, &key, "{").unwrap();
+                }
+                let mut gh = ScriptedGh::new(vec![
+                    ok(&issue_list_json(
+                        283,
+                        &["agent:ready", "risk:documentation"],
+                    )),
+                    ok(&pr_list_json(322, GREEN)),
+                ]);
+                let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+                assert!(report.problems[0].detail.contains("not recorded yet"));
+                assert_eq!(remediate::get_remediation(&db, &issue()).unwrap(), None);
+            }
         }
     }
 

@@ -4106,6 +4106,24 @@ fn a_pr_that_ends_during_its_last_review_gets_no_verdict() {
 }
 
 #[test]
+fn a_saved_pass_does_not_make_a_closed_pr_eligible() {
+    let f = Fixture::new("README.md");
+    f.run(false, &["--gate-green"]);
+    let path = f.bin.join("snapshot");
+    let closed = fs::read_to_string(&path).unwrap().replace("OPEN", "CLOSED");
+    fs::write(&path, closed).unwrap();
+    let out = f
+        .command(false, &["--gate-green", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let review: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(review["retry"]["reason"], "pr_not_open", "{review}");
+    assert_eq!(review["decision"]["decision"], "hold_for_human", "{review}");
+    assert_eq!(f.latest().state, assessment::State::Complete);
+}
+
+#[test]
 fn a_defect_reproduced_later_keeps_its_first_description() {
     let f = Fixture::new("bad.md");
     pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);

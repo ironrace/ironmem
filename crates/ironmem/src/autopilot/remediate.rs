@@ -344,11 +344,8 @@ pub struct RemediationRecord {
     ///
     /// [`active_remediation`] compares it against the issue's current best
     /// commit, and a difference means a newer success has landed: the IC
-    /// pushed the fix and this remediation is done. `None` on either side
-    /// means the comparison cannot be made, which keeps the remediation in
-    /// force — the attempt cap still bounds it, and the alternative would
-    /// make remediation silently inoperative for any issue whose success
-    /// recorded no commit.
+    /// pushed the fix and this remediation is done. With `None` on either side,
+    /// only a success recorded for an attempt after this was armed ends it.
     pub armed_at_commit: Option<String>,
     /// Whether it is over, and kept only so that the Lead can record a paid
     /// attempt it stopped before recording. Nothing new is dispatched for it.
@@ -483,7 +480,10 @@ pub fn get_remediation(
         issue: owner,
         pr_number: body.pr_number,
         head_sha: body.head_sha,
-        findings: body.findings,
+        // It can be from before a rule that would have removed something.
+        findings: body
+            .findings
+            .map(|text| super::scrub::scrub_secrets(&super::scrub::strip_hidden(&text).0).0),
         armed_at: body.armed_at,
         armed_after_attempts: body.armed_after_attempts,
         armed_at_commit: body.armed_at_commit,
@@ -575,8 +575,7 @@ pub(super) fn refresh_findings(
 }
 
 /// Whether the Lead ran an attempt at this issue and stopped before recording
-/// it. It recovers that paid attempt only while the issue has a fix to run. An
-/// unreadable dispatch counts, so that nothing is deleted because of it.
+/// it. An unreadable dispatch counts, so that nothing is deleted because of it.
 pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(unrecorded_attempt(db, issue)?.unwrap_or(true))
 }
@@ -585,6 +584,18 @@ pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<boo
 /// so waiting for that would never end.
 pub(super) fn attempt_unrecorded(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(unrecorded_attempt(db, issue)?.unwrap_or(false))
+}
+
+/// Whether the next run of a succeeded issue only records its last attempt: it
+/// has no fix that a new attempt could be for.
+pub(super) fn only_records_attempt(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    let succeeded =
+        own_status(db, issue)?.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    if !succeeded || !attempt_unrecorded(db, issue)? {
+        return Ok(false);
+    }
+    drop_unreadable(db, issue)?;
+    Ok(active_remediation(db, issue)?.is_none_or(|fix| fix.ended))
 }
 
 /// `None` if the dispatch is unreadable.
@@ -697,6 +708,19 @@ pub(super) fn dispatchable(
     Ok(attempts_charged(db, issue, attempts, succeeded)? < attempt_cap)
 }
 
+/// Delete a fix that cannot be read. It cannot be dispatched, and it would stop
+/// the last paid attempt from being recorded. Call it under the issue lock.
+pub(super) fn drop_unreadable(db: &Database, issue: &IssueRef) -> Result<(), MemoryError> {
+    match get_remediation(db, issue) {
+        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "deleting an unreadable fix");
+            clear_remediation(db, issue).map(drop)
+        }
+        other => other.map(drop),
+    }
+}
+
 /// End the fix of a PR that landed or closed for good. An unreadable record
 /// cannot be dispatched, so it is deleted.
 pub(super) fn withdraw_for_ended_pr(
@@ -734,10 +758,9 @@ pub(super) fn withdraw_for_ended_pr(
 ///
 /// A remediation is in force from the moment it is armed until the issue
 /// records a **newer success than the one it was armed against**, or
-/// [`super::advance`] deletes it (see the module docs). Nothing else ends
-/// it — not a failed dispatch (which leaves `best_commit_sha`
+/// [`super::advance`] ends or deletes it (see the module docs). It is not ended by a failed dispatch (which leaves `best_commit_sha`
 /// untouched by the no-downgrade rule, so the next tick tries again, against
-/// the remediation's own cap — see [`attempts_charged`]), and not the passage
+/// the remediation's own cap — see [`attempts_charged`]), nor by the passage
 /// of time. The cap is what ends an unproductive one, and the
 /// cap is checked by the callers that can act on it.
 ///
@@ -1472,6 +1495,27 @@ is done and rung 10 reviews the new head"
             "one commit spelled two ways is one commit; reading it as two \
 would re-dispatch against findings that were already fixed"
         );
+    }
+
+    #[test]
+    fn stored_findings_are_scrubbed_again_when_they_are_read() {
+        let db = db();
+        succeeded(&db, 2, Some(HEAD));
+        arm(&db, HEAD, Some("a placeholder"), 5);
+        let key = remediation_key(&issue());
+        let stored = super::super::read_current(&db, &key).unwrap().unwrap();
+        // Put there directly, as an older version would have stored it.
+        let old = stored
+            .content
+            .replace("a placeholder", r#"logs {\"api_key\":\"abcdefgh\"}"#);
+        assert!(old.contains("abcdefgh"));
+        super::super::write_current(&db, &key, &old).unwrap();
+        let findings = active_remediation(&db, &issue())
+            .unwrap()
+            .unwrap()
+            .findings
+            .unwrap();
+        assert!(findings.starts_with("logs ") && !findings.contains("abcdefgh"));
     }
 
     #[test]

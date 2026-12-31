@@ -842,8 +842,7 @@ struct ExitRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unobserved_root: bool,
     /// The commit the issue branch pointed at when the root exited, so that a
-    /// recovered success is for the commit its gate saw, whatever was
-    /// committed since. Omitted if it could not be read.
+    /// success is for the commit its gate saw, whatever was committed since. Omitted if it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branch_tip: Option<String>,
 }
@@ -1070,10 +1069,17 @@ fn exit_record(
     }
 }
 
-/// The commit an ended invocation left its issue branch at, if its supervisor
-/// recorded one.
-pub(super) fn recorded_branch_tip(a: &InvocationArtifacts) -> Option<String> {
-    read_exit_record(a).ok().flatten()?.branch_tip
+/// The commit an ended invocation left its issue branch at. The outer `None`
+/// means that there is no exit record, and the inner one that the record is
+/// unreadable or its supervisor could not read the commit.
+pub(super) fn recorded_branch_tip(a: &InvocationArtifacts) -> Option<Option<String>> {
+    match read_exit_record(a) {
+        Ok(record) => record.map(|record| record.branch_tip),
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the commit that a run ended at");
+            Some(None)
+        }
+    }
 }
 
 /// Tests' entry point: no shared-daemon socket, so every descendant is owned.
@@ -1553,7 +1559,7 @@ fn finish_supervised(
     limit_exceeded: Option<String>,
     quiet: QuietScan<'_>,
 ) -> Result<DispatchOutcome, MemoryError> {
-    // First, before anyone else can commit.
+    // First, to leave little time for anyone else to commit.
     let branch_tip = super::process_tree::marker_issue_slug(&a.schema_path)
         .and_then(|slug| super::run::branch_tip(repo, &super::worktree::branch_for_slug(slug)));
     // Catch an artifact that crossed the limit just before process exit.
@@ -3349,7 +3355,7 @@ exit {code}"#
         assert!(o.is_met(), "{o:?}");
         run(&["commit", "-q", "--allow-empty", "-m", "two"]);
         let a = s.invocation_artifacts.as_ref().unwrap();
-        assert_eq!(recorded_branch_tip(a), Some(tip));
+        assert_eq!(recorded_branch_tip(a), Some(Some(tip)));
     }
 
     #[cfg(unix)]
@@ -3862,7 +3868,7 @@ while [ ! -s escaped.pid ]; do sleep 0.01; done"#,
         write_awaiting(a, uid, worktree.path(), vec![(me, other_birth)]);
         assert_eq!(settle(&real), Ok(true));
         assert!(has_valid_exit_record(a) && !is_awaiting_quiet(a));
-        assert_eq!(recorded_branch_tip(a).as_deref(), Some("at exit"));
+        assert_eq!(recorded_branch_tip(a), Some(Some("at exit".into())));
         // A scan that failed on one process's unreadable directory recorded
         // it: it holds by birth, though a fresh scan of the worktree (here,
         // empty) would now read it as quiet.

@@ -558,9 +558,10 @@ pub fn plan_queue(
                 .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
             // An attempt that is not recorded yet still has to be, even if its
             // fix was cleared. The run records it and dispatches nothing.
+            // It also deletes a fix that cannot be read.
             if succeeded
-                && remediate::active_remediation(db, &issue)?.is_none()
                 && !remediate::attempt_unrecorded(db, &issue)?
+                && remediate::active_remediation(db, &issue)?.is_none()
             {
                 defer(DeferReason::AlreadySucceeded);
                 continue;
@@ -1115,8 +1116,16 @@ mod tests {
             .unwrap();
         state.invocation_artifacts = Some(serde_json::from_str(&artifacts).unwrap());
         dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
-        // Without a fix armed: `remediate --clear` can have dropped it.
-        for (attempts, admitted) in [(1, true), (2, false)] {
+        // Without a fix armed: `remediate --clear` can have dropped it. Or it
+        // cannot be read.
+        let fix = remediate::remediation_key(&issue);
+        for (attempts, unreadable, admitted) in
+            [(1, true, true), (1, false, true), (2, false, false)]
+        {
+            remediate::clear_remediation(&db, &issue).unwrap();
+            if unreadable {
+                crate::autopilot::write_current(&db, &fix, "{").unwrap();
+            }
             put_status(&db, &issue, attempts, true);
             let backlog = [backlog(REPO, vec![ready(1)])];
             let plan = plan_queue(&db, &backlog, &empty_registry(), &config()).unwrap();
@@ -1125,6 +1134,9 @@ mod tests {
                 .iter()
                 .any(|d| d.reason == DeferReason::AlreadySucceeded);
             assert_eq!(!succeeded, admitted, "{:?}", plan.deferred);
+            // So the Lead pays for no advice on it.
+            let only_records = remediate::only_records_attempt(&db, &issue).unwrap();
+            assert_eq!(only_records, admitted);
         }
     }
 
