@@ -203,7 +203,12 @@ pub fn is_branch(repo_dir: &Path, name: &str) -> bool {
 /// bare issue number for the same reason [`super::dispatch::ic_name`] does:
 /// two repos with the same short name must never collide.
 pub fn branch_name(issue: &IssueRef) -> String {
-    format!("{BRANCH_PREFIX}/{}", issue.slug())
+    branch_for_slug(&issue.slug())
+}
+
+/// [`branch_name`] for an issue known only by its slug.
+pub(super) fn branch_for_slug(slug: &str) -> String {
+    format!("{BRANCH_PREFIX}/{slug}")
 }
 
 /// Whether a remote `url` names the GitHub repository `repo` (`owner/name`),

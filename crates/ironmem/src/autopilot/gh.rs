@@ -1546,6 +1546,9 @@ pub fn issue_comments(
 
 // ── rung 10: finding the PR an IC opened ────────────────────────────────
 
+/// How many PRs one listing reads.
+const PR_LIST_LIMIT: usize = 100;
+
 /// Fields [`pr_list_head_argv`] asks for.
 ///
 /// `headRefOid` is the load-bearing one: rung 6 refuses a merge unless the
@@ -1607,7 +1610,7 @@ pub(super) fn pr_list_fields(
         "--json".into(),
         fields.into(),
         "--limit".into(),
-        "100".into(),
+        PR_LIST_LIMIT.to_string(),
     ]
 }
 
@@ -1647,6 +1650,13 @@ pub fn parse_pr_list_head(stdout: &str) -> Result<Vec<PrForBranch>, MemoryError>
     let prs: Vec<Listed> = serde_json::from_str(stdout.trim()).map_err(|e| {
         MemoryError::Validation(format!("could not parse `gh pr list --json`: {e}"))
     })?;
+    // Forks' PRs could then have pushed this repository's own off the list.
+    if prs.len() >= PR_LIST_LIMIT {
+        return Err(MemoryError::Validation(format!(
+            "`gh pr list` returned {} PRs, so some can be missing",
+            prs.len()
+        )));
+    }
     Ok(prs
         .into_iter()
         .filter(|listed| listed.pr.number != 0 && !listed.from_fork)
@@ -3150,6 +3160,9 @@ mod tests {
             open_pr_for_branch(&mut listing(true), "owner/repo", "b").unwrap(),
             PrLookup::None
         );
+        let full = vec![r#"{"number":9,"isCrossRepository":true}"#; PR_LIST_LIMIT].join(",");
+        let mut gh = ScriptedGh::new(vec![Ok(GhOutput::ok(&format!("[{full}]")))]);
+        assert!(open_pr_for_branch(&mut gh, "owner/repo", "b").is_err());
     }
 
     #[test]

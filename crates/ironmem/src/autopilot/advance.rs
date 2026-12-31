@@ -1140,9 +1140,8 @@ fn reconcile_held(
     if !advance_would_track(db, issue)? {
         return Ok(None);
     }
-    let Some(green) = remediate::own_status(db, issue)?.and_then(|s| s.best_commit_sha) else {
-        return Ok(None);
-    };
+    // Unknown, the landing is recorded but the worktree stays.
+    let green = remediate::own_status(db, issue)?.and_then(|s| s.best_commit_sha);
     if dispatch_state::get_dispatch_state(db, issue)?
         .is_some_and(|s| s.phase() == Some(dispatch_state::DispatchPhase::PausedCompletionUnproven))
     {
@@ -1160,7 +1159,7 @@ fn reconcile_held(
         round_limit: None,
     };
     let Some((execution, head_sha, gate_green)) =
-        merge::reconcile_deep(db, gh_runner, &request, &green)?
+        merge::reconcile_deep(db, gh_runner, &request, green.as_deref())?
     else {
         return Ok(None);
     };
@@ -1170,7 +1169,7 @@ fn reconcile_held(
         issue_title: String::new(),
         repo_path: target.path.clone(),
         risk_label: None,
-        green_commit_sha: Some(green),
+        green_commit_sha: green,
     };
     // Another PR on the branch by now keeps the labels and the worktree.
     let label_cleared = execution.label_error.is_none() && !execution.branch_in_use;
@@ -1514,8 +1513,8 @@ fn advance_issue_with(
             }
             return Err(MemoryError::NotReady(format!(
                 "an attempt at the fix for PR #{} is not recorded yet. The Lead records it \
-                 when it next runs the issue. If it cannot, and no process remains, \
-                 `ironmem autopilot clear-dispatch {} {}` drops the attempt",
+                 when it next runs the issue. If the Lead does not run it, \
+                 `ironmem autopilot run` for {}#{} does",
                 fix.pr_number, candidate.issue.repo, candidate.issue.number
             )));
         }

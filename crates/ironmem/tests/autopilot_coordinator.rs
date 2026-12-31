@@ -5607,18 +5607,49 @@ fn a_human_told_by_the_merge_command_gets_a_new_review_after_a_requeue() {
 
 #[test]
 fn a_check_of_a_later_commit_does_not_clear_a_finding_when_the_push_is_undone() {
-    let f = Fixture::new("README.md");
-    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
-    let first = worktree::resolve_commit(&path, "HEAD").unwrap();
-    pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
-    f.run(false, &[]);
-    assert_eq!(f.latest().state, assessment::State::Held);
-    f.reviewer("muse", "documentation", "pass");
-    f.push("more.md", "main");
-    f.run(false, &f.check()[2..]);
-    assert_eq!(f.latest().state, assessment::State::Complete);
-    git(&path, &["reset", "-q", "--hard", &first]);
-    f.publish("main");
-    let step = f.full(true, &["--merge"]);
-    assert_held_unmerged(&f, &step);
+    // The setup that let the check run can stay when the push is undone.
+    for keep_setup in [false, true] {
+        let f = Fixture::new("README.md");
+        let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+        let first = worktree::resolve_commit(&path, "HEAD").unwrap();
+        pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
+        f.run(false, &[]);
+        assert_eq!(f.latest().state, assessment::State::Held);
+        f.reviewer("muse", "documentation", "pass");
+        f.push("more.md", "main");
+        f.run(false, &f.check()[2..]);
+        assert_eq!(f.latest().state, assessment::State::Complete);
+        git(&path, &["reset", "-q", "--hard", &first]);
+        f.publish("main");
+        let setup = f.check();
+        let mut args = vec!["--merge"];
+        if keep_setup {
+            args.extend(&setup[2..]);
+        }
+        let step = f.full(true, &args);
+        if keep_setup {
+            // Then the check runs again, on this commit.
+            assert_eq!(f.latest().key.head, first, "{step}");
+            let checks = &step["merge"]["evidence"]["checks"];
+            assert_eq!(checks[0]["outcome"], "not_reproduced", "{step}");
+        } else {
+            assert_held_unmerged(&f, &step);
+        }
+    }
+}
+
+#[test]
+fn the_merge_command_ends_the_fix_of_a_pr_that_is_no_longer_open() {
+    for state in ["MERGED", "CLOSED"] {
+        let f = Fixture::new("README.md");
+        f.run(false, &[]);
+        arm_for(&f, 42);
+        let view = fs::read_to_string(f.bin.join("view")).unwrap();
+        fs::write(f.bin.join("view"), view.replace("OPEN", state)).unwrap();
+        fs::write(f.bin.join("pr"), "[]").unwrap();
+        assert!(f.merge_output(&["--dry-run"]).status.success());
+        assert!(armed(&f), "a rehearsal changes nothing");
+        assert!(f.merge_output(&[]).status.success());
+        assert!(!armed(&f), "{state}");
+    }
 }

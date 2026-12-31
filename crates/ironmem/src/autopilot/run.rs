@@ -1019,11 +1019,11 @@ fn serialize_issue<S: serde::Serializer>(
 /// that satisfied a read-only gate without committing anything is a
 /// legitimate success, so an unreadable branch degrades to `None` rather than
 /// failing a run that otherwise succeeded.
-fn branch_tip(worktree: &Worktree) -> Option<String> {
-    read_branch_tip(&worktree.path, &worktree.branch).unwrap_or_else(|e| {
+pub(super) fn branch_tip(dir: &Path, branch: &str) -> Option<String> {
+    read_branch_tip(dir, branch).unwrap_or_else(|e| {
         tracing::warn!(
             error = %e,
-            branch = %worktree.branch,
+            branch,
             "autopilot could not read the issue branch's tip; the attempt is recorded without \
              its commit"
         );
@@ -1061,38 +1061,25 @@ fn read_branch_tip(dir: &Path, branch: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// The commit the issue branch pointed at when a recovered invocation ended.
-/// Someone can have added commits since, and its gate never saw those. `None`
-/// if git's reflog cannot tell, so the success then names no commit.
-fn branch_tip_at_end(worktree: &Worktree, artifacts: &InvocationArtifacts) -> Option<String> {
-    let ended = std::fs::symlink_metadata(&artifacts.exit_path)
-        .and_then(|meta| meta.modified())
-        .inspect_err(|error| tracing::warn!(%error, "cannot read when the invocation ended"))
-        .ok()?;
-    let ended = chrono::DateTime::<chrono::Utc>::from(ended).format("%Y-%m-%d %H:%M:%S +0000");
-    let mut command = std::process::Command::new(crate::launcher::cached_launcher("git"));
-    crate::git_env::scrub_git_environment(&mut command);
-    let output = command
-        .args([
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{}@{{{ended}}}", worktree.branch),
-        ])
-        .current_dir(&worktree.path)
-        .output()
-        .inspect_err(|error| tracing::warn!(%error, "git could not be run"))
-        .ok()?;
-    // Git only warns if the reflog starts later, and names its oldest commit.
-    if !output.status.success() || !output.stderr.is_empty() {
+/// The commit a recovered success is for: the one its supervisor recorded when
+/// the run ended. Someone can have committed since, and its gate never saw
+/// that. `None` if no commit was recorded, or if the branch no longer holds it:
+/// the signing guard checked the commits on the branch as it is now.
+fn recovered_commit(worktree: &Worktree, artifacts: &InvocationArtifacts) -> Option<String> {
+    let recorded = super::invocation::recorded_branch_tip(artifacts);
+    let held = recorded.filter(|tip| {
+        branch_tip(&worktree.path, &worktree.branch).is_some_and(|now| {
+            worktree::commit_is_ancestor(&worktree.path, tip, &now).unwrap_or(false)
+        })
+    });
+    if held.is_none() {
         tracing::warn!(
             branch = %worktree.branch,
-            detail = %worktree::bounded_stderr(&output.stderr),
-            "cannot tell which commit a recovered success is for; it is recorded without one"
+            "cannot tell which commit of the branch a recovered success is for; it is recorded \
+             without one"
         );
-        return None;
     }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!sha.is_empty()).then_some(sha)
+    held
 }
 
 /// How much of the model's own reason a `met` the guard refused keeps.
@@ -3219,8 +3206,8 @@ pub fn run_issue(
         .as_ref()
         .is_some_and(|s| s.phase() == Some(DispatchPhase::PausedSessionInUse));
     let mut recovered_outcome = None;
-    // The commit that outcome is for.
-    let mut recovered_commit = None;
+    // The invocation that outcome is from.
+    let mut recovered_artifacts = None;
     // A policy that cannot be read stops the run here, before recovery or
     // any dispatch: the guard would refuse every `met` as an infrastructure
     // failure, so a dispatch would be paid for and then discarded. So does a
@@ -3352,11 +3339,7 @@ pub fn run_issue(
             Recovered::Continue(outcome) => recovered_outcome = outcome,
         }
         if recovered_outcome.is_some() {
-            recovered_commit = claim
-                .state
-                .invocation_artifacts
-                .as_ref()
-                .and_then(|artifacts| branch_tip_at_end(worktree, artifacts));
+            recovered_artifacts.clone_from(&claim.state.invocation_artifacts);
         }
     }
     // Record a signing policy that is on before any dispatch, so an agent
@@ -4320,9 +4303,12 @@ pub fn run_issue(
             DispatchClassification::Met => {
                 let commit_sha = recorded_commit_sha.unwrap_or_else(|| {
                     if recovered {
-                        recovered_commit.take()
+                        // After the signing guard, so it covers this commit.
+                        recovered_artifacts
+                            .take()
+                            .and_then(|artifacts| recovered_commit(worktree, &artifacts))
                     } else {
-                        branch_tip(worktree)
+                        branch_tip(&worktree.path, &worktree.branch)
                     }
                 });
                 if !record_and_advance(
@@ -5901,34 +5887,31 @@ sleep 0.5
     }
     #[test]
     fn a_recovered_success_is_for_the_commit_its_invocation_ended_at() {
-        // Someone commits after the invocation ended, or git cannot tell when.
-        for (logged, moved) in [(true, true), (true, false), (false, true)] {
+        for case in ["same", "later", "rewritten", "unrecorded"] {
             let db = approved_db();
             let (_dir, wt) = fixture_worktree();
             let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
             let state = pending_invocation(Implementer::Codex, &db, &wt, None);
-            let exit = state.invocation_artifacts.unwrap().exit_path;
-            let after = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
-            std::fs::File::options()
-                .write(true)
-                .open(exit)
-                .unwrap()
-                .set_modified(after)
-                .unwrap();
-            if moved {
-                std::thread::sleep(std::time::Duration::from_millis(2100));
-                git_in(&wt.path, &["commit", "--allow-empty", "-m", "by hand"]);
+            let mut exit =
+                serde_json::json!({"exit_code":0,"timed_out":false,"limit_exceeded":null});
+            if case != "unrecorded" {
+                exit["branch_tip"] = gated.clone().into();
             }
-            if !logged {
-                let log = wt.path.join(".git/logs/refs/heads").join(&wt.branch);
-                std::fs::remove_file(log).unwrap();
+            let path = state.invocation_artifacts.unwrap().exit_path;
+            std::fs::write(path, exit.to_string()).unwrap();
+            let commit = |how: &str| git_in(&wt.path, &["commit", how, "--allow-empty", "-m", "x"]);
+            match case {
+                "later" => drop(commit("--quiet")),
+                "rewritten" => drop(commit("--amend")),
+                _ => {}
             }
             let mut d = cli_script(Implementer::Codex, vec![]);
             d.recovery = Some(InvocationRecovery::Finished(met()));
             let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
-            assert!(matches!(run.terminal, TerminalReason::Met { .. }));
+            assert!(matches!(run.terminal, TerminalReason::Met { .. }), "{case}");
             let status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
-            assert_eq!(status.best_commit_sha, logged.then_some(gated));
+            let known = matches!(case, "same" | "later");
+            assert_eq!(status.best_commit_sha, known.then_some(gated), "{case}");
         }
     }
 

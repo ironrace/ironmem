@@ -61,8 +61,8 @@ impl SnapshotKey {
         self.same_head_policy(live, true)
     }
 
-    /// Whether this is the same PR head. The risk a reviewer found in a commit
-    /// does not depend on the review settings or the base branch.
+    /// Whether this is the same PR head. What a review reported or lost about a
+    /// commit does not depend on the review settings or the base branch.
     pub(super) fn same_commit(&self, live: &Self) -> bool {
         self.head == live.head
     }

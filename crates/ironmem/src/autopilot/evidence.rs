@@ -564,7 +564,7 @@ pub(super) fn unverified_findings(
         } else {
             assessment::check_results(db, &a.key, round)?
         };
-        let at_head = a.key.same_head(key);
+        let at_head = a.key.same_commit(key);
         open.retain(|u| (u.at_head && !at_head) || !verified(&u.finding, &checks));
         open.extend(open_findings(&reviews, &checks).map(|f| Unverified {
             round,

@@ -658,7 +658,8 @@ pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryE
             dispatch_state::StateRead::Absent => false,
             dispatch_state::StateRead::Readable(state) => {
                 same_issue(&state.issue, issue)
-                    && (state.invocation_artifacts.is_some()
+                    && (state.phase() == Some(dispatch_state::DispatchPhase::Dispatching)
+                        || state.invocation_artifacts.is_some()
                         || state.session_claimed
                         || state.turn_n > 0)
             }
@@ -742,10 +743,6 @@ pub fn active_remediation(
     let Some(record) = get_remediation(db, issue)? else {
         return Ok(None);
     };
-    let current_commit = own_status(db, issue)?
-        .filter(|status| status.best_verdict == Some(AttemptOutcome::Success))
-        .and_then(|status| status.best_commit_sha);
-
     // A *newer* success than the one this was armed against means the IC
     // pushed a fix and the gate went green on it: the remediation is done,
     // and rung 10's pass will review the new head. Compared
@@ -754,13 +751,19 @@ pub fn active_remediation(
     // one commit is one commit, and reading it as two would keep a finished
     // remediation in force and re-dispatch against findings already fixed.
     //
-    // An unknown commit on either side answers "not moved". That keeps the
-    // remediation in force, which is the direction the attempt cap already
-    // bounds; the inverse would make remediation quietly inoperative for
-    // every issue whose success was recorded without a commit sha.
-    let superseded = match (record.armed_at_commit.as_deref(), current_commit.as_deref()) {
-        (Some(armed), Some(current)) => !armed.eq_ignore_ascii_case(current),
-        _ => false,
+    // If either commit is unknown, only a success recorded for an attempt
+    // after this was armed ends it. Without one it stays in force, which is the
+    // direction the attempt cap already bounds; the inverse would make
+    // remediation quietly inoperative for every issue whose success was
+    // recorded without a commit sha.
+    let status = own_status(db, issue)?.filter(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    let superseded = match status {
+        None => false,
+        Some(status) => match (&record.armed_at_commit, &status.best_commit_sha) {
+            (Some(armed), Some(current)) => !armed.eq_ignore_ascii_case(current),
+            _ => successes(db, issue)?
+                .any(|n| n > record.armed_after_attempts && n <= status.cumulative_attempt_n),
+        },
     };
     Ok((!superseded).then_some(record))
 }
@@ -815,7 +818,8 @@ pub fn attempts_charged(
 ) -> Result<u32, MemoryError> {
     let forgiven = super::retry::forgiven_through(db, issue)?;
     let original_work = if succeeded {
-        first_success_attempt(db, issue)?
+        successes(db, issue)?
+            .min()
             .filter(|&n| n <= cumulative_attempt_n)
             .unwrap_or(0)
     } else {
@@ -827,17 +831,17 @@ pub fn attempts_charged(
     ))
 }
 
-/// The attempt number on which the issue first recorded a success, if any.
+/// The attempts on which the issue recorded a success.
 ///
 /// Records are filtered to this issue, as [`super::retry::read_grant`] filters
 /// its grant: two repos whose names collide on one knowledge-graph entity
 /// would otherwise charge one issue's remediation for the other's attempts.
-fn first_success_attempt(db: &Database, issue: &IssueRef) -> Result<Option<u32>, MemoryError> {
-    Ok(lineage::attempts_for_issue(db, issue)?
+fn successes(db: &Database, issue: &IssueRef) -> Result<impl Iterator<Item = u32>, MemoryError> {
+    let issue = issue.clone();
+    Ok(lineage::attempts_for_issue(db, &issue)?
         .into_iter()
-        .filter(|attempt| attempt.issue == *issue && attempt.verdict == AttemptOutcome::Success)
-        .map(|attempt| attempt.attempt_n)
-        .min())
+        .filter(move |a| a.issue == issue && a.verdict == AttemptOutcome::Success)
+        .map(|attempt| attempt.attempt_n))
 }
 
 /// What [`arm_remediation`] was asked to arm.
@@ -1459,6 +1463,20 @@ is done and rung 10 reviews the new head"
             "one commit spelled two ways is one commit; reading it as two \
 would re-dispatch against findings that were already fixed"
         );
+    }
+
+    #[test]
+    fn a_newer_success_ends_the_fix_even_if_either_commit_is_unknown() {
+        for (armed_at, newer) in [(Some(HEAD), None), (None, Some(HEAD)), (None, None)] {
+            let db = db();
+            succeeded(&db, 2, armed_at);
+            arm(&db, HEAD, Some("f"), 5);
+            // A failed attempt first.
+            spent(&db, 3, armed_at);
+            assert!(active_remediation(&db, &issue()).unwrap().is_some());
+            succeeded(&db, 4, newer);
+            assert!(active_remediation(&db, &issue()).unwrap().is_none());
+        }
     }
 
     #[test]

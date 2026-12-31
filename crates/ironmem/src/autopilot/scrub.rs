@@ -73,9 +73,11 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// the only reliable signal this module has for "the value contains
 /// whitespace"; an unquoted multi-word value has no such marker and is out
 /// of scope here.
+///
+/// The key can be quoted too, as in JSON, and that JSON can be in a string.
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
     )
     .unwrap()
 });
@@ -84,7 +86,7 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// prefix so an outer label cannot consume the key in `secret: KEY = value`.
 static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*",
+        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\\?["']?\s*[:=]\s*"#,
     )
     .unwrap()
 });
@@ -213,8 +215,10 @@ static UNBOUNDED_RES: LazyLock<Vec<(Regex, NextStart)>> = LazyLock::new(|| {
 
 /// [`BARE_KEY_RE`] without its word boundary, and with any suffix.
 static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*")
-        .unwrap()
+    Regex::new(
+        r#"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*[:=]\s*"#,
+    )
+    .unwrap()
 });
 
 /// Drop hidden characters, so that no output needs to. Call it before
@@ -529,6 +533,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_quoted_key_names_a_credential_too() {
+        for text in [
+            r#"{"password":"abcdefgh"} end"#,
+            r#"{'db_password' : 'abc defgh'} end"#,
+            r#"{\"api_key\":\"abcdefgh\"} end"#,
+        ] {
+            let (clean, redacted) = scrub_secrets(text);
+            assert!(redacted && !clean.contains("defgh"), "{clean}");
+            assert!(clean.ends_with(" end"), "{clean}");
+        }
+    }
+
+    #[test]
     fn hidden_characters_neither_split_nor_hide_the_start_of_a_secret() {
         // Built here so that no scanner takes it for a real key.
         let body: String = ('a'..='r')
@@ -553,6 +570,7 @@ mod tests {
             "x\u{200b}KEY=\"1 2\u{200b}KEY=3\"abcdefgh end".to_string(),
             "TO\u{200b}KEN: Bearer abcdefgh1234 end".to_string(),
             "TO\u{200b}KEN: Basic abcdefgh1234 end".to_string(),
+            "{\"pass\u{200b}word\":\"abcdefgh\"} end".to_string(),
             format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
         ]
         .into_iter()

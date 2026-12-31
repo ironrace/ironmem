@@ -841,6 +841,11 @@ struct ExitRecord {
     /// trusted and its process never counts as a success. Omitted otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unobserved_root: bool,
+    /// The commit the issue branch pointed at when the root exited, so that a
+    /// recovered success is for the commit its gate saw, whatever was
+    /// committed since. Omitted if it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch_tip: Option<String>,
 }
 
 /// The completion an awaiting-quiet record holds back, with what the
@@ -1061,7 +1066,14 @@ fn exit_record(
         launch_failure,
         awaiting_quiet: None,
         unobserved_root: false,
+        branch_tip: None,
     }
+}
+
+/// The commit an ended invocation left its issue branch at, if its supervisor
+/// recorded one.
+pub(super) fn recorded_branch_tip(a: &InvocationArtifacts) -> Option<String> {
+    read_exit_record(a).ok().flatten()?.branch_tip
 }
 
 /// Tests' entry point: no shared-daemon socket, so every descendant is owned.
@@ -1541,6 +1553,9 @@ fn finish_supervised(
     limit_exceeded: Option<String>,
     quiet: QuietScan<'_>,
 ) -> Result<DispatchOutcome, MemoryError> {
+    // First, before anyone else can commit.
+    let branch_tip = super::process_tree::marker_issue_slug(&a.schema_path)
+        .and_then(|slug| super::run::branch_tip(repo, &super::worktree::branch_for_slug(slug)));
     // Catch an artifact that crossed the limit just before process exit.
     let limit_exceeded = limit_exceeded.or_else(|| limits(cli, a));
     // A root gone before the first sample was never seen with children, so
@@ -1587,6 +1602,7 @@ fn finish_supervised(
         record.expected_model = Some(spec.model.clone());
     }
     record.unobserved_root = unobserved_root;
+    record.branch_tip = branch_tip;
     if let super::process_tree::Quiet::Held(hold) = quiet {
         return Err(hold_for_quiet(cli.label(), a, record, &hold));
     }
@@ -3313,6 +3329,31 @@ exit {code}"#
 
     #[cfg(unix)]
     #[test]
+    fn the_exit_record_names_the_commit_the_run_left_its_branch_at() {
+        let (dir, s) = setup();
+        let run = |args: &[&str]| super::super::test_git::run(dir.path(), args);
+        for (key, value) in [("user.name", "t"), ("user.email", "t@example.test")] {
+            run(&["config", key, value]);
+        }
+        let branch = super::super::worktree::branch_name(&IssueRef::new("owner/repo", 42));
+        run(&["checkout", "-q", "-b", &branch]);
+        run(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let tip = run(&["rev-parse", "HEAD"]);
+        let o = run_supervised_bounded(
+            &binary(dir.path(), &script(&observable(""), 0)),
+            dir.path(),
+            &s,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(o.is_met(), "{o:?}");
+        run(&["commit", "-q", "--allow-empty", "-m", "two"]);
+        let a = s.invocation_artifacts.as_ref().unwrap();
+        assert_eq!(recorded_branch_tip(a), Some(tip));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn large_journal_does_not_deadlock_and_limits_kill_with_scrubbed_bounded_reason() {
         let (dir, s) = setup();
         let extra = "i=0; while [ \"$i\" -lt 3000 ]; do printf '%s\\n' '{\"type\":\"item.completed\",\"item\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}'; i=$((i+1)); done";
@@ -3748,6 +3789,7 @@ while [ ! -s escaped.pid ]; do sleep 0.01; done"#,
             scan_failed: None,
             reason: "fixture".into(),
         };
+        record.branch_tip = Some("at exit".into());
         await_quiet(&mut record, &hold);
         persist_exit(a, &record).unwrap();
     }
@@ -3820,6 +3862,7 @@ while [ ! -s escaped.pid ]; do sleep 0.01; done"#,
         write_awaiting(a, uid, worktree.path(), vec![(me, other_birth)]);
         assert_eq!(settle(&real), Ok(true));
         assert!(has_valid_exit_record(a) && !is_awaiting_quiet(a));
+        assert_eq!(recorded_branch_tip(a).as_deref(), Some("at exit"));
         // A scan that failed on one process's unreadable directory recorded
         // it: it holds by birth, though a fresh scan of the worktree (here,
         // empty) would now read it as quiet.

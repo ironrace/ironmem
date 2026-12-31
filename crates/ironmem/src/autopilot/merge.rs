@@ -602,8 +602,21 @@ pub fn standalone(
     settings: &super::coordinator::Settings,
 ) -> Result<MergeExecution, MemoryError> {
     let _lock = super::issue_lock::lock_for_run(source, request.issue)?;
-    execute_live(db, gh, request, source, settings, None)
-        .map_err(super::coordinator::without_record_contents)
+    let execution = execute_live(db, gh, request, source, settings, None)
+        .map_err(super::coordinator::without_record_contents)?;
+    // `advance` may not list the issue again, and a later run would pay for a
+    // fix that nobody needs. Not propagated: the merge itself is finished.
+    let ended = execution.outcome.landed()
+        || matches!(execution.outcome.hold(), Some(MergeHold::PrNotOpen { .. }));
+    if ended && !request.dry_run {
+        if let Err(error) =
+            super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)
+        {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %request.issue.canonical(), %error, "could not end the fix of a PR that ended");
+        }
+    }
+    Ok(execution)
 }
 
 pub(super) fn execute_live(
@@ -2245,7 +2258,7 @@ pub(super) fn reconcile_deep(
     db: &Database,
     gh: &mut dyn GhRunner,
     request: &MergeRequest,
-    green: &str,
+    green: Option<&str>,
 ) -> Result<Option<(MergeExecution, String, bool)>, MemoryError> {
     // A standalone merge can observe the human landing without asserting
     // --gate-green. Its AlreadyMerged record describes the label attempt,
@@ -2279,7 +2292,8 @@ pub(super) fn reconcile_deep(
         return Ok(None);
     }
     let head_sha = pr.head_ref_oid.clone();
-    let gate_green = green == head_sha && previous.head_sha.as_ref() == Some(&head_sha);
+    let gate_green =
+        green == Some(head_sha.as_str()) && previous.head_sha.as_ref() == Some(&head_sha);
     let confirmed = MergeRequest {
         gate_green,
         ..*request
