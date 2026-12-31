@@ -804,11 +804,27 @@ pub fn issue_labels(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Vec<Strin
 }
 
 /// Refuse an issue that is not queued for Autopilot now, whatever an earlier
-/// listing said.
+/// listing said: one that closed, or that is no longer only `agent:ready`.
 pub(super) fn require_ready(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<(), MemoryError> {
-    let labels = issue_labels(gh, issue)
-        .map_err(|e| MemoryError::NotReady(format!("cannot read the labels again: {e}")))?;
-    if super::labels::eligibility(&labels).is_eligible() {
+    #[derive(Deserialize)]
+    struct Issue {
+        state: String,
+    }
+    let mut argv = issue_view_labels_argv(issue);
+    if let Some(fields) = argv.last_mut() {
+        fields.push_str(",state");
+    }
+    let mut read = || -> Result<(Issue, Vec<String>), MemoryError> {
+        let out = gh.run(&argv)?;
+        let text = out.require_success(
+            &format!("gh issue view {}", issue.canonical()),
+            GhFailure::NotFound,
+        )?;
+        Ok((serde_json::from_str(text)?, parse_issue_labels(text)?))
+    };
+    let (now, labels) =
+        read().map_err(|e| MemoryError::NotReady(format!("cannot read the issue again: {e}")))?;
+    if now.state.eq_ignore_ascii_case("open") && super::labels::eligibility(&labels).is_eligible() {
         return Ok(());
     }
     Err(MemoryError::NotReady(format!(

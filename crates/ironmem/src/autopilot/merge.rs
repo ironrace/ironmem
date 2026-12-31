@@ -614,6 +614,22 @@ pub fn standalone(
     Ok(execution)
 }
 
+/// Refuse to go on with an issue that a person took back since the pass listed
+/// it, or whose repository's gate is no longer approved.
+pub(super) fn still_queued(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+) -> Result<(), MemoryError> {
+    if !super::gate_config::is_gate_config_approved(db, &issue.repo)? {
+        return Err(MemoryError::NotReady(format!(
+            "the gate of {} is no longer approved",
+            issue.repo
+        )));
+    }
+    gh::require_ready(gh, issue)
+}
+
 fn end_landed_fix(db: &Database, request: &MergeRequest) {
     if let Err(error) =
         super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)
@@ -819,14 +835,18 @@ fn execute_live_once(
         let live = confirmed
             .as_ref()
             .ok_or_else(|| MemoryError::Validation("the snapshot was not confirmed".into()))?;
+        // Reviews can take long enough for a person to take the issue back.
+        // One who runs `merge` by hand has already decided. This comes first,
+        // so that nothing is between the last look at the base and the merge.
+        let queued = match advance_snapshot {
+            Some(_) => still_queued(db, gh, request.issue),
+            None => Ok(()),
+        };
         match live
             .live(gh, request.issue)
             .map_err(|e| MemoryError::NotReady(e.to_string()))?
         {
-            // Reviews can take long enough for a person to take the issue back.
-            // One who runs `merge` by hand has already decided.
-            Live::Unchanged if advance_snapshot.is_some() => gh::require_ready(gh, request.issue),
-            Live::Unchanged => Ok(()),
+            Live::Unchanged => queued,
             Live::NotOpen => Err(no_longer_open(&live.key().head)),
             Live::BaseMoved | Live::Changed => Err(MemoryError::NotReady(
                 "The PR changed just before the merge. Run the command again".into(),

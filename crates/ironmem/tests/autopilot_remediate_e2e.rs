@@ -106,7 +106,7 @@ case "$1 $2" in
   "pr list")    cat "$AP_FIXTURES/pr_list.json"; exit 0 ;;
   "pr view")    cat "$AP_FIXTURES/pr_view.json"; exit 0 ;;
   "pr merge")   echo "merged"; exit 0 ;;
-  "issue view") echo '{"labels":[{"name":"agent:ready"}]}'; exit 0 ;;
+  "issue view") echo '{"state":"OPEN","labels":[{"name":"agent:ready"}]}'; exit 0 ;;
   "issue edit") exit 0 ;;
   "issue comment") exit 0 ;;
 esac

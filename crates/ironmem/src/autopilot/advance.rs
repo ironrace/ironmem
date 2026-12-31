@@ -1249,11 +1249,11 @@ fn took_a_step(advanced: &Advanced) -> bool {
         return true;
     }
     // A pass that could only report saved votes again, because it could not
-    // finish their round, bought nothing. Charging it would let a few such
+    // finish their round, or could not afford a review, bought nothing. Charging it would let a few such
     // issues starve every other PR.
     if advanced.review.as_ref().is_some_and(|r| {
         // Focused checks can take twenty minutes, so running one is charged.
-        r.retry.is_some() && !r.dispatched() && !r.checked
+        (r.retry.is_some() || r.refusal.is_some()) && !r.dispatched() && !r.checked
     }) && advanced.merge.is_none()
     {
         return false;
@@ -1480,7 +1480,7 @@ fn advance_issue_with(
     // A person or another pass can have taken the issue out of the queue since
     // this pass listed it. Reviewing or merging its PR now would undo that.
     if issue_lock.is_some() && snapshot.is_some() {
-        gh::require_ready(gh_runner, &candidate.issue)?;
+        merge::still_queued(db, gh_runner, &candidate.issue)?;
     }
     // The Lead can have recorded a green commit while this pass was busy with
     // another issue. Judging the PR by the old one would block it.
@@ -1963,6 +1963,17 @@ fn carry_forward(
             .is_some_and(|retry| retry.reason != review::RetryReason::PrNotOpen)
     }) {
         return Ok(());
+    }
+    // A review can take long enough for a person to take the issue back. Then
+    // arm no fix and write no hold. A PR that ended is still recorded.
+    if !config.dry_run
+        && snapshot.is_some()
+        && advanced
+            .review
+            .as_ref()
+            .is_some_and(|r| (r.dispatched() || r.checked) && r.retry.is_none())
+    {
+        merge::still_queued(db, gh_runner, &candidate.issue)?;
     }
     if obsolete_fix {
         // One armed for an earlier head too, if this review passed what a push
@@ -2970,7 +2981,7 @@ mod tests {
         let issue = IssueRef::new(REPO, 7);
         for (dispatched, checked) in [(false, false), (false, true), (true, false)] {
             let outcome = review::ReviewOutcome::did_not_run();
-            let advanced = Advanced {
+            let mut advanced = Advanced {
                 issue: issue.clone(),
                 dispatch_class: "documentation".into(),
                 step: AdvanceStep::Review {
@@ -3003,6 +3014,11 @@ mod tests {
                 cleanup: None,
                 merge: None,
             };
+            assert_eq!(took_a_step(&advanced), dispatched || checked);
+            // The same for one that the day's budget refused.
+            let review = advanced.review.as_mut().unwrap();
+            review.retry = None;
+            review.refusal = Some(review::ReviewRefusal::ReservationExpired);
             assert_eq!(took_a_step(&advanced), dispatched || checked);
         }
     }

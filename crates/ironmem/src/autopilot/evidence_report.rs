@@ -139,7 +139,7 @@ impl Report {
         }
         // An earlier reviewer described this defect, and only now did its check
         // reproduce it. The fix needs that description.
-        let described = evidence::unverified_findings(db, &a.key, a.round.saturating_sub(1))?;
+        let described = evidence::unsettled_findings(db, &a.key, a.round.saturating_sub(1))?;
         for check in &mut report.checks {
             if check.outcome == Outcome::Reproduced && check.replayed_findings.is_empty() {
                 check.replayed_findings.extend(
@@ -173,7 +173,7 @@ impl Report {
                     continue;
                 };
                 check.replayed_findings.extend(
-                    evidence::unverified_findings(db, &old.verification.key, index as u64)?
+                    evidence::unsettled_findings(db, &old.verification.key, index as u64)?
                         .into_iter()
                         .map(|open| open.finding)
                         .filter(|f| f.proposed_checks.contains(&old.check.name)),

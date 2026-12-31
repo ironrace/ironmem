@@ -60,7 +60,7 @@ case "$1 $2" in
   "pr list") case "$*" in *"--state all"*) echo "[$(cat "$FIX/view")]" ;; *) cat "$FIX/pr";; esac;;
   "pr view") cat "$FIX/view";;
   "repo view") echo '{"defaultBranchRef":{"name":"main"}}';;
-  "issue view") if [ -e "$FIX/blocked" ]; then echo '{"labels":[{"name":"agent:blocked"}]}';exit 0;fi;echo '{"labels":[{"name":"agent:ready"}]}';;
+  "issue view") if [ -e "$FIX/blocked" ]; then echo '{"state":"OPEN","labels":[{"name":"agent:blocked"}]}';exit 0;fi;state=OPEN;[ ! -e "$FIX/closed_late" ]||state=CLOSED;echo '{"state":"'$state'","labels":[{"name":"agent:ready"}]}';;
   *) echo '[[]]';;
 esac
 "#,
@@ -4125,22 +4125,39 @@ fn a_saved_pass_does_not_make_a_closed_pr_eligible() {
 
 #[test]
 fn a_defect_reproduced_later_keeps_its_first_description() {
-    let f = Fixture::new("bad.md");
-    pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
-    f.run(false, &[]);
-    assert_eq!(f.latest().state, assessment::State::Held);
-    f.reviewer("muse", "documentation", "pass");
-    let mut args = f.check().to_vec();
-    args.push("--remediate");
-    args[1] = r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
-    let step = f.full(true, &args);
-    assert_eq!(step["remediation"]["arm"], "armed", "{step}");
-    let fix = remediate::active_remediation(&f.database(), &IssueRef::new(REPO, 17))
-        .unwrap()
-        .unwrap();
-    let findings = fix.findings.unwrap();
-    for item in ["README.md:7", "one day", "zero days"] {
-        assert!(findings.contains(item), "missing {item}");
+    // The first vote passed the PR or asked for changes.
+    for objects in [false, true] {
+        let f = Fixture::new("bad.md");
+        pass_with_unverified_finding(&f, "documentation", &["checks::smoke"]);
+        if objects {
+            let path = f.bin.join("muse");
+            let muse = fs::read_to_string(&path).unwrap();
+            let objection = muse.replace(
+                r#"\"verdict\":\"pass\""#,
+                r#"\"verdict\":\"needs_changes\""#,
+            );
+            assert_ne!(muse, objection);
+            executable(&path, &objection);
+        }
+        f.run(false, &[]);
+        if objects {
+            snapshot_with_new_base(&f);
+        } else {
+            assert_eq!(f.latest().state, assessment::State::Held);
+        }
+        f.reviewer("muse", "documentation", "pass");
+        let mut args = f.check().to_vec();
+        args.push("--remediate");
+        args[1] = r##"{"name":"checks::smoke","file":{"path":"tests/repro.rs","source":"mod checks { #[test] fn smoke() {assert!(std::path::Path::new(\"fix.md\").exists());} }"}}"##;
+        let step = f.full(true, &args);
+        assert_eq!(step["remediation"]["arm"], "armed", "{step}");
+        let fix = remediate::active_remediation(&f.database(), &IssueRef::new(REPO, 17))
+            .unwrap()
+            .unwrap();
+        let findings = fix.findings.unwrap();
+        for item in ["README.md:7", "one day", "zero days"] {
+            assert!(findings.contains(item), "missing {item}");
+        }
     }
 }
 
@@ -5756,6 +5773,35 @@ fn an_issue_taken_back_during_the_pass_is_left_alone() {
         assert_eq!(f.log().is_empty(), !during_review);
         let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
         assert!(!calls.contains("pr merge"), "{calls}");
+    }
+}
+
+#[test]
+fn a_review_acts_on_nothing_once_its_issue_or_gate_is_withdrawn() {
+    for verdict in ["pass", "needs_changes"] {
+        for cause in ["blocked", "closed_late", "gate"] {
+            let f = Fixture::new("README.md");
+            f.reviewer("muse", "documentation", verdict);
+            let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+            let withdraw = if cause == "gate" {
+                format!(
+                    "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.state', 'pending', '\\$.approved_at', NULL) WHERE json_extract(content, '\\$.state') = 'approved';\"",
+                    f.db.display()
+                )
+            } else {
+                format!("touch \"$dir/{cause}\"")
+            };
+            executable(&f.bin.join("muse"), &format!("{muse}{withdraw}\n"));
+            let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+            let problems = result["problems"].to_string();
+            assert!(problems.contains("no longer"), "{cause}: {result}");
+            assert_eq!(f.log(), "muse\n");
+            assert!(!armed(&f), "{cause}: {result}");
+            let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+            for write in ["pr merge", "issue edit", "issue comment"] {
+                assert!(!calls.contains(write), "{cause}: {calls}");
+            }
+        }
     }
 }
 

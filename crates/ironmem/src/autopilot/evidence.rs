@@ -555,6 +555,18 @@ pub(super) fn unverified_findings(
     key: &super::snapshot::SnapshotKey,
     through: u64,
 ) -> Result<Vec<Unverified>, crate::error::MemoryError> {
+    let mut open = unsettled_findings(db, key, through)?;
+    open.retain(|u| !u.objection || (u.at_head && u.round < through));
+    Ok(open)
+}
+
+/// The same with every finding from a vote that asked for changes. They do not
+/// all hold the PR, but they describe what a check reproduces later.
+pub(super) fn unsettled_findings(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Vec<Unverified>, crate::error::MemoryError> {
     use crate::autopilot::assessment;
     let mut open: Vec<Unverified> = vec![];
     for round in 1..=through {
@@ -583,7 +595,6 @@ pub(super) fn unverified_findings(
             );
         }
     }
-    open.retain(|u| !u.objection || (u.at_head && u.round < through));
     Ok(open)
 }
 

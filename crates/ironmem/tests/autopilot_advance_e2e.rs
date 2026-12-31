@@ -122,7 +122,7 @@ case "$1 $2" in
       echo "repo view wants the repo positionally, got: $*" >&2; exit 1
     fi
     cat "$AP_FIXTURES/repo_view.json"; exit 0 ;;
-  "issue view") echo '{"labels":[{"name":"agent:ready"}]}'; exit 0 ;;
+  "issue view") echo '{"state":"OPEN","labels":[{"name":"agent:ready"}]}'; exit 0 ;;
   "issue edit") exit 0 ;;
   "issue comment") exit 0 ;;
 esac
