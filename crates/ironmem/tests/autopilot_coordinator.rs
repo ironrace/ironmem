@@ -1945,7 +1945,7 @@ fn deep_remediation_uses_whole_objections_and_links_omitted_ones() {
                 .unwrap();
         assert!(
             brief.chars().count() <= 1200 && !brief.contains("reason truncated"),
-            "{brief}"
+            "too long or truncated"
         );
         assert!(brief.contains("End of claude objection."));
         if repeats == 30 {
@@ -4140,7 +4140,7 @@ fn a_defect_reproduced_later_keeps_its_first_description() {
         .unwrap();
     let findings = fix.findings.unwrap();
     for item in ["README.md:7", "one day", "zero days"] {
-        assert!(findings.contains(item), "missing {item}: {findings}");
+        assert!(findings.contains(item), "missing {item}");
     }
 }
 
@@ -4297,6 +4297,22 @@ fn a_pr_that_ends_between_reviewers_is_recorded_without_paying_for_another() {
         assert_eq!(step["review"]["retry"]["reason"], "pr_not_open", "{step}");
         assert_eq!(step["merge"]["outcome"], outcome, "{step}");
     }
+}
+
+#[test]
+fn the_text_output_has_the_reason_of_a_vote_that_was_not_saved() {
+    let f = Fixture::new("billing.rs");
+    f.reviewer("muse", "documentation", "needs_changes");
+    sql(
+        &f,
+        "CREATE TRIGGER reject_muse BEFORE INSERT ON drawers
+         WHEN NEW.content LIKE '%muse independent%'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    );
+    let out = f.command(false, &[]).output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("muse independent"), "{text}");
 }
 
 #[test]
@@ -4604,7 +4620,7 @@ fn a_defect_that_survives_its_fix_keeps_its_first_description() {
         .unwrap();
     let findings = fix.findings.unwrap();
     for item in ["README.md:7", "one day", "zero days", "cross midnight"] {
-        assert!(findings.contains(item), "missing {item}: {findings}");
+        assert!(findings.contains(item), "missing {item}");
     }
 }
 
@@ -4990,7 +5006,7 @@ fn a_defect_that_a_set_aside_review_cleared_keeps_its_description() {
         .unwrap()
         .unwrap();
     let findings = fix.findings.unwrap();
-    assert!(findings.contains("README.md:7"), "{findings}");
+    assert!(findings.contains("README.md:7"));
 }
 
 #[test]
@@ -5715,27 +5731,49 @@ fn a_pr_waits_if_the_lead_finished_another_commit_meanwhile() {
 }
 
 #[test]
-fn a_hold_from_an_overlapping_pass_is_not_undone() {
-    let f = Fixture::new("billing.rs");
-    f.full(true, &["--merge"]);
-    assert!(f.bin.join("blocked").exists());
-    let paid = f.log();
-    fs::remove_file(f.bin.join("blocked")).unwrap();
-    // As if that hold was recorded after this pass listed the issue. The new
-    // base would otherwise start a new review.
-    snapshot_with_new_base(&f);
-    let latest =
-        "(SELECT rowid FROM triples WHERE predicate = 'has_merge' ORDER BY rowid DESC LIMIT 1)";
-    race(
-        &f,
-        &format!("UPDATE triples SET rowid = (SELECT MAX(rowid) + 1 FROM triples) WHERE rowid = {latest};"),
+fn an_issue_taken_back_during_the_pass_is_left_alone() {
+    // After the pass listed it, or while its review ran.
+    for during_review in [false, true] {
+        let f = Fixture::new("README.md");
+        if during_review {
+            let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+            executable(
+                &f.bin.join("muse"),
+                &format!("{muse}touch \"$dir/blocked\"\n"),
+            );
+        } else {
+            let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+            let raced = gh.replace(
+                r#""api graphql") cat"#,
+                r#""api graphql") touch "$FIX/blocked"; cat"#,
+            );
+            assert_ne!(gh, raced);
+            executable(&f.bin.join("gh"), &raced);
+        }
+        let result = advance_with_problems(&f, &["--merge"]);
+        let problems = result["problems"].to_string();
+        assert!(problems.contains("no longer queued"), "{result}");
+        assert_eq!(f.log().is_empty(), !during_review);
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert!(!calls.contains("pr merge"), "{calls}");
+    }
+}
+
+#[test]
+fn a_failed_landing_comment_does_not_leave_a_fix_armed() {
+    let f = Fixture::new("README.md");
+    arm_for(&f, 42);
+    let view = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("view"), view.replace("OPEN", "MERGED")).unwrap();
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let failing = gh.replace(
+        r#"  "issue edit")"#,
+        "  \"issue comment\") exit 1;;\n  \"issue edit\")",
     );
-    let result = advance_with_problems(&f, &["--merge"]);
-    assert!(
-        result["problems"].to_string().contains("to a human"),
-        "{result}"
-    );
-    assert_eq!(f.log(), paid);
+    assert_ne!(gh, failing);
+    executable(&f.bin.join("gh"), &failing);
+    assert!(!f.merge_output(&[]).status.success());
+    assert!(!armed(&f));
 }
 
 #[test]

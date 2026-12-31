@@ -87,13 +87,21 @@ pub(super) fn storage_key(a: &Assessment) -> String {
     )
 }
 
+/// The hosted vote. Its reason can be from before a rule that would have
+/// removed something.
+fn hosted(a: &Assessment) -> Option<assessment::HostedReview> {
+    let mut hosted = a.hosted.clone()?;
+    hosted.reason = clean(&hosted.reason);
+    Some(hosted)
+}
+
 impl Report {
     /// What is known without reading the round's evidence, for a review that
     /// was paid for and whose evidence cannot be read back.
     pub(super) fn without_evidence(a: &Assessment) -> Self {
         Self {
             drawer_id: None,
-            hosted: a.hosted.clone(),
+            hosted: hosted(a),
             failures: a.failures.clone(),
             round: a.round,
             tier: a.tier,
@@ -305,7 +313,7 @@ impl Report {
         Ok((
             Report {
                 drawer_id: super::read_current(db, &storage_key(a))?.map(|d| d.id),
-                hosted: a.hosted.clone(),
+                hosted: hosted(a),
                 failures: a.failures.clone(),
                 round: a.round,
                 tier: a.tier,

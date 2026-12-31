@@ -389,10 +389,13 @@ fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, Memo
         // without a readable owner can be replaced.
         .and_then(|drawer| serde_json::from_str::<serde_json::Value>(&drawer.content).ok())
         .and_then(|body| {
-            Some(IssueRef::new(
-                body["repo"].as_str()?,
-                body["issue"].as_u64()?,
-            ))
+            let (repo, number) = match &body {
+                serde_json::Value::Array(fields) => (fields.first()?, fields.get(1)),
+                _ => (&body["repo"], body.get("issue")),
+            };
+            // The key they share ends in the number, so a broken one is ours.
+            let number = number.and_then(|n| n.as_u64()).unwrap_or(issue.number);
+            Some(IssueRef::new(repo.as_str()?, number))
         })
         .filter(|owner| !same_issue(owner, issue)))
 }
@@ -1499,6 +1502,22 @@ is done and rung 10 reviews the new head"
             "one commit spelled two ways is one commit; reading it as two \
 would re-dispatch against findings that were already fixed"
         );
+    }
+
+    #[test]
+    fn a_damaged_fix_of_another_repository_is_not_deleted() {
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        let key = remediation_key(&ours);
+        let db = db();
+        for (record, kept) in [
+            (r#"{"repo":"a/b-c","issue":"7"}"#, true),
+            (r#"["a/b-c",7]"#, true),
+            (r#"{"repo":"a-b/c","issue":"7"}"#, false),
+        ] {
+            super::super::write_current(&db, &key, record).unwrap();
+            assert_eq!(key, remediation_key(&theirs));
+            assert_eq!(clear_remediation(&db, &ours).unwrap(), !kept, "{record}");
+        }
     }
 
     #[test]

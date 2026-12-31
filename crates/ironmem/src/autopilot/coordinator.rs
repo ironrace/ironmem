@@ -38,7 +38,7 @@ const NOT_RECHECKED: &str = "PR could not be read again after its last review";
 const KEEPS_CHANGING: &str = "PR or its base changed during too many reviews in a row";
 
 /// A reviewer may have finished without its vote being saved.
-const REVIEW_INTERRUPTED: &str = "review interrupted";
+pub(super) const REVIEW_INTERRUPTED: &str = "review interrupted";
 /// Written before a check runs and removed with its saved result. If it is
 /// still there, the check may have reproduced a defect that nobody recorded.
 const CHECK_INTERRUPTED: &str = "no saved result from a run of";
@@ -1339,16 +1339,22 @@ fn run_round(
         report.decision = retry.reason.label().into();
         // The command reports the retry separately. Keep paid reasons visible
         // even when the reviewer supplied no structured findings.
-        outcome.reason = outcome
-            .reason
-            .or_else(|| a.hosted.as_ref().map(|h| h.reason.clone()))
+        // One that was not saved is only here.
+        let reasons = evidence::review_reasons(
+            report
+                .reviewers
+                .iter()
+                .map(|v| (v.slot, v.verdict, v.reason.as_str())),
+        );
+        outcome.reason = Some(reasons)
+            .filter(|reasons| !reasons.is_empty())
+            .or_else(|| report.hosted.as_ref().map(|h| h.reason.clone()))
             .or_else(|| p.unsaved_hosted.take().map(|(_, reason)| reason))
-            .or_else(|| report.reviewers.first().map(|v| v.reason.clone()))
             .or_else(|| Some(retry.detail.clone()));
     } else if let Some(hosted) = &a.hosted {
         outcome.verdict = (!outdated(&a)).then_some(hosted.verdict);
         outcome.process_success = true;
-        outcome.reason = Some(hosted.reason.clone());
+        outcome.reason = report.hosted.as_ref().map(|h| h.reason.clone());
         outcome.timed_out = false;
     } else if !a.missing_or_skipped.is_empty() {
         outcome.reason = Some(a.missing_or_skipped.join("; "));

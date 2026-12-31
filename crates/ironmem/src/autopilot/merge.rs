@@ -609,14 +609,18 @@ pub fn standalone(
     let ended = execution.outcome.landed()
         || matches!(execution.outcome.hold(), Some(MergeHold::PrNotOpen { .. }));
     if ended && !request.dry_run {
-        if let Err(error) =
-            super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)
-        {
-            let error = super::coordinator::without_record_contents(error);
-            tracing::warn!(issue = %request.issue.canonical(), %error, "could not end the fix of a PR that ended");
-        }
+        end_landed_fix(db, request);
     }
     Ok(execution)
+}
+
+fn end_landed_fix(db: &Database, request: &MergeRequest) {
+    if let Err(error) =
+        super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)
+    {
+        let error = super::coordinator::without_record_contents(error);
+        tracing::warn!(issue = %request.issue.canonical(), %error, "could not end the fix of a PR that ended");
+    }
 }
 
 pub(super) fn execute_live(
@@ -819,6 +823,9 @@ fn execute_live_once(
             .live(gh, request.issue)
             .map_err(|e| MemoryError::NotReady(e.to_string()))?
         {
+            // Reviews can take long enough for a person to take the issue back.
+            // One who runs `merge` by hand has already decided.
+            Live::Unchanged if advance_snapshot.is_some() => gh::require_ready(gh, request.issue),
             Live::Unchanged => Ok(()),
             Live::NotOpen => Err(no_longer_open(&live.key().head)),
             Live::BaseMoved | Live::Changed => Err(MemoryError::NotReady(
@@ -1425,11 +1432,13 @@ fn finish(
             // Only a PR known to be open keeps the issue from being told.
             let replaced = branch_in_use && label_error.is_none();
             if !replaced && !same_landing && repeat.is_none() {
-                gh::comment_on_issue(
-                    gh_runner,
-                    request.issue,
-                    &render_already_merged_comment(request, label_error.is_none()),
-                )?;
+                let comment = render_already_merged_comment(request, label_error.is_none());
+                if let Err(error) = gh::comment_on_issue(gh_runner, request.issue, &comment) {
+                    // The issue may not be listed again, so do not leave the
+                    // Lead a fix to pay for.
+                    end_landed_fix(db, request);
+                    return Err(error);
+                }
                 commented = true;
             }
             record_drawer_id = record_once(db, &record, repeat.as_ref())?;
@@ -2481,33 +2490,6 @@ fn same_evidence(recorded: Option<&Report>, candidate: Option<&Report>) -> bool 
         }
         (recorded, candidate) => recorded == candidate,
     }
-}
-
-/// The last record written so far, to compare with
-/// [`RecordedMergeSummary::write_seq`].
-pub(super) fn last_record(db: &Database) -> Result<i64, MemoryError> {
-    db.with_connection(|conn| {
-        Ok(
-            conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM triples", [], |row| {
-                row.get(0)
-            })?,
-        )
-    })
-}
-
-/// Whether a hold recorded after `since` handed this PR to a human.
-pub(super) fn held_since(
-    db: &Database,
-    issue: &IssueRef,
-    pr_number: u64,
-    since: i64,
-) -> Result<bool, MemoryError> {
-    Ok(merges_for_issue(db, issue)?
-        .iter()
-        .rfind(|r| r.pr_number == pr_number && !r.dry_run)
-        .is_some_and(|r| {
-            r.write_seq > since && r.outcome.hold().is_some_and(|h| !h.awaits_approval())
-        }))
 }
 
 /// Every recorded merge attempt for an issue, oldest first: in the order

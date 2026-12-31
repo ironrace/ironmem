@@ -560,7 +560,10 @@ pub fn plan_queue(
             // fix was cleared. The run records it and dispatches nothing.
             // It also deletes a fix that cannot be read.
             let unrecorded = succeeded && remediate::attempt_unrecorded(db, &issue)?;
-            if succeeded && !unrecorded && remediate::active_remediation(db, &issue)?.is_none() {
+            if succeeded
+                && !unrecorded
+                && remediate::active_remediation(db, &issue)?.is_none_or(|fix| fix.ended)
+            {
                 defer(DeferReason::AlreadySucceeded);
                 continue;
             }

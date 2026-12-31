@@ -832,7 +832,7 @@ pub(super) fn claim_batch(
         }
         a.active_batch = Some(batch.clone());
         a.state = State::Incomplete;
-        a.missing_or_skipped = vec!["review interrupted".into()];
+        a.missing_or_skipped = vec![super::coordinator::REVIEW_INTERRUPTED.into()];
         save(tx, &rk, &mut a)
     })
 }

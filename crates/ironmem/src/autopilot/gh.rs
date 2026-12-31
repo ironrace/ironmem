@@ -803,6 +803,20 @@ pub fn issue_labels(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Vec<Strin
     )?)
 }
 
+/// Refuse an issue that is not queued for Autopilot now, whatever an earlier
+/// listing said.
+pub(super) fn require_ready(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<(), MemoryError> {
+    let labels = issue_labels(gh, issue)
+        .map_err(|e| MemoryError::NotReady(format!("cannot read the labels again: {e}")))?;
+    if super::labels::eligibility(&labels).is_eligible() {
+        return Ok(());
+    }
+    Err(MemoryError::NotReady(format!(
+        "{} is no longer queued for Autopilot, so its PR is left alone",
+        issue.canonical()
+    )))
+}
+
 /// How many labels one [`repo_labels`] read asks `gh` for.
 ///
 /// `gh label list` fetches 30 by default. A list that comes back with this

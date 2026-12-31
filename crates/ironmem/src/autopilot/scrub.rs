@@ -65,18 +65,7 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// match. The key name is captured separately from the value so the
 /// replacement can keep it — "API_KEY=[REDACTED]" is a useful diagnostic
 /// line; blanking the whole thing is not.
-///
-/// The value alternates a double-quoted or single-quoted run before falling
-/// back to a bare `\S+`: without the quoted alternatives, `PASSWORD="hello
-/// world"` would only match up to the first space (`"hello`), leaving
-/// ` world"` — the rest of the secret — in the output untouched. Quoting is
-/// the only reliable signal this module has for "the value contains
-/// whitespace"; an unquoted multi-word value has no such marker and is out
-/// of scope here.
-///
-/// A quoted value can hold escaped quotes. If its last quote is an escaped one,
-/// it is read as if a backslash were an ordinary character. In JSON that is
-/// itself in a string, three backslashes escape a quote and four are one.
+/// [`BARE_VALUE_RE`] matches the value.
 static ASSIGNMENT_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*(?:=>|[:=])\s*"#,
@@ -102,6 +91,17 @@ static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+/// The value of an assignment. It alternates a double-quoted or single-quoted run before falling
+/// back to a bare `\S+`: without the quoted alternatives, `PASSWORD="hello
+/// world"` would only match up to the first space (`"hello`), leaving
+/// ` world"` — the rest of the secret — in the output untouched. Quoting is
+/// the only reliable signal this module has for "the value contains
+/// whitespace"; an unquoted multi-word value has no such marker and is out
+/// of scope here.
+///
+/// A quoted value can hold escaped quotes. If its last quote is an escaped one,
+/// it is read as if a backslash were an ordinary character. In JSON that is
+/// itself in a string, three backslashes escape a quote and four are one.
 static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
 });
