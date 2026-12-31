@@ -715,6 +715,27 @@ pub fn commands_sha256(commands: &[String]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// What a record stands for that does not name its gate and may be older than
+/// the approval of this one. No digest looks like it.
+pub(super) const UNKNOWN_GATE: &str = "unknown";
+
+/// The gate that work at `time` ran, for a record of an older version that
+/// does not name it. That is the approved one, unless it was approved later.
+pub(super) fn gate_at(db: &Database, repo: &str, time: &str) -> Result<String, MemoryError> {
+    let parse = |time: &str| chrono::DateTime::parse_from_rfc3339(time).ok();
+    let config = get_gate_config(db, repo)?;
+    let approved_first = config.as_ref().is_some_and(|config| {
+        let approved = config.approved_at.as_deref().and_then(parse);
+        approved
+            .zip(parse(time))
+            .is_some_and(|(approved, time)| approved <= time)
+    });
+    Ok(match config {
+        Some(config) if approved_first => commands_sha256(config.gate_commands()),
+        _ => UNKNOWN_GATE.into(),
+    })
+}
+
 /// Fixtures for the unit tests of this module's siblings.
 #[cfg(test)]
 pub(super) mod testing {

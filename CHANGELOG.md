@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Hidden characters such as soft hyphens, tag characters and variation selectors are removed from structured and hosted reviews before they are stored. A collab abandon `reason` with one is refused.
   - Autopilot compares the full PR snapshot once more just before it merges. Require up-to-date branches on GitHub to rule out a base change after that.
   - `advance` leaves a PR alone if its issue is closed or loses `agent:ready`, or if the repository's gate loses its approval, while a review runs.
-  - A success records the gate it passed. After you approve another gate, `advance` waits until `autopilot regate`, or the attempt at an armed fix, has passed that one.
+  - A success records the gate it passed. After you approve another gate, `advance` waits until `autopilot regate`, or the attempt at an armed fix, has passed that one. A Claude session that was told to pass the old gate is replaced, not resumed.
   - A success is recorded for the commit its run ended at. Commits made after that are not taken as green.
   - Pull requests from forks are ignored. If GitHub lists 100 or more for an issue branch, Autopilot stops for that issue.
   - Credentials with a quoted key, as in JSON, are redacted, also in findings stored earlier.

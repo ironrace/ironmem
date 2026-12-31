@@ -106,6 +106,15 @@ static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
 });
 
+/// Whether a key before two colons is part of a Rust path: a type, or a module
+/// or function after other parts of the path. `name=db_password::value`, as in
+/// a workflow command, is not.
+fn is_rust_path(text: &str, start: usize, key: &str) -> bool {
+    text[..start].ends_with("::")
+        || key.starts_with(|c: char| c.is_ascii_uppercase())
+            && key.contains(|c: char| c.is_ascii_lowercase())
+}
+
 fn redact_assignments(text: &str) -> Option<String> {
     let mut out = String::new();
     let (mut copied, mut from) = (0, 0);
@@ -113,11 +122,8 @@ fn redact_assignments(text: &str) -> Option<String> {
         from = key.end();
         let rest = &text[key.end()..];
         if key.as_str().ends_with(':') && rest.starts_with(':') {
-            // Rust path separator, unless the key is written like an
-            // environment variable. What follows it can still be a credential.
-            let key = key.as_str().trim_end_matches([':', ' ', '\t']);
-            let key = key.rsplit(char::is_whitespace).next().unwrap_or(key);
-            if key.contains(|c: char| c.is_ascii_lowercase()) {
+            // What follows a Rust path can still be a credential.
+            if is_rust_path(text, key.start(), key.as_str()) {
                 continue;
             }
         }
@@ -170,7 +176,11 @@ fn redact_bare_assignments(text: &str) -> Option<String> {
     for key in BARE_KEY_RE.find_iter(text) {
         let rest = &text[key.end()..];
         if key.as_str().ends_with(':') && rest.starts_with(':') {
-            continue; // Rust path separator.
+            // Also ambiguous without a prefix, unless it is itself a value.
+            let assigned = text[..key.start()].ends_with('=');
+            if !assigned || is_rust_path(text, key.start(), key.as_str()) {
+                continue;
+            }
         }
         let Some(value) = BARE_VALUE_RE.find(rest) else {
             continue;
@@ -889,8 +899,19 @@ mod tests {
             assert!(redacted && !out.contains("hunter2"), "case {case}");
         }
         // Workflow commands separate with two colons.
-        let (out, _) = scrub_secrets("::set-output name=DB_PASSWORD::hunter2");
-        assert!(!out.contains("hunter2"), "workflow command");
+        for key in [
+            "DB_PASSWORD",
+            "db_password",
+            "accessToken",
+            "password",
+            "TOKEN",
+        ] {
+            let (out, _) = scrub_secrets(&format!("::set-output name={key}::hunter2"));
+            assert!(!out.contains("hunter2"), "workflow command with {key}");
+        }
+        for path in ["auth::refresh_token::expires", "AccessToken::new"] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
         // Ordinary text after a value stays.
         let (out, _) = scrub_secrets("API_KEY: abc = 5, then DB_TOKEN=abc is read");
         assert!(out.contains("= 5, then") && out.ends_with(" is read"));

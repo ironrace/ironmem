@@ -414,6 +414,8 @@ fi
     )
     .unwrap();
     gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+    // `regate` has run it.
+    name_gate(&f, "cargo test --workspace");
     f.run(true, &["--toolchain-bin", toolchain]);
     let held = f.latest();
     let skipped = assessment::check_results(&f.database(), &held.key, held.round).unwrap();
@@ -901,6 +903,8 @@ impl Fixture {
         gate_config::propose_gate_config(&self.database(), REPO, vec!["cargo test".into()], vec![])
             .unwrap();
         gate_config::approve_gate_config(&self.database(), REPO).unwrap();
+        // The green commit passed this gate.
+        name_gate(self, "cargo test");
         executable(
             &self.bin.join("cargo"),
             r#"#!/bin/sh
@@ -5940,6 +5944,54 @@ fn no_second_reviewer_is_paid_once_the_issue_is_withdrawn() {
         f.check();
         f.run(true, &[]);
         assert_eq!(f.log(), "claude\nmuse\n", "{cause}");
+    }
+}
+
+#[test]
+fn a_hold_is_not_posted_on_an_issue_taken_back_meanwhile() {
+    let f = Fixture::new("billing.rs");
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    // The merge guard reads the PR after the last check of the issue.
+    let raced = gh.replace(
+        r#""pr view") cat "$FIX/view";;"#,
+        r#""pr view") cat "$FIX/view"; touch "$FIX/blocked";;"#,
+    );
+    assert_ne!(gh, raced);
+    executable(&f.bin.join("gh"), &raced);
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"]
+            .to_string()
+            .contains("hold is not posted"),
+        "{result}"
+    );
+    assert_eq!(f.log(), "claude\nmuse\n");
+    let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    for write in ["issue edit", "issue comment", "pr comment"] {
+        assert!(!calls.contains(write), "{calls}");
+    }
+}
+
+#[test]
+fn a_success_of_an_older_version_does_not_count_for_a_later_gate() {
+    use ironmem::autopilot::gate_config;
+    for approved_later in [false, true] {
+        // Its success does not name a gate.
+        let f = Fixture::new("README.md");
+        if approved_later {
+            let gate = vec!["cargo test --workspace".into()];
+            gate_config::propose_gate_config(&f.database(), REPO, gate, vec![]).unwrap();
+            gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+            let result = advance_with_problems(&f, &["--merge"]);
+            assert!(
+                result["problems"].to_string().contains("regate"),
+                "{result}"
+            );
+        } else {
+            f.full(true, &["--merge"]);
+        }
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert_eq!(calls.contains("pr merge"), !approved_later, "{calls}");
     }
 }
 

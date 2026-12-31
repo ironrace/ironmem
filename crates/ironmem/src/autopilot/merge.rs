@@ -588,6 +588,7 @@ pub fn execute_merge(
         gh_runner,
         request,
         None,
+        false,
         |_, _| Ok((None, Some(MergeHold::MissingEvidence))),
         |_| Ok(()),
     )
@@ -631,7 +632,7 @@ pub(super) fn still_queued(
 }
 
 /// [`still_queued`], and the gate that the issue's green commit passed is still
-/// the approved one. A success of an older version does not say which it passed.
+/// the approved one.
 pub(super) fn still_ready(
     db: &Database,
     gh: &mut dyn GhRunner,
@@ -646,7 +647,7 @@ fn passed_approved_gate(db: &Database, issue: &IssueRef) -> Result<(), MemoryErr
     let approved = super::gate_config::commands_sha256(&approved);
     if super::lineage::green_gate(db, issue)?.is_some_and(|passed| passed != approved) {
         return Err(MemoryError::NotReady(format!(
-            "the gate of {} was replaced after {} passed it. `ironmem autopilot regate {} {}` \
+            "another gate was approved for {} since {} passed one. `ironmem autopilot regate {} {}` \
              runs the new gate on the PR. If a fix is armed, the next attempt runs it, or \
              `ironmem autopilot remediate --clear` ends the fix",
             issue.repo,
@@ -885,7 +886,15 @@ fn execute_live_once(
             )),
         }
     };
-    execute_guarded(db, gh, request, gated_head, guard, confirm)
+    execute_guarded(
+        db,
+        gh,
+        request,
+        gated_head,
+        advance_snapshot.is_some(),
+        guard,
+        confirm,
+    )
 }
 
 type EvidenceResult = Result<(Option<Report>, Option<MergeHold>), MemoryError>;
@@ -918,6 +927,7 @@ fn execute_guarded(
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
     gated_head: Option<&str>,
+    from_queue: bool,
     guard: impl FnOnce(&mut dyn GhRunner, &PrSnapshot) -> EvidenceResult,
     confirm: impl FnOnce(&mut dyn GhRunner) -> Result<(), MemoryError>,
 ) -> Result<MergeExecution, MemoryError> {
@@ -962,9 +972,13 @@ fn execute_guarded(
             dry_run: true,
             ..*request
         };
-        return finish(db, gh_runner, &rehearsal, outcome, snapshot, evidence);
+        return finish(
+            db, gh_runner, &rehearsal, from_queue, outcome, snapshot, evidence,
+        );
     }
-    finish(db, gh_runner, request, outcome, snapshot, evidence)
+    finish(
+        db, gh_runner, request, from_queue, outcome, snapshot, evidence,
+    )
 }
 
 /// Run every guard and report what the merge *is*, performing the merge
@@ -1344,6 +1358,7 @@ fn finish(
     db: &Database,
     gh_runner: &mut dyn GhRunner,
     request: &MergeRequest,
+    from_queue: bool,
     outcome: MergeOutcome,
     snapshot: Option<PrSnapshot>,
     evidence: Option<Report>,
@@ -1519,6 +1534,17 @@ fn finish(
             // on every hold against an exhausted issue, which was both false
             // and, thanks to the dedup below, never corrected.
             let current = gh::issue_labels(gh_runner, request.issue)?;
+            // `advance` listed it as ready. A person took it back since then.
+            let eligibility = labels::eligibility(&current);
+            if from_queue
+                && !eligibility.is_eligible()
+                && eligibility != labels::DispatchEligibility::Exhausted
+            {
+                return Err(MemoryError::NotReady(format!(
+                    "{} is no longer queued for Autopilot, so its hold is not posted",
+                    request.issue.canonical()
+                )));
+            }
             let tracked = super::advance::advance_would_track(db, request.issue)?;
             let disposition = hold_disposition(&current, hold, tracked);
 
@@ -2385,7 +2411,7 @@ pub(super) fn reconcile_deep(
         Some(MergeHold::ReviewIsStale { .. })
     );
     let evidence = previous.evidence.filter(|_| gate_green && !stale);
-    let execution = finish(db, gh, &confirmed, outcome, Some(pr), evidence)?;
+    let execution = finish(db, gh, &confirmed, true, outcome, Some(pr), evidence)?;
     Ok(Some((execution, head_sha, gate_green)))
 }
 
@@ -2683,7 +2709,15 @@ pub(super) fn exercise_guard_chain(
     gh: &mut dyn GhRunner,
     req: &MergeRequest,
 ) -> Result<MergeExecution, MemoryError> {
-    execute_guarded(db, gh, req, None, |_, _| Ok((None, None)), |_| Ok(()))
+    execute_guarded(
+        db,
+        gh,
+        req,
+        None,
+        false,
+        |_, _| Ok((None, None)),
+        |_| Ok(()),
+    )
 }
 
 #[cfg(test)]

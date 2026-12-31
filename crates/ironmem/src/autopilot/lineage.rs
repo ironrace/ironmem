@@ -268,7 +268,7 @@ struct IssueStatusBody {
     best_commit_sha: Option<String>,
     cumulative_attempt_n: u32,
     /// [`super::gate_config::commands_sha256`] of the gate `best_commit_sha`
-    /// passed. `None` if that is not known, as in records of older versions.
+    /// passed. Records of older versions do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     best_gate: Option<String>,
     updated_at: String,
@@ -327,14 +327,20 @@ pub(crate) fn upsert_green_status_tx(
     super::write_current_tx(tx, &issue_status_key(&status.issue), &content)
 }
 
-/// The gate that the issue's best commit passed, if that was recorded.
+/// The gate that the issue's best commit passed. `None` without a status.
 pub(super) fn green_gate(db: &Database, issue: &IssueRef) -> Result<Option<String>, MemoryError> {
     let Some(drawer) = super::read_current(db, &issue_status_key(issue))? else {
         return Ok(None);
     };
     let body: IssueStatusBody = serde_json::from_str(&drawer.content)?;
     // Another repository can have the same key.
-    Ok(body.best_gate.filter(|_| body.repo == issue.repo))
+    if body.repo != issue.repo {
+        return Ok(None);
+    }
+    match body.best_gate {
+        Some(gate) => Ok(Some(gate)),
+        None => super::gate_config::gate_at(db, &issue.repo, &body.updated_at).map(Some),
+    }
 }
 
 /// Read an issue's current-state drawer, if one has been written yet.

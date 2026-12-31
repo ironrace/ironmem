@@ -3203,12 +3203,25 @@ pub fn run_issue(
     //
     // Except a Claude session that was told to pass another gate. Its goal
     // stays the old one when it is resumed, so a success would not be for the
-    // gate approved now. Its IC was found idle above, or will be below.
+    // gate approved now. Its IC was found idle above, or will be below. A run
+    // that was killed during its first launch did not claim its session yet,
+    // but may have opened it.
     let gate = gate_config::commands_sha256(&gate_commands);
+    let given_gate = match &existing_claim {
+        Some(claim) => Some(match &claim.gate {
+            Some(given) => given.clone(),
+            None => gate_config::gate_at(db, &issue.repo, &claim.state.started_at)?,
+        }),
+        None => None,
+    };
     let gate_replaced = !config.implementer.recovers_invocations()
-        && existing_claim.as_ref().is_some_and(|claim| {
-            claim.state.session_claimed && claim.gate.as_ref().is_some_and(|given| *given != gate)
-        });
+        && given_gate.as_ref().is_some_and(|given| *given != gate);
+    if gate_replaced {
+        tracing::info!(
+            issue = %issue.canonical(),
+            "autopilot opens a fresh Claude session because another gate was approved"
+        );
+    }
     let session_uuid = existing_state
         .as_ref()
         .filter(|_| !gate_replaced)
@@ -3463,18 +3476,10 @@ pub fn run_issue(
     // invocation, releasing its slot while it may still run.
     let taken_over = || taken_over(issue);
     // A recovered run was given the gate of its own claim. Every fresh dispatch
-    // below is given the one approved now. Which one a resumed Claude session
-    // of an older version was given is not known.
-    let claim_gate = std::cell::RefCell::new(match &existing_claim {
-        Some(claim) if recovered_outcome.is_some() => claim.gate.clone(),
-        Some(claim)
-            if !config.implementer.recovers_invocations()
-                && claim.state.session_claimed
-                && claim.gate.is_none() =>
-        {
-            None
-        }
-        _ => Some(gate.clone()),
+    // below is given the one approved now.
+    let claim_gate = std::cell::RefCell::new(match &recovered_outcome {
+        Some(_) => given_gate,
+        None => Some(gate.clone()),
     });
     let next_claim = |attempt_n: u32,
                       turn_n: u32,
@@ -6049,6 +6054,9 @@ sleep 0.5
     #[test]
     fn a_success_is_for_the_gate_that_its_dispatch_was_given() {
         let digest = |command: &str| gate_config::commands_sha256(&[command.to_string()]);
+        let digest_now = |db: &Database| {
+            gate_config::commands_sha256(&approved_gate_commands(db, &issue().repo).unwrap())
+        };
         for recovered in [false, true] {
             let db = approved_db();
             let (_dir, wt) = fixture_worktree();
@@ -6085,10 +6093,10 @@ sleep 0.5
             status.cumulative_attempt_n += 1;
             lineage::upsert_issue_status(&db, &status).unwrap();
             assert_eq!(stored(), Some(given));
-            // Nothing says which gate another commit passed.
+            // Without a name it is the gate that was approved by then.
             status.best_commit_sha = Some("b".repeat(40));
             lineage::upsert_issue_status(&db, &status).unwrap();
-            assert_eq!(stored(), None);
+            assert_eq!(stored(), Some(digest_now(&db)));
         }
     }
 
@@ -11434,7 +11442,9 @@ satisfies it on its own"
             owner: Some("run-a".into()),
             claimed_at: None,
             common_dir: None,
-            gate: None,
+            gate: Some(gate_config::commands_sha256(
+                &approved_gate_commands(db, &issue().repo).unwrap(),
+            )),
         };
         assert!(dispatch_state::claim_if_unchanged(
             db,
@@ -11504,27 +11514,37 @@ satisfies it on its own"
     }
 
     /// Its goal stays the one it was opened with, so a session that was told
-    /// to pass another gate cannot vouch for the one approved now.
+    /// to pass another gate cannot vouch for the one approved now. One that
+    /// names no gate began before this one was approved.
     #[test]
     fn a_claude_session_of_a_replaced_gate_is_not_resumed() {
         let approved = gate_config::commands_sha256(&["cargo test --workspace".to_string()]);
-        for (given, resumed, recorded) in [
-            (Some("other".to_string()), false, Some(approved.clone())),
-            (Some(approved.clone()), true, Some(approved)),
-            (None, true, None),
+        for (given, kept) in [
+            (Some("other".to_string()), false),
+            (None, false),
+            (Some(approved.clone()), true),
         ] {
-            let db = approved_db();
-            let (_dir, wt) = fixture_worktree();
-            let old = claude_in_flight_state(&db, &wt);
-            let mut a = old.clone();
-            a.gate = given;
-            assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &a).unwrap());
-            let mut b = ClaudeEvidence::new(&db, Vec::new());
-            b.outcomes.push_back(met());
-            run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b).unwrap();
-            let session = b.seen[0].session.clone();
-            assert_eq!(matches!(session, SessionMode::Resume { .. }), resumed);
-            assert_eq!(lineage::green_gate(&db, &issue()).unwrap(), recorded);
+            // Without a claimed session, its run was killed in the first launch.
+            for claimed in [true, false] {
+                let db = approved_db();
+                let (_dir, wt) = fixture_worktree();
+                let old = claude_in_flight_state(&db, &wt);
+                let mut a = old.clone();
+                a.gate = given.clone();
+                a.state.session_claimed = claimed;
+                assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &a).unwrap());
+                let mut b = ClaudeEvidence::new(&db, Vec::new());
+                b.outcomes.push_back(met());
+                run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b).unwrap();
+                let (session_uuid, resumed) = match &b.seen[0].session {
+                    SessionMode::Resume { session_uuid } => (session_uuid, true),
+                    SessionMode::New { session_uuid } => (session_uuid, false),
+                };
+                assert_eq!(*session_uuid == a.state.session_uuid, kept, "{given:?}");
+                assert_eq!(resumed, kept && claimed, "{given:?}");
+                let recorded = lineage::green_gate(&db, &issue()).unwrap();
+                assert_eq!(recorded.as_ref(), Some(&approved));
+            }
         }
     }
 
