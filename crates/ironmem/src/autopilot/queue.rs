@@ -556,7 +556,12 @@ pub fn plan_queue(
             let succeeded = status
                 .as_ref()
                 .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
-            if succeeded && remediate::active_remediation(db, &issue)?.is_none() {
+            // An attempt that is not recorded yet still has to be, even if its
+            // fix was cleared. The run records it and dispatches nothing.
+            if succeeded
+                && remediate::active_remediation(db, &issue)?.is_none()
+                && !remediate::attempt_unrecorded(db, &issue)?
+            {
                 defer(DeferReason::AlreadySucceeded);
                 continue;
             }
@@ -1090,6 +1095,37 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reason_for(&plan, 1), DeferReason::AlreadySucceeded);
+    }
+
+    #[test]
+    fn a_succeeded_issue_is_run_to_record_its_last_attempt() {
+        use crate::autopilot::{implementer::Implementer, process_tree::testing};
+        let db = approved(&[REPO]);
+        let issue = IssueRef::new(REPO, 1);
+        put_status(&db, &issue, 1, true);
+        put_state_for(&db, &issue, "ic", Implementer::Codex);
+        let run = tempfile::tempdir().unwrap();
+        let (artifacts, _) = testing::invocation(run.path());
+        testing::complete(&artifacts);
+        let artifacts = serde_json::to_string(&artifacts)
+            .unwrap()
+            .replace("owner-repo-42", &issue.slug());
+        let mut state = dispatch_state::get_dispatch_state(&db, &issue)
+            .unwrap()
+            .unwrap();
+        state.invocation_artifacts = Some(serde_json::from_str(&artifacts).unwrap());
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        // Without a fix armed: `remediate --clear` can have dropped it.
+        for (attempts, admitted) in [(1, true), (2, false)] {
+            put_status(&db, &issue, attempts, true);
+            let backlog = [backlog(REPO, vec![ready(1)])];
+            let plan = plan_queue(&db, &backlog, &empty_registry(), &config()).unwrap();
+            let succeeded = plan
+                .deferred
+                .iter()
+                .any(|d| d.reason == DeferReason::AlreadySucceeded);
+            assert_eq!(!succeeded, admitted, "{:?}", plan.deferred);
+        }
     }
 
     #[test]

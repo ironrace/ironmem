@@ -270,7 +270,7 @@ struct IssueStatusBody {
     updated_at: String,
 }
 
-fn issue_status_key(issue: &IssueRef) -> String {
+pub(super) fn issue_status_key(issue: &IssueRef) -> String {
     format!("issue-status:{}", issue.slug())
 }
 

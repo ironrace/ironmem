@@ -1262,7 +1262,9 @@ fn took_a_step(advanced: &Advanced) -> bool {
         && advanced.merge.as_ref().is_some_and(|m| {
             !m.record_appended
                 && m.outcome.hold().is_some_and(|h| {
+                    // A rehearsal here waits for a fix that is not finished.
                     h.awaits_approval()
+                        || m.rehearsed
                         || matches!(
                             h,
                             merge::MergeHold::DeepHumanRequired
@@ -1493,31 +1495,28 @@ fn advance_issue_with(
         candidate
     };
     // Recording the last attempt at a fix ends the fix in force. So wait for
-    // it, or it would end one that this pass arms from a new review. That fix
-    // can also have ended, or be for a PR that this one replaced.
-    // An unreadable fix is dealt with below.
-    let fix = merge::read_evidence(
-        &candidate.issue,
-        pr_number,
-        remediate::active_remediation(db, &candidate.issue),
-    )?
-    .flatten();
-    if let Some(fix) = fix.filter(|_| issue_lock.is_some()) {
-        if remediate::attempt_unrecorded(db, &candidate.issue)? {
-            // Or the Lead would go on to pay for a fix of the closed PR.
-            if fix.pr_number != pr_number
-                && matches!(lookup, PrLookup::Found(_))
-                && still_the_open_pr(gh_runner, candidate, pr_number)?
-            {
+    // it, or it would end one that this pass arms from a new review. That is
+    // also so if its fix ended, was cleared or cannot be read, or was for a PR
+    // that this one replaced.
+    if issue_lock.is_some() && remediate::attempt_unrecorded(db, &candidate.issue)? {
+        let fix = merge::read_evidence(
+            &candidate.issue,
+            pr_number,
+            remediate::active_remediation(db, &candidate.issue),
+        )?
+        .flatten()
+        .filter(|fix| fix.pr_number != pr_number);
+        // Or the Lead would go on to pay for a fix of the closed PR.
+        if let (Some(fix), PrLookup::Found(_)) = (fix, &lookup) {
+            if still_the_open_pr(gh_runner, candidate, pr_number)? {
                 remediate::withdraw_remediation(db, &candidate.issue, fix.pr_number, None)?;
             }
-            return Err(MemoryError::NotReady(format!(
-                "an attempt at the fix for PR #{} is not recorded yet. The Lead records it \
-                 when it next runs the issue. If the Lead does not run it, \
-                 `ironmem autopilot run` for {}#{} does",
-                fix.pr_number, candidate.issue.repo, candidate.issue.number
-            )));
         }
+        return Err(MemoryError::NotReady(format!(
+            "the last attempt at {} is not recorded yet. The Lead records it when it next runs \
+             the issue. If the Lead does not run it, `ironmem autopilot run` does",
+            candidate.issue.canonical()
+        )));
     }
     if let (Some(snapshot), PrLookup::Found(pr)) = (&snapshot, &lookup) {
         // Another controller reviewed a newer version while this one waited.
@@ -1679,14 +1678,14 @@ fn withdraw_fix_for_closed_prs(
             .map(|fix| fix.pr_number)
             .filter(|pr| closed.contains(pr)))
     };
-    let unreadable = |found: &Result<Option<u64>, MemoryError>| {
+    // Only the fix itself. An unreadable status is no reason to delete it.
+    let unreadable = |db| {
         matches!(
-            found,
+            remediate::get_remediation(db, &candidate.issue),
             Err(MemoryError::Json(_) | MemoryError::Validation(_))
         )
     };
-    let found = armed_for_one(db);
-    if !unreadable(&found) && found?.is_none() {
+    if !unreadable(db) && armed_for_one(db)?.is_none() {
         return Ok(None);
     }
     let super::issue_lock::IssueLockAttempt::Acquired(_lock) =
@@ -1695,14 +1694,13 @@ fn withdraw_fix_for_closed_prs(
         tracing::info!(issue = %candidate.issue.canonical(), "a fix for a closed PR stays armed until the issue is unlocked");
         return Ok(None);
     };
-    let found = armed_for_one(db);
-    if unreadable(&found) {
+    if unreadable(db) {
         // This branch has no open PR, so there is nothing it could be for.
         tracing::warn!(issue = %candidate.issue.canonical(), "deleting the unreadable fix of a closed PR");
         remediate::clear_remediation(db, &candidate.issue)?;
         return Ok(None);
     }
-    let Some(pr) = found? else {
+    let Some(pr) = armed_for_one(db)? else {
         return Ok(None);
     };
     // The listing covers every state, and a PR can be reopened between reads.
@@ -4689,6 +4687,17 @@ mod tests {
                     &["agent:ready", "risk:documentation"],
                 )),
                 ok(&pr_list_json(322, GREEN)),
+                ok(&pr_list_json(322, GREEN)),
+            ]);
+            let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+            assert!(report.problems[0].detail.contains("not recorded yet"));
+            // And if a person cleared the fix.
+            remediate::clear_remediation(&db, &issue()).unwrap();
+            let mut gh = ScriptedGh::new(vec![
+                ok(&issue_list_json(
+                    283,
+                    &["agent:ready", "risk:documentation"],
+                )),
                 ok(&pr_list_json(322, GREEN)),
             ]);
             let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();

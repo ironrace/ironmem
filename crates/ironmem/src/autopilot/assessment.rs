@@ -331,10 +331,9 @@ fn put(
     Ok(())
 }
 pub(super) fn safe_check(check: &Check) -> bool {
-    !super::scrub::scrub_secrets(&check.name).1
+    !super::scrub::looks_secret(&check.name)
         && check.file.as_ref().is_none_or(|file| {
-            !super::scrub::scrub_secrets(&file.path).1
-                && !super::scrub::scrub_secrets(&file.source).1
+            !super::scrub::looks_secret(&file.path) && !super::scrub::looks_secret(&file.source)
         })
 }
 
@@ -532,7 +531,7 @@ fn validate_evidence(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
                     || artifact
                         .argv
                         .iter()
-                        .any(|arg| super::scrub::scrub_secrets(arg).1)
+                        .any(|arg| super::scrub::looks_secret(arg))
             })
         {
             return Err(invalid("invalid check evidence"));
@@ -623,7 +622,7 @@ pub(super) fn record_check_and_clear(
                 || artifact
                     .argv
                     .iter()
-                    .any(|arg| super::scrub::scrub_secrets(arg).1)
+                    .any(|arg| super::scrub::looks_secret(arg))
         })
         || e.verification.key != *key
         || e.verification
@@ -915,7 +914,11 @@ pub fn review_results(
         let a = load(db, key, round)?;
         a.reviews
             .iter()
-            .map(|id| get(db, id)?.ok_or_else(|| invalid("missing review evidence")))
+            .map(|id| {
+                let review = get(db, id)?.ok_or_else(|| invalid("missing review evidence"))?;
+                // An earlier version may have stored it with less scrubbing.
+                Ok(scrub_review(&review))
+            })
             .collect()
     })
 }

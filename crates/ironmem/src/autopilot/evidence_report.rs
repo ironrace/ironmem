@@ -58,7 +58,7 @@ pub struct CheckResult {
     pub replayed_findings: Vec<Finding>,
 }
 
-/// The result must already be scrubbed, as assessment::record_review does.
+/// The result must already be scrubbed, as assessment::review_results does.
 impl From<ReviewerResult> for Reviewer {
     fn from(result: ReviewerResult) -> Self {
         Self {
@@ -67,13 +67,7 @@ impl From<ReviewerResult> for Reviewer {
             actual_model: clean(&result.actual_model),
             reviewed_sha: result.reviewed_sha,
             verdict: result.judgment.verdict,
-            // An earlier version may have stored it with less scrubbing. Do it
-            // before anything cuts the text, or part of a secret can be left.
-            reason: super::scrub::scrub_joined(
-                &result.judgment.reason,
-                super::scrub::scrub_secrets,
-            )
-            .0,
+            reason: result.judgment.reason,
             risk_class: result.judgment.risk_class,
             total_cost_usd: result.total_cost_usd,
             findings: result.judgment.findings,

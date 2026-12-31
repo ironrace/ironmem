@@ -4332,6 +4332,44 @@ fn hidden_characters_never_reach_storage_or_split_a_secret() {
     assert!(!review.contains("J0k1L2m3N4o5P6q7R8"), "{review}");
     assert!(!review.contains('\u{e0041}') && !review.contains('\u{200b}'));
     assert!(!review.contains("abcdefgh1234"), "{review}");
+    // What is stored too, not only what is printed.
+    for hidden in [
+        "J0k1L2m3N4o5P6q7R8",
+        "abcdefgh1234",
+        "\u{e0041}",
+        "\u{200b}",
+    ] {
+        assert_eq!(drawers_with(&f, hidden), 0);
+    }
+    assert_ne!(drawers_with(&f, " end"), 0);
+}
+
+fn drawers_with(f: &Fixture, text: &str) -> i64 {
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM drawers WHERE instr(content, ?1)",
+            [text],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_finding_stored_with_a_credential_is_scrubbed_before_it_is_reported() {
+    let f = Fixture::new("README.md");
+    pass_with_unverified_finding(&f, "documentation", &[]);
+    f.run(false, &[]);
+    // An earlier version did not know a quoted key.
+    let stored = ["{\\\"pass", "word\\\":\\\"abcdefgh\\\"}"].concat();
+    sql(
+        &f,
+        &format!("UPDATE drawers SET content = replace(content, 'zero days', '{stored}');"),
+    );
+    assert_ne!(drawers_with(&f, "abcdefgh"), 0);
+    let step = f.full(true, &["--merge"]).to_string();
+    assert!(step.contains("one day"), "{step}");
+    assert!(!step.contains("abcdefgh"), "{step}");
 }
 
 #[test]

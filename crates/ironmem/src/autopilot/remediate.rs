@@ -704,10 +704,19 @@ pub(super) fn withdraw_for_ended_pr(
     issue: &IssueRef,
     pr_number: u64,
 ) -> Result<(), MemoryError> {
+    let unreadable =
+        |error: &MemoryError| matches!(error, MemoryError::Json(_) | MemoryError::Validation(_));
+    // First by itself: the issue's status can be the unreadable one, and the
+    // fix can be for the PR that replaced this one.
+    match get_remediation(db, issue) {
+        Ok(fix) if fix.as_ref().is_none_or(|fix| fix.pr_number != pr_number) => return Ok(()),
+        Err(error) if !unreadable(&error) => return Err(error),
+        _ => {}
+    }
     match withdraw_remediation(db, issue, pr_number, None) {
-        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+        Err(error) if unreadable(&error) => {
             let error = super::coordinator::without_record_contents(error);
-            tracing::warn!(issue = %issue.canonical(), %error, "deleting the unreadable fix of a PR that ended");
+            tracing::warn!(issue = %issue.canonical(), %error, "deleting the fix of a PR that ended, as its record or the issue's status is unreadable");
             // Left there, it would stop the Lead's planning.
             clear_remediation(db, issue).map(drop)
         }
@@ -1463,6 +1472,19 @@ is done and rung 10 reviews the new head"
             "one commit spelled two ways is one commit; reading it as two \
 would re-dispatch against findings that were already fixed"
         );
+    }
+
+    #[test]
+    fn an_unreadable_status_does_not_delete_another_prs_fix() {
+        let db = db();
+        succeeded(&db, 2, Some(HEAD));
+        arm(&db, HEAD, Some("f"), 5);
+        super::super::write_current(&db, &lineage::issue_status_key(&issue()), "{").unwrap();
+        assert!(active_remediation(&db, &issue()).is_err());
+        withdraw_for_ended_pr(&db, &issue(), 11).unwrap();
+        assert!(get_remediation(&db, &issue()).unwrap().is_some());
+        withdraw_for_ended_pr(&db, &issue(), 12).unwrap();
+        assert!(get_remediation(&db, &issue()).unwrap().is_none());
     }
 
     #[test]

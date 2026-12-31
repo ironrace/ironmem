@@ -135,7 +135,7 @@ impl Settings {
         self.reviewer.validate_model(self.model.as_deref())?;
         if self.opus_model != OPUS_MODEL
             || self.model.as_ref().is_some_and(|m| {
-                m.trim().is_empty() || m.starts_with('-') || super::scrub::scrub_secrets(m).1
+                m.trim().is_empty() || m.starts_with('-') || super::scrub::looks_secret(m)
             })
         {
             return Err(MemoryError::Config(format!(

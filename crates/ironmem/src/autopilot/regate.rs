@@ -39,10 +39,15 @@ fn open_head(
         "open",
         "number,headRefName,headRefOid,baseRefName,isCrossRepository",
     ))?;
-    let [head]: [Head; 1] = serde_json::from_str(
+    let mut heads: Vec<Head> = serde_json::from_str(
         out.require_success("gh pr list for regate", gh::GhFailure::NotFound)?,
     )
     .map_err(|_| refused("expected exactly one open PR with complete head information"))?;
+    // Anyone can open one from a fork's branch of the same name.
+    heads.retain(|head| !head.is_cross_repository);
+    let [head]: [Head; 1] = heads
+        .try_into()
+        .map_err(|_| refused("expected exactly one open PR with complete head information"))?;
     if head.number == 0
         || head.head_ref_name != branch
         || head.base_ref_name.trim().is_empty()

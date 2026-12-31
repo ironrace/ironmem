@@ -1061,22 +1061,31 @@ fn read_branch_tip(dir: &Path, branch: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// The commit a recovered success is for: the one its supervisor recorded when
-/// the run ended. Someone can have committed since, and its gate never saw
-/// that. `None` if no commit was recorded, or if the branch no longer holds it:
-/// the signing guard checked the commits on the branch as it is now.
-fn recovered_commit(worktree: &Worktree, artifacts: &InvocationArtifacts) -> Option<String> {
-    let recorded = super::invocation::recorded_branch_tip(artifacts);
+/// The commit a success is for: the one its supervisor recorded when the run
+/// ended. Someone can have committed since, and its gate never saw that.
+///
+/// `None` if the branch no longer holds that commit: the signing guard checked
+/// the commits on the branch as it is now. If none was recorded, a run that
+/// just ended is for the tip, but for a recovered one that is not known.
+fn success_commit(
+    worktree: &Worktree,
+    artifacts: Option<&InvocationArtifacts>,
+    recovered: bool,
+) -> Option<String> {
+    let now = branch_tip(&worktree.path, &worktree.branch);
+    let recorded = artifacts.and_then(super::invocation::recorded_branch_tip);
+    if recorded.is_none() && !recovered {
+        return now;
+    }
     let held = recorded.filter(|tip| {
-        branch_tip(&worktree.path, &worktree.branch).is_some_and(|now| {
+        now.is_some_and(|now| {
             worktree::commit_is_ancestor(&worktree.path, tip, &now).unwrap_or(false)
         })
     });
     if held.is_none() {
         tracing::warn!(
             branch = %worktree.branch,
-            "cannot tell which commit of the branch a recovered success is for; it is recorded \
-             without one"
+            "cannot tell which commit of the branch a success is for; it is recorded without one"
         );
     }
     held
@@ -4302,14 +4311,13 @@ pub fn run_issue(
         match classification {
             DispatchClassification::Met => {
                 let commit_sha = recorded_commit_sha.unwrap_or_else(|| {
-                    if recovered {
-                        // After the signing guard, so it covers this commit.
-                        recovered_artifacts
-                            .take()
-                            .and_then(|artifacts| recovered_commit(worktree, &artifacts))
+                    // After the signing guard, so it covers this commit.
+                    let artifacts = if recovered {
+                        recovered_artifacts.take()
                     } else {
-                        branch_tip(&worktree.path, &worktree.branch)
-                    }
+                        invocation_artifacts.clone()
+                    };
+                    success_commit(worktree, artifacts.as_ref(), recovered)
                 });
                 if !record_and_advance(
                     db,
@@ -5885,6 +5893,32 @@ sleep 0.5
             .unwrap()
             .is_none());
     }
+    #[test]
+    fn a_success_is_for_the_commit_recorded_when_the_run_ended() {
+        let db = approved_db();
+        let (_dir, wt) = fixture_worktree();
+        let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+        let a = pending_invocation(Implementer::Codex, &db, &wt, None)
+            .invocation_artifacts
+            .unwrap();
+        git_in(&wt.path, &["commit", "--allow-empty", "-m", "by hand"]);
+        let tip = git_in(&wt.path, &["rev-parse", "HEAD"]);
+        // Nothing recorded: only a run that just ended is for the tip.
+        assert_eq!(success_commit(&wt, Some(&a), false), Some(tip.clone()));
+        assert_eq!(success_commit(&wt, None, false), Some(tip));
+        assert_eq!(success_commit(&wt, Some(&a), true), None);
+        let exit = serde_json::json!({
+            "exit_code": 0, "timed_out": false, "limit_exceeded": null, "branch_tip": gated,
+        });
+        std::fs::write(&a.exit_path, exit.to_string()).unwrap();
+        for recovered in [false, true] {
+            assert_eq!(
+                success_commit(&wt, Some(&a), recovered),
+                Some(gated.clone())
+            );
+        }
+    }
+
     #[test]
     fn a_recovered_success_is_for_the_commit_its_invocation_ended_at() {
         for case in ["same", "later", "rewritten", "unrecorded"] {

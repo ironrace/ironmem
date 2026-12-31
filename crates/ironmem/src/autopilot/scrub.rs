@@ -74,10 +74,21 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// whitespace"; an unquoted multi-word value has no such marker and is out
 /// of scope here.
 ///
-/// The key can be quoted too, as in JSON, and that JSON can be in a string.
+/// A quoted value can hold escaped quotes. If its last quote is an escaped one,
+/// it is read as if a backslash were an ordinary character.
 static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+    )
+    .unwrap()
+});
+
+/// The same with a quoted key, as in JSON, which can itself be in a string.
+/// Only for a quoted value: a number or an object is no credential, and what
+/// follows it in minified JSON would be lost. Not part of [`looks_secret`].
+static QUOTED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?P<prefix>\\?["'][A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_-]*\\?["']\s*(?:=>|[:=])\s*)(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*')"#,
     )
     .unwrap()
 });
@@ -86,12 +97,13 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// prefix so an outer label cannot consume the key in `secret: KEY = value`.
 static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\\?["']?\s*[:=]\s*"#,
+        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*"#,
     )
     .unwrap()
 });
-static BARE_VALUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap());
+static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
+});
 
 fn redact_bare_assignments(text: &str) -> Option<String> {
     let mut out = String::new();
@@ -332,9 +344,27 @@ pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
 /// Redact every recognizable credential-shaped substring in `input`.
 /// Returns the scrubbed text and whether anything was redacted.
 pub fn scrub_secrets(input: &str) -> (String, bool) {
-    let (text, redacted) = redact_credentials(input);
+    let (text, quoted) = redact_quoted_keys(input);
+    let (text, redacted) = redact_credentials(&text);
     let (text, entropy_redacted) = redact_high_entropy_tokens(&text);
-    (text, redacted || entropy_redacted)
+    (text, quoted || redacted || entropy_redacted)
+}
+
+/// Whether a check, a command or a name holds something secret-shaped, so it
+/// is refused rather than redacted. Stored evidence is judged by this on every
+/// read, so matching more would make old rounds unreadable. It does not match
+/// a quoted key, which is ordinary in the source of a test.
+pub(super) fn looks_secret(input: &str) -> bool {
+    redact_credentials(input).1 || redact_high_entropy_tokens(input).1
+}
+
+fn redact_quoted_keys(input: &str) -> (String, bool) {
+    if !QUOTED_KEY_RE.is_match(input) {
+        return (input.to_owned(), false);
+    }
+    let keep_key = |caps: &Captures<'_>| format!("{}{REDACTED}", &caps["prefix"]);
+    let text = QUOTED_KEY_RE.replace_all(input, keep_key);
+    (text.into_owned(), true)
 }
 
 /// [`scrub_and_bound`] with only the credential shapes (layers 1 and 2, and a
@@ -342,7 +372,11 @@ pub fn scrub_secrets(input: &str) -> (String, bool) {
 /// whose paths and ref names (`autopilot/<owner-repo-n>`, a temp directory)
 /// that pass would take for secrets, leaving an error that names nothing.
 pub fn scrub_credentials_and_bound(input: &str, max_chars: usize) -> ScrubOutcome {
-    let (scrubbed, redacted) = scrub_joined(input, redact_credentials);
+    let (scrubbed, redacted) = scrub_joined(input, |text| {
+        let (text, quoted) = redact_quoted_keys(text);
+        let (text, redacted) = redact_credentials(&text);
+        (text, quoted || redacted)
+    });
     bound(scrubbed, redacted, max_chars)
 }
 
@@ -534,15 +568,32 @@ mod tests {
 
     #[test]
     fn a_quoted_key_names_a_credential_too() {
-        for text in [
+        for (case, text) in [
             r#"{"password":"abcdefgh"} end"#,
             r#"{'db_password' : 'abc defgh'} end"#,
             r#"{\"api_key\":\"abcdefgh\"} end"#,
-        ] {
+            r#"{\"api_key\":\"abc defgh\"} end"#,
+            r#"{"password":"abc\"defgh"} end"#,
+            r#"{"password":"abc\" defgh \\"} end"#,
+            r#"password='abc\' defgh' end"#,
+            r#"password="abc defgh\" end"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (clean, redacted) = scrub_secrets(text);
-            assert!(redacted && !clean.contains("defgh"), "{clean}");
-            assert!(clean.ends_with(" end"), "{clean}");
+            assert!(redacted && !clean.contains("defgh"), "case {case}");
+            assert!(clean.ends_with(" end"), "case {case}");
         }
+        // A number or an object is none, nor is what follows it.
+        for text in [
+            r#"{"max_tokens":4096,"b":1}"#,
+            r#"json!({"key": {"a": 1}})"#,
+        ] {
+            assert_eq!(scrub_secrets(text), (text.to_owned(), false));
+        }
+        // It does not make a check unsafe to run or to read back.
+        assert!(!looks_secret(r#"json!({"key": "value"})"#));
     }
 
     #[test]
