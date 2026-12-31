@@ -542,7 +542,9 @@ pub enum TerminalReason {
     /// ⟨rung 11⟩ Not returned when a remediation is in force
     /// ([`super::remediate::active_remediation`]): a reviewer that asked for
     /// changes is the spec's own reason to re-dispatch a succeeded issue, and
-    /// the attempt cap below is what bounds it.
+    /// the attempt cap below is what bounds it. A run that only recorded the
+    /// last attempt at a fix that ended also returns this, unless that attempt
+    /// succeeded.
     AlreadySucceeded { commit_sha: Option<String> },
     /// The per-issue attempt cap was reached — for a remediation, its own cap
     /// counted from the issue's first success. Terminal: per the spec,
@@ -1012,18 +1014,18 @@ fn serialize_issue<S: serde::Serializer>(
     state.end()
 }
 
-/// The commit the issue branch (`refs/heads/<branch>`) points at, for the
-/// lineage record's `commit_sha`. It is the branch tip, not `HEAD`, because
+/// The commit the issue branch (`refs/heads/<branch>`) points at. Read when a
+/// run ends, it becomes the lineage record's `commit_sha`. It is the branch tip, not `HEAD`, because
 /// the PR is opened from the branch and the IC may have left `HEAD` on
 /// another checkout; it is the same tip the signing guard checked. Best-effort: an IC
 /// that satisfied a read-only gate without committing anything is a
 /// legitimate success, so an unreadable branch degrades to `None` rather than
 /// failing a run that otherwise succeeded.
-fn branch_tip(worktree: &Worktree) -> Option<String> {
-    read_branch_tip(&worktree.path, &worktree.branch).unwrap_or_else(|e| {
+pub(super) fn branch_tip(dir: &Path, branch: &str) -> Option<String> {
+    read_branch_tip(dir, branch).unwrap_or_else(|e| {
         tracing::warn!(
             error = %e,
-            branch = %worktree.branch,
+            branch,
             "autopilot could not read the issue branch's tip; the attempt is recorded without \
              its commit"
         );
@@ -1059,6 +1061,46 @@ fn read_branch_tip(dir: &Path, branch: &str) -> Result<Option<String>, String> {
         Some(1) => Ok(None),
         _ => Err(worktree::bounded_stderr(&output.stderr)),
     }
+}
+
+/// The commit the branch was at when a run ended. Read it as soon as the run
+/// is over: someone can commit after that, and the gate never saw it.
+///
+/// A supervised run recorded it. One without a record ended just now, unless it
+/// was recovered: then the commit is not known.
+fn ended_at(
+    worktree: &Worktree,
+    artifacts: Option<&InvocationArtifacts>,
+    recovered: bool,
+) -> Option<String> {
+    match artifacts.and_then(super::invocation::recorded_branch_tip) {
+        Some(recorded) => recorded,
+        None if recovered => None,
+        None => branch_tip(&worktree.path, &worktree.branch),
+    }
+}
+
+/// The commit a success is for, given the one its run ended at. `None` if the
+/// branch no longer holds that commit: the signing guard checked the commits
+/// on the branch as it is now.
+fn success_commit(worktree: &Worktree, ended_at: Option<String>) -> Option<String> {
+    let now = branch_tip(&worktree.path, &worktree.branch);
+    let held = ended_at.zip(now).and_then(|(ended_at, now)| {
+        match worktree::commit_is_ancestor(&worktree.path, &ended_at, &now) {
+            Ok(held) => held.then_some(ended_at),
+            Err(error) => {
+                tracing::warn!(branch = %worktree.branch, %error, "cannot compare the commit a run ended at with its branch");
+                None
+            }
+        }
+    });
+    if held.is_none() {
+        tracing::warn!(
+            branch = %worktree.branch,
+            "cannot tell which commit of the branch a success is for; it is recorded without one"
+        );
+    }
+    held
 }
 
 /// How much of the model's own reason a `met` the guard refused keeps.
@@ -2349,15 +2391,18 @@ fn record_and_advance(
                 prior.and_then(|status| status.best_commit_sha.clone()),
             )
         };
-        lineage::upsert_issue_status_tx(
-            tx,
-            &IssueStatus {
-                issue: issue.clone(),
-                best_verdict,
-                best_commit_sha,
-                cumulative_attempt_n: record.attempt_n,
-            },
-        )?;
+        let status = IssueStatus {
+            issue: issue.clone(),
+            best_verdict,
+            best_commit_sha,
+            cumulative_attempt_n: record.attempt_n,
+        };
+        if verdict == AttemptOutcome::Success {
+            let gate = owned.as_ref().and_then(|claim| claim.gate.clone());
+            lineage::upsert_green_status_tx(tx, &status, gate)?;
+        } else {
+            lineage::upsert_issue_status_tx(tx, &status)?;
+        }
         match &then {
             Some(next) => dispatch_state::write_claim_tx(tx, next)?,
             None => {
@@ -2594,6 +2639,26 @@ fn validate_dispatch_claim(
     implementer: Implementer,
 ) -> Result<Option<dispatch_state::Claim>, MemoryError> {
     let claim = dispatch_state::get_claim(db, issue)?;
+    // `a-b/c` and `a/b-c` share these records. Counting the other's attempts
+    // as this issue's, or the reverse, can lose a paid one.
+    let status = lineage::get_issue_status(db, issue)?;
+    let owners = [
+        claim.as_ref().map(|claim| &claim.state.issue),
+        status.as_ref().map(|status| &status.issue),
+    ];
+    if let Some(other) = owners
+        .into_iter()
+        .flatten()
+        .find(|owner| !remediate::same_issue(owner, issue))
+    {
+        return Err(MemoryError::Validation(format!(
+            "{} and {} share their stored records and worktree path, and the records here are \
+             for the second. Nothing was run. Use a separate database and worktree root for \
+             each repository",
+            issue.canonical(),
+            remediate::owner_name(other)
+        )));
+    }
     if let Some(dispatch_state::Claim { state, .. }) = &claim {
         if state.phase() == Some(DispatchPhase::PausedCompletionUnproven) {
             return Err(MemoryError::Validation(format!(
@@ -3063,9 +3128,19 @@ pub fn run_issue(
     // for every dispatch of this run — a remediation cannot arrive mid-run,
     // because arming one requires a review of a PR this run is still writing
     // commits to.
+    let unrecorded = existing_state.as_ref().is_some_and(|state| {
+        state.is_unrecorded(status.as_ref().map_or(0, |s| s.cumulative_attempt_n))
+    });
+    if unrecorded {
+        remediate::drop_unreadable(db, issue)?;
+    }
     let remediation = remediate::active_remediation(db, issue)?;
     if let Some(existing) = &status {
-        if existing.best_verdict == Some(AttemptOutcome::Success) && remediation.is_none() {
+        // An attempt nobody recorded is recovered first, fix or no fix.
+        if existing.best_verdict == Some(AttemptOutcome::Success)
+            && remediation.is_none()
+            && !unrecorded
+        {
             if config.implementer.recovers_invocations() {
                 // Only the state this run read; see `write_state`.
                 if let Some(claim) = &existing_claim {
@@ -3125,8 +3200,31 @@ pub fn run_issue(
     // a new one. The spec's crash-safe-state section is why the session uuid
     // lives in the drawer rather than in the caller's memory: "any Lead can
     // resume any IC".
+    //
+    // Except a Claude session that was told to pass another gate. Its goal
+    // stays the old one when it is resumed, so a success would not be for the
+    // gate approved now. Its IC was found idle above, or will be below. A run
+    // that was killed during its first launch did not claim its session yet,
+    // but may have opened it.
+    let gate = gate_config::commands_sha256(&gate_commands);
+    let given_gate = match &existing_claim {
+        Some(claim) => Some(match &claim.gate {
+            Some(given) => given.clone(),
+            None => gate_config::gate_at(db, &issue.repo, &claim.state.started_at)?,
+        }),
+        None => None,
+    };
+    let gate_replaced = !config.implementer.recovers_invocations()
+        && given_gate.as_ref().is_some_and(|given| *given != gate);
+    if gate_replaced {
+        tracing::info!(
+            issue = %issue.canonical(),
+            "autopilot opens a fresh Claude session because another gate was approved"
+        );
+    }
     let session_uuid = existing_state
         .as_ref()
+        .filter(|_| !gate_replaced)
         .map(|state| state.session_uuid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     // A drawer existing is *not* proof the session exists: crash safety
@@ -3335,7 +3433,7 @@ pub fn run_issue(
     let mut resuming = recovered_session_used
         || existing_state
             .as_ref()
-            .is_some_and(|state| state.session_claimed);
+            .is_some_and(|state| state.session_claimed && !gate_replaced);
     let started_at = existing_state
         .as_ref()
         .map(|state| state.started_at.clone())
@@ -3377,6 +3475,12 @@ pub fn run_issue(
     // at all would overwrite the state that names the other run's
     // invocation, releasing its slot while it may still run.
     let taken_over = || taken_over(issue);
+    // A recovered run was given the gate of its own claim. Every fresh dispatch
+    // below is given the one approved now.
+    let claim_gate = std::cell::RefCell::new(match &recovered_outcome {
+        Some(_) => given_gate,
+        None => Some(gate.clone()),
+    });
     let next_claim = |attempt_n: u32,
                       turn_n: u32,
                       phase: DispatchPhase,
@@ -3413,6 +3517,7 @@ pub fn run_issue(
             owner: Some(owner.clone()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: common_dir.clone(),
+            gate: claim_gate.borrow().clone(),
         }
     };
     let write_state = |owned: &mut Option<dispatch_state::Claim>,
@@ -3485,6 +3590,12 @@ pub fn run_issue(
 
     let terminal = loop {
         if recovered_outcome.is_none() {
+            // No fix is left to run. This was only to record the last attempt.
+            if succeeded && remediation.as_ref().is_none_or(|fix| fix.ended) {
+                break TerminalReason::AlreadySucceeded {
+                    commit_sha: status.as_ref().and_then(|s| s.best_commit_sha.clone()),
+                };
+            }
             // Rung 7's escalation, enforced rather than merely reported. Checked
             // inside the loop, not once before it: a supervisor polling
             // alongside a long run can escalate mid-run, and the next dispatch
@@ -3536,6 +3647,8 @@ pub fn run_issue(
         }
         let recovered = recovered_outcome.is_some();
         let outcome_result = if let Some(outcome) = recovered_outcome.take() {
+            // The next claim is for a fresh dispatch.
+            claim_gate.replace(Some(gate.clone()));
             Ok(outcome)
         } else {
             let attempts = prior_attempts(db, issue)?;
@@ -3949,6 +4062,13 @@ pub fn run_issue(
             if recovered {
                 unpriced_dispatches += 1;
             }
+        }
+        // Before anything below gives someone else time to commit.
+        let mut ended_commit = None;
+        if outcome.is_met() {
+            ended_commit = ended_at(worktree, invocation_artifacts.as_ref(), recovered);
+        }
+        if config.implementer.recovers_invocations() {
             invocation_artifacts = None;
         }
         // A harness that refuses to resume the session it is handed fails
@@ -4242,7 +4362,10 @@ pub fn run_issue(
             .then_some(config.implementer);
         match classification {
             DispatchClassification::Met => {
-                let commit_sha = recorded_commit_sha.unwrap_or_else(|| branch_tip(worktree));
+                let commit_sha = recorded_commit_sha.unwrap_or_else(|| {
+                    // After the signing guard, so it covers this commit.
+                    success_commit(worktree, ended_commit.take())
+                });
                 if !record_and_advance(
                     db,
                     &AttemptRecord {
@@ -4390,6 +4513,17 @@ pub fn run_issue(
             if !dispatch_state::clear_claim_if_unchanged(db, owned)? {
                 return Err(taken_over());
             }
+        }
+        // An ended fix was only kept for the attempt that is recorded now.
+        // The run is over and paid for, so a failure here must not hide it.
+        // `advance` deletes the record on a later pass.
+        let cleared = remediate::get_remediation(db, issue).and_then(|fix| {
+            fix.filter(|fix| fix.ended)
+                .map_or(Ok(false), |_| remediate::clear_remediation(db, issue))
+        });
+        if let Err(error) = cleared {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "could not delete a fix that ended");
         }
     } else if let Disposition::Park(state_label) = disposition {
         write_state(
@@ -5090,6 +5224,7 @@ sleep 0.5
             owner: Some("another-run".into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         struct LeasedHold(Option<InvocationRecovery>);
@@ -5806,6 +5941,165 @@ sleep 0.5
             .unwrap()
             .is_none());
     }
+    #[test]
+    fn a_commit_made_after_a_run_ended_is_not_taken_as_green() {
+        /// Ends at the branch tip. Then a person commits.
+        struct CommitAfterExit(CliScript);
+        impl Dispatcher for CommitAfterExit {
+            fn implementer(&self) -> Implementer {
+                self.0.implementer()
+            }
+            fn recover(
+                &mut self,
+                repo: &Path,
+                state: &DispatchState,
+            ) -> Result<InvocationRecovery, MemoryError> {
+                self.0.recover(repo, state)
+            }
+            fn dispatch(
+                &mut self,
+                repo: &Path,
+                spec: &DispatchSpec,
+            ) -> Result<DispatchOutcome, MemoryError> {
+                let outcome = self.0.dispatch(repo, spec)?;
+                let exit = serde_json::json!({
+                    "exit_code": 0, "timed_out": false, "limit_exceeded": null,
+                    "branch_tip": git_in(repo, &["rev-parse", "HEAD"]),
+                });
+                let a = spec.invocation_artifacts.as_ref().unwrap();
+                std::fs::write(&a.exit_path, exit.to_string()).unwrap();
+                git_in(repo, &["commit", "--allow-empty", "-m", "by hand"]);
+                Ok(outcome)
+            }
+        }
+        for (implementer, c) in [
+            (Implementer::Codex, codex_config()),
+            (Implementer::Muse, muse_config()),
+        ] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+            let mut d = CommitAfterExit(cli_script(implementer, vec![met()]));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &c, &mut d).unwrap();
+            assert_eq!(
+                run.terminal,
+                TerminalReason::Met {
+                    commit_sha: Some(gated)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_success_is_for_the_commit_recorded_when_the_run_ended() {
+        let db = approved_db();
+        let (_dir, wt) = fixture_worktree();
+        let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+        let a = pending_invocation(Implementer::Codex, &db, &wt, None)
+            .invocation_artifacts
+            .unwrap();
+        git_in(&wt.path, &["commit", "--allow-empty", "-m", "by hand"]);
+        let tip = git_in(&wt.path, &["rev-parse", "HEAD"]);
+        let commit = |recovered| success_commit(&wt, ended_at(&wt, Some(&a), recovered));
+        // No record: only a run that just ended is for the tip.
+        assert_eq!(commit(false), Some(tip.clone()));
+        assert_eq!(success_commit(&wt, ended_at(&wt, None, false)), Some(tip));
+        assert_eq!(commit(true), None);
+        // A record without the commit does not make it the tip either.
+        let mut exit =
+            serde_json::json!({"exit_code": 0, "timed_out": false, "limit_exceeded": null});
+        for known in [false, true] {
+            if known {
+                exit["branch_tip"] = gated.clone().into();
+            }
+            std::fs::write(&a.exit_path, exit.to_string()).unwrap();
+            for recovered in [false, true] {
+                assert_eq!(commit(recovered), known.then(|| gated.clone()));
+            }
+        }
+        std::fs::write(&a.exit_path, "{").unwrap();
+        assert_eq!(commit(false), None);
+    }
+
+    #[test]
+    fn a_recovered_success_is_for_the_commit_its_invocation_ended_at() {
+        for case in ["same", "later", "rewritten", "unrecorded"] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let gated = git_in(&wt.path, &["rev-parse", "HEAD"]);
+            let state = pending_invocation(Implementer::Codex, &db, &wt, None);
+            let mut exit =
+                serde_json::json!({"exit_code":0,"timed_out":false,"limit_exceeded":null});
+            if case != "unrecorded" {
+                exit["branch_tip"] = gated.clone().into();
+            }
+            let path = state.invocation_artifacts.unwrap().exit_path;
+            std::fs::write(path, exit.to_string()).unwrap();
+            let commit = |how: &str| git_in(&wt.path, &["commit", how, "--allow-empty", "-m", "x"]);
+            match case {
+                "later" => drop(commit("--quiet")),
+                "rewritten" => drop(commit("--amend")),
+                _ => {}
+            }
+            let mut d = cli_script(Implementer::Codex, vec![]);
+            d.recovery = Some(InvocationRecovery::Finished(met()));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(matches!(run.terminal, TerminalReason::Met { .. }), "{case}");
+            let status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
+            let known = matches!(case, "same" | "later");
+            assert_eq!(status.best_commit_sha, known.then_some(gated), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_success_is_for_the_gate_that_its_dispatch_was_given() {
+        let digest = |command: &str| gate_config::commands_sha256(&[command.to_string()]);
+        let digest_now = |db: &Database| {
+            gate_config::commands_sha256(&approved_gate_commands(db, &issue().repo).unwrap())
+        };
+        for recovered in [false, true] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let given = approved_gate_commands(&db, &issue().repo).unwrap();
+            let given = gate_config::commands_sha256(&given);
+            let mut d = if recovered {
+                pending_invocation(Implementer::Codex, &db, &wt, None);
+                let mut claim = dispatch_state::get_claim(&db, &issue()).unwrap().unwrap();
+                let old = claim.clone();
+                claim.gate = Some(given.clone());
+                assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &claim).unwrap());
+                // A person approves another gate before it is recovered.
+                gate_config::propose_gate_config(
+                    &db,
+                    &issue().repo,
+                    vec!["cargo test --workspace --locked".into()],
+                    vec![],
+                )
+                .unwrap();
+                gate_config::approve_gate_config(&db, &issue().repo).unwrap();
+                let mut d = cli_script(Implementer::Codex, vec![]);
+                d.recovery = Some(InvocationRecovery::Finished(met()));
+                d
+            } else {
+                cli_script(Implementer::Codex, vec![met()])
+            };
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(matches!(run.terminal, TerminalReason::Met { .. }));
+            let stored = || lineage::green_gate(&db, &issue()).unwrap();
+            assert_eq!(stored(), Some(given.clone()), "recovered: {recovered}");
+            assert_ne!(stored(), Some(digest("cargo test --workspace --locked")));
+            // A later failure keeps the best commit and its gate.
+            let mut status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
+            status.cumulative_attempt_n += 1;
+            lineage::upsert_issue_status(&db, &status).unwrap();
+            assert_eq!(stored(), Some(given));
+            // Without a name it is the gate that was approved by then.
+            status.best_commit_sha = Some("b".repeat(40));
+            lineage::upsert_issue_status(&db, &status).unwrap();
+            assert_eq!(stored(), Some(digest_now(&db)));
+        }
+    }
+
     /// The cap is decided where the invocation is reserved, in the same
     /// transaction, so a full day launches nothing and leaves nothing behind:
     /// no prepared invocation directory, no artifacts in the stored state,
@@ -10012,6 +10306,97 @@ sleep 0.5
     }
 
     #[test]
+    fn a_run_refuses_records_that_another_repository_owns() {
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        assert_eq!(ours.slug(), theirs.slug());
+        let db = approved_db();
+        assert!(validate_dispatch_claim(&db, &ours, Implementer::Claude).is_ok());
+        lineage::upsert_issue_status(
+            &db,
+            &IssueStatus {
+                issue: theirs.clone(),
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some("a".repeat(40)),
+                cumulative_attempt_n: 9,
+            },
+        )
+        .unwrap();
+        let error = validate_dispatch_claim(&db, &ours, Implementer::Claude).unwrap_err();
+        assert!(error.to_string().contains("a/b-c#7"), "{error}");
+        assert!(validate_dispatch_claim(&db, &theirs, Implementer::Claude).is_ok());
+    }
+
+    #[test]
+    fn an_ended_fix_only_has_its_last_attempt_recorded() {
+        // An operator can also have cleared the fix by hand, or it cannot be read.
+        for (cleared, unreadable, last) in [
+            (false, false, not_met()),
+            (true, false, not_met()),
+            (false, true, not_met()),
+            (false, false, met()),
+        ] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            lineage::upsert_issue_status(
+                &db,
+                &IssueStatus {
+                    issue: issue(),
+                    best_verdict: Some(AttemptOutcome::Success),
+                    best_commit_sha: Some("a".repeat(40)),
+                    cumulative_attempt_n: 1,
+                },
+            )
+            .unwrap();
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue(),
+                    pr_number: 42,
+                    head_sha: "deadbeef",
+                    findings: Some("bound the retry loop"),
+                    attempt_cap: 5,
+                    max_review_rounds: remediate::DEFAULT_MAX_REVIEW_ROUNDS,
+                },
+            )
+            .unwrap();
+            let native = "11111111-2222-3333-4444-555555555555";
+            let mut state = pending_invocation(Implementer::Codex, &db, &wt, Some(native));
+            state.attempt_n = 1;
+            dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+            // Its PR closed before the Lead recorded that attempt.
+            let withdrawn = remediate::withdraw_remediation(&db, &issue(), 42, None).unwrap();
+            assert!(withdrawn.is_some());
+            if cleared {
+                remediate::clear_remediation(&db, &issue()).unwrap();
+            }
+            if unreadable {
+                let key = remediate::remediation_key(&issue());
+                super::super::write_current(&db, &key, "{").unwrap();
+            }
+
+            let mut d = cli_script(Implementer::Codex, vec![met()]);
+            d.recovery = Some(InvocationRecovery::Finished(last.clone()));
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(
+                if last.is_met() {
+                    matches!(run.terminal, TerminalReason::Met { .. })
+                } else {
+                    matches!(run.terminal, TerminalReason::AlreadySucceeded { .. })
+                },
+                "{:?}",
+                run.terminal
+            );
+            assert!(d.inner.seen.is_empty(), "nothing new is paid for");
+            assert_eq!(lineage::attempts_for_issue(&db, &issue()).unwrap().len(), 1);
+            assert_eq!(remediate::get_remediation(&db, &issue()).unwrap(), None);
+            assert_eq!(
+                dispatch_state::get_dispatch_state(&db, &issue()).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn a_remediation_re_opens_a_succeeded_issue_and_tells_the_ic_what_to_fix() {
         // Rung 11's whole point. The guard that makes an issue finished is
         // the guard in the way, and the narrow exception is a reviewer's
@@ -11057,6 +11442,9 @@ satisfies it on its own"
             owner: Some("run-a".into()),
             claimed_at: None,
             common_dir: None,
+            gate: Some(gate_config::commands_sha256(
+                &approved_gate_commands(db, &issue().repo).unwrap(),
+            )),
         };
         assert!(dispatch_state::claim_if_unchanged(
             db,
@@ -11125,6 +11513,41 @@ satisfies it on its own"
         assert_eq!(b.recovered, 2);
     }
 
+    /// Its goal stays the one it was opened with, so a session that was told
+    /// to pass another gate cannot vouch for the one approved now. One that
+    /// names no gate began before this one was approved.
+    #[test]
+    fn a_claude_session_of_a_replaced_gate_is_not_resumed() {
+        let approved = gate_config::commands_sha256(&["cargo test --workspace".to_string()]);
+        for (given, kept) in [
+            (Some("other".to_string()), false),
+            (None, false),
+            (Some(approved.clone()), true),
+        ] {
+            // Without a claimed session, its run was killed in the first launch.
+            for claimed in [true, false] {
+                let db = approved_db();
+                let (_dir, wt) = fixture_worktree();
+                let old = claude_in_flight_state(&db, &wt);
+                let mut a = old.clone();
+                a.gate = given.clone();
+                a.state.session_claimed = claimed;
+                assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &a).unwrap());
+                let mut b = ClaudeEvidence::new(&db, Vec::new());
+                b.outcomes.push_back(met());
+                run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b).unwrap();
+                let (session_uuid, resumed) = match &b.seen[0].session {
+                    SessionMode::Resume { session_uuid } => (session_uuid, true),
+                    SessionMode::New { session_uuid } => (session_uuid, false),
+                };
+                assert_eq!(*session_uuid == a.state.session_uuid, kept, "{given:?}");
+                assert_eq!(resumed, kept && claimed, "{given:?}");
+                let recorded = lineage::green_gate(&db, &issue()).unwrap();
+                assert_eq!(recorded.as_ref(), Some(&approved));
+            }
+        }
+    }
+
     /// An IC for the issue that starts after the run read nothing (a fresh
     /// issue) and before its first launch stops the launch.
     #[test]
@@ -11161,6 +11584,7 @@ satisfies it on its own"
                 owner: Some("run-c".into()),
                 claimed_at: None,
                 common_dir: None,
+                gate: None,
             });
             b.outcomes.push_back(outcome.clone());
             let err = run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b)
@@ -11297,6 +11721,7 @@ satisfies it on its own"
             owner: Some(owner.into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         }
     }
 

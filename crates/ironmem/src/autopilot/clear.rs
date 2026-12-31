@@ -20,7 +20,7 @@ use super::dispatch::InvocationArtifacts;
 use super::dispatch_state::{self, DispatchState};
 use super::implementer::Implementer;
 use super::registry::{HarnessSnapshots, Liveness, LivenessSnapshot};
-use super::{lineage, remediate, AttemptOutcome, IssueRef};
+use super::{remediate, AttemptOutcome, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -444,7 +444,7 @@ pub(crate) fn claude_ic_process_holder<'a>(
 /// state is written with the count before that attempt, and recording it
 /// raises the count past it.
 fn attempt_recorded(db: &Database, state: &DispatchState) -> Result<bool, MemoryError> {
-    Ok(lineage::get_issue_status(db, &state.issue)?
+    Ok(remediate::own_status(db, &state.issue)?
         .is_some_and(|status| status.cumulative_attempt_n > state.attempt_n))
 }
 
@@ -607,18 +607,19 @@ pub fn release_settled_dispatches(
                 continue;
             }
         }
-        let status = lineage::get_issue_status(db, &state.issue)?;
+        // Another repository's would make it look finished or recorded.
+        let status = remediate::own_status(db, &state.issue)?;
         let cumulative_attempt_n = status.as_ref().map_or(0, |s| s.cumulative_attempt_n);
         let succeeded = status
             .as_ref()
             .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
         // The queue's own two "never again" deferrals, read the same way.
-        let finished = (succeeded && remediate::active_remediation(db, &state.issue)?.is_none())
+        // An ended fix is only there to record an attempt, checked below.
+        let fix = remediate::active_remediation(db, &state.issue)?;
+        let finished = (succeeded && fix.is_none_or(|fix| fix.ended))
             || remediate::attempts_charged(db, &state.issue, cumulative_attempt_n, succeeded)?
                 >= attempt_cap;
-        let unrecorded =
-            state.invocation_artifacts.is_some() && cumulative_attempt_n <= state.attempt_n;
-        if !finished || unrecorded {
+        if !finished || state.is_unrecorded(cumulative_attempt_n) {
             continue;
         }
         // Exactly the drawer judged as scanned, owner token included, and
@@ -671,6 +672,7 @@ pub fn release_settled_dispatches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autopilot::lineage;
     use crate::autopilot::process_tree::{testing, ProcessRow, ProcessSnapshot};
     use crate::autopilot::registry::{AgentEntry, RegistrySnapshot};
 
@@ -826,6 +828,7 @@ mod tests {
             owner: Some("a-run".into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         let err = clear_dispatch(&db, &issue(), || snapshots(Vec::new()))
@@ -977,6 +980,7 @@ mod tests {
             owner: Some("a-finished-run".into()),
             claimed_at: Some("2026-10-26T00:00:00Z".into()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         record_status(&db, Some(AttemptOutcome::Failed), 3);
@@ -1014,6 +1018,7 @@ mod tests {
             owner: Some("a-finished-run".into()),
             claimed_at: Some("2026-10-26T00:00:00Z".into()),
             common_dir: Some(common.path().to_string_lossy().into_owned()),
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         record_status(&db, Some(AttemptOutcome::Failed), 3);
@@ -1022,6 +1027,33 @@ mod tests {
             vec![issue()]
         );
         assert!(!old.exists(), "the old invocation directory was pruned");
+    }
+
+    #[test]
+    fn a_success_of_a_colliding_repo_slug_does_not_release_this_dispatch() {
+        let db = Database::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ours = IssueRef::new("a-b/c", 7);
+        let theirs = IssueRef::new("a/b-c", 7);
+        assert_eq!(ours.slug(), theirs.slug());
+        let mut state = held_state(Implementer::Claude, testing::invocation(dir.path()).0);
+        state.issue = ours.clone();
+        state.invocation_artifacts = None;
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        for (issue, released) in [(&theirs, 0), (&ours, 1)] {
+            lineage::upsert_issue_status(
+                &db,
+                &lineage::IssueStatus {
+                    issue: issue.clone(),
+                    best_verdict: Some(AttemptOutcome::Success),
+                    best_commit_sha: None,
+                    cumulative_attempt_n: 2,
+                },
+            )
+            .unwrap();
+            let gone = release_settled_dispatches(&db, &snapshots(Vec::new()), 3).unwrap();
+            assert_eq!(gone.len(), released, "{}", issue.canonical());
+        }
     }
 
     #[test]
@@ -1727,6 +1759,7 @@ mod tests {
             owner: Some(owner.into()),
             claimed_at: None,
             common_dir: Some(common.to_string_lossy().into_owned()),
+            gate: None,
         };
         let current = dispatch_state::get_claim(db, &issue()).unwrap();
         assert!(dispatch_state::claim_if_unchanged(db, current.as_ref(), &claim).unwrap());

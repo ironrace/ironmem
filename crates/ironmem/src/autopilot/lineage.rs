@@ -267,10 +267,14 @@ struct IssueStatusBody {
     best_verdict: Option<AttemptOutcome>,
     best_commit_sha: Option<String>,
     cumulative_attempt_n: u32,
+    /// [`super::gate_config::commands_sha256`] of the gate `best_commit_sha`
+    /// passed. Records of older versions do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    best_gate: Option<String>,
     updated_at: String,
 }
 
-fn issue_status_key(issue: &IssueRef) -> String {
+pub(super) fn issue_status_key(issue: &IssueRef) -> String {
     format!("issue-status:{}", issue.slug())
 }
 
@@ -279,10 +283,34 @@ pub fn upsert_issue_status(db: &Database, status: &IssueStatus) -> Result<String
     db.with_transaction(|tx| upsert_issue_status_tx(tx, status))
 }
 
-/// [`upsert_issue_status`] inside a caller's transaction.
+/// [`upsert_issue_status`] inside a caller's transaction. While the best
+/// commit stays the same, so does the gate it passed.
 pub(crate) fn upsert_issue_status_tx(
     tx: &rusqlite::Transaction<'_>,
     status: &IssueStatus,
+) -> Result<String, MemoryError> {
+    use rusqlite::OptionalExtension;
+    let id = super::logical_drawer_id(&issue_status_key(&status.issue));
+    let stored: Option<String> = tx
+        .query_row("SELECT content FROM drawers WHERE id = ?1", [&id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    // An unreadable status is replaced, as before.
+    let gate = stored
+        .and_then(|content| serde_json::from_str::<IssueStatusBody>(&content).ok())
+        .filter(|body| {
+            body.repo == status.issue.repo && body.best_commit_sha == status.best_commit_sha
+        })
+        .and_then(|body| body.best_gate);
+    upsert_green_status_tx(tx, status, gate)
+}
+
+/// Write the status of an issue whose best commit passed `gate`.
+pub(crate) fn upsert_green_status_tx(
+    tx: &rusqlite::Transaction<'_>,
+    status: &IssueStatus,
+    gate: Option<String>,
 ) -> Result<String, MemoryError> {
     validate_repo(&status.issue.repo)?;
     let body = IssueStatusBody {
@@ -292,10 +320,27 @@ pub(crate) fn upsert_issue_status_tx(
         best_verdict: status.best_verdict,
         best_commit_sha: status.best_commit_sha.clone(),
         cumulative_attempt_n: status.cumulative_attempt_n,
+        best_gate: gate,
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
     let content = serde_json::to_string(&body)?;
     super::write_current_tx(tx, &issue_status_key(&status.issue), &content)
+}
+
+/// The gate that the issue's best commit passed. `None` without a status.
+pub(super) fn green_gate(db: &Database, issue: &IssueRef) -> Result<Option<String>, MemoryError> {
+    let Some(drawer) = super::read_current(db, &issue_status_key(issue))? else {
+        return Ok(None);
+    };
+    let body: IssueStatusBody = serde_json::from_str(&drawer.content)?;
+    // Another repository can have the same key.
+    if body.repo != issue.repo {
+        return Ok(None);
+    }
+    match body.best_gate {
+        Some(gate) => Ok(Some(gate)),
+        None => super::gate_config::gate_at(db, &issue.repo, &body.updated_at).map(Some),
+    }
 }
 
 /// Read an issue's current-state drawer, if one has been written yet.

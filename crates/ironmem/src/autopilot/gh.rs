@@ -271,7 +271,8 @@ impl GhCli {
         };
         Ok(GhOutput {
             stdout: read(stdout)?,
-            stderr: read(stderr)?,
+            // It ends up in reports and logs. `gh` can print a request there.
+            stderr: super::scrub::scrub_credentials_and_bound(&read(stderr)?, usize::MAX).text,
             success: status.success(),
             code: status.code(),
         })
@@ -453,7 +454,7 @@ pub(super) fn review_snapshot_argv(
         [host, owner, name] => (Some(*host), *owner, *name),
         _ => return Err(MemoryError::Validation("expected [host/]owner/repo".into())),
     };
-    const QUERY: &str = "query($owner:String!, $name:String!, $pr:Int!, $issue:Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$pr) { baseRefName baseRef { target { oid } } headRefOid } issue(number:$issue) { title body } } }";
+    const QUERY: &str = "query($owner:String!, $name:String!, $pr:Int!, $issue:Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$pr) { state baseRefName baseRef { target { oid } } headRefOid } issue(number:$issue) { title body } } }";
     let mut args = vec![
         "api".into(),
         "graphql".into(),
@@ -801,6 +802,36 @@ pub fn issue_labels(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Vec<Strin
         &format!("gh issue view {}", issue.canonical()),
         GhFailure::NotFound,
     )?)
+}
+
+/// Refuse an issue that is not queued for Autopilot now, whatever an earlier
+/// listing said: one that closed, or that is no longer only `agent:ready`.
+pub(super) fn require_ready(gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<(), MemoryError> {
+    #[derive(Deserialize)]
+    struct Issue {
+        state: String,
+    }
+    let mut argv = issue_view_labels_argv(issue);
+    if let Some(fields) = argv.last_mut() {
+        fields.push_str(",state");
+    }
+    let mut read = || -> Result<(Issue, Vec<String>), MemoryError> {
+        let out = gh.run(&argv)?;
+        let text = out.require_success(
+            &format!("gh issue view {}", issue.canonical()),
+            GhFailure::NotFound,
+        )?;
+        Ok((serde_json::from_str(text)?, parse_issue_labels(text)?))
+    };
+    let (now, labels) =
+        read().map_err(|e| MemoryError::NotReady(format!("cannot read the issue again: {e}")))?;
+    if now.state.eq_ignore_ascii_case("open") && super::labels::eligibility(&labels).is_eligible() {
+        return Ok(());
+    }
+    Err(MemoryError::NotReady(format!(
+        "{} is no longer queued for Autopilot, so its PR is left alone",
+        issue.canonical()
+    )))
 }
 
 /// How many labels one [`repo_labels`] read asks `gh` for.
@@ -1441,14 +1472,14 @@ pub(super) fn closed_ready_pr(
     .then_some(pr.number))
 }
 
-/// A fork can use an identical head branch name.
-pub(super) fn confirms_landing(
+/// The head that this repository's own PR landed at, if it is merged. A fork
+/// can use an identical head branch name.
+pub(super) fn landed_head(
     gh: &mut dyn GhRunner,
     repo: &str,
     number: u64,
     branch: &str,
-    green: &str,
-) -> Result<bool, MemoryError> {
+) -> Result<Option<String>, MemoryError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Landing {
@@ -1469,12 +1500,12 @@ pub(super) fn confirms_landing(
     ])?;
     let pr: Landing =
         serde_json::from_str(out.require_success("gh pr view for cleanup", GhFailure::NotFound)?)?;
-    Ok(pr.number == number
+    Ok((pr.number == number
         && pr.state == "MERGED"
         && !pr.is_cross_repository
         && pr.head_ref_name == branch
-        && !green.is_empty()
-        && pr.head_ref_oid.eq_ignore_ascii_case(green))
+        && !pr.head_ref_oid.is_empty())
+    .then_some(pr.head_ref_oid))
 }
 
 /// `gh issue view N --repo R --json comments`.
@@ -1546,13 +1577,17 @@ pub fn issue_comments(
 
 // ── rung 10: finding the PR an IC opened ────────────────────────────────
 
+/// How many PRs one listing reads.
+const PR_LIST_LIMIT: usize = 100;
+
 /// Fields [`pr_list_head_argv`] asks for.
 ///
 /// `headRefOid` is the load-bearing one: rung 6 refuses a merge unless the
 /// commit a review read is still the PR head, and rung 10 decides whether a
 /// PR *needs* reviewing by asking whether a review exists at this SHA. A
 /// listing without it could name a PR but never advance it.
-pub const PR_LIST_HEAD_FIELDS: &str = "number,headRefName,headRefOid,baseRefName,isDraft,url";
+pub const PR_LIST_HEAD_FIELDS: &str =
+    "number,headRefName,headRefOid,baseRefName,isDraft,url,isCrossRepository";
 
 /// `gh pr list --repo R --head B --state open --json <PR_LIST_HEAD_FIELDS>`.
 ///
@@ -1606,7 +1641,7 @@ pub(super) fn pr_list_fields(
         "--json".into(),
         fields.into(),
         "--limit".into(),
-        "100".into(),
+        PR_LIST_LIMIT.to_string(),
     ]
 }
 
@@ -1626,17 +1661,43 @@ pub struct PrForBranch {
     pub url: String,
 }
 
+/// Refuse a full list. Forks' PRs could have pushed this repository's own off
+/// it.
+pub(super) fn require_whole_pr_list(listed: usize) -> Result<(), MemoryError> {
+    if listed >= PR_LIST_LIMIT {
+        return Err(MemoryError::Validation(format!(
+            "`gh pr list` returned {listed} PRs, so some can be missing"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse `gh pr list --json` output.
 ///
 /// A PR numbered 0 is dropped on [`parse_issue_list`]'s reasoning: GitHub
 /// never issues one, so its only source is a malformed response, and a `#0`
 /// reaching [`super::merge::execute_merge`] would name a PR no human command
 /// can.
+///
+/// A fork's PR is dropped too. Anyone can open one from a branch with the same
+/// name, and Autopilot opens its own from this repository.
 pub fn parse_pr_list_head(stdout: &str) -> Result<Vec<PrForBranch>, MemoryError> {
-    let prs: Vec<PrForBranch> = serde_json::from_str(stdout.trim()).map_err(|e| {
+    #[derive(Deserialize)]
+    struct Listed {
+        #[serde(flatten)]
+        pr: PrForBranch,
+        #[serde(default, rename = "isCrossRepository")]
+        from_fork: bool,
+    }
+    let prs: Vec<Listed> = serde_json::from_str(stdout.trim()).map_err(|e| {
         MemoryError::Validation(format!("could not parse `gh pr list --json`: {e}"))
     })?;
-    Ok(prs.into_iter().filter(|p| p.number != 0).collect())
+    require_whole_pr_list(prs.len())?;
+    Ok(prs
+        .into_iter()
+        .filter(|listed| listed.pr.number != 0 && !listed.from_fork)
+        .map(|listed| listed.pr)
+        .collect())
 }
 
 /// Why [`open_pr_for_branch`] could not name exactly one PR.
@@ -1685,6 +1746,21 @@ pub fn open_pr_for_branch(
             Ok(PrLookup::Ambiguous { numbers })
         }
     }
+}
+
+/// Whether an open PR other than `pr` is on this issue's branch. The issue's
+/// labels, fix and worktree are then that one's.
+pub(super) fn has_successor(
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+    pr: u64,
+) -> Result<bool, MemoryError> {
+    let branch = super::worktree::branch_name(issue);
+    Ok(match open_pr_for_branch(gh, &issue.repo, &branch)? {
+        PrLookup::None => false,
+        PrLookup::Found(open) => open.number != pr,
+        PrLookup::Ambiguous { .. } => true,
+    })
 }
 
 /// Every pull request ever opened on `head_branch`, open or not, oldest
@@ -3103,6 +3179,26 @@ mod tests {
         // A merged or closed PR on this branch is not work waiting to
         // advance, and the exclusion must not depend on a CLI default.
         assert!(argv.windows(2).any(|w| w == ["--state", "open"]));
+    }
+
+    #[test]
+    fn a_fork_pr_from_a_branch_with_the_same_name_is_not_the_issues_pr() {
+        assert!(PR_LIST_HEAD_FIELDS.contains("isCrossRepository"));
+        let issue = IssueRef::new("owner/repo", 17);
+        let listing = |fork: bool| {
+            ScriptedGh::new(vec![Ok(GhOutput::ok(&format!(
+                r#"[{{"number":9,"isCrossRepository":{fork}}}]"#
+            )))])
+        };
+        assert!(!has_successor(&mut listing(true), &issue, 5).unwrap());
+        assert!(has_successor(&mut listing(false), &issue, 5).unwrap());
+        assert_eq!(
+            open_pr_for_branch(&mut listing(true), "owner/repo", "b").unwrap(),
+            PrLookup::None
+        );
+        let full = vec![r#"{"number":9,"isCrossRepository":true}"#; PR_LIST_LIMIT].join(",");
+        let mut gh = ScriptedGh::new(vec![Ok(GhOutput::ok(&format!("[{full}]")))]);
+        assert!(open_pr_for_branch(&mut gh, "owner/repo", "b").is_err());
     }
 
     #[test]

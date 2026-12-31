@@ -4,7 +4,7 @@ use crate::autopilot::assessment::{self, Assessment};
 use crate::autopilot::evidence::{self, Decision, DecisionDetail, HoldReason};
 use crate::autopilot::focused::Outcome;
 use crate::autopilot::merge::MergeHold;
-use crate::autopilot::review::structured::{Finding, Slot};
+use crate::autopilot::review::structured::{Finding, ReviewerResult, Slot};
 use crate::autopilot::review::{ReviewVerdict, RiskClass};
 use crate::autopilot::tier::{Tier, Trigger};
 use crate::db::schema::Database;
@@ -22,6 +22,10 @@ pub struct Report {
     pub round: u64,
     pub tier: Tier,
     pub reasons: Vec<Trigger>,
+    /// The selected reviewer, when Thorough asks only Opus instead. Never set
+    /// for Claude, which Opus is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Slot>,
     pub reviewers: Vec<Reviewer>,
     pub checks: Vec<CheckResult>,
     pub skipped: Vec<String>,
@@ -54,6 +58,23 @@ pub struct CheckResult {
     pub replayed_findings: Vec<Finding>,
 }
 
+/// The result must already be scrubbed, as assessment::review_results does.
+impl From<ReviewerResult> for Reviewer {
+    fn from(result: ReviewerResult) -> Self {
+        Self {
+            slot: result.slot,
+            requested_model: clean(&result.requested_model),
+            actual_model: clean(&result.actual_model),
+            reviewed_sha: result.reviewed_sha,
+            verdict: result.judgment.verdict,
+            reason: result.judgment.reason,
+            risk_class: result.judgment.risk_class,
+            total_cost_usd: result.total_cost_usd,
+            findings: result.judgment.findings,
+        }
+    }
+}
+
 fn clean(s: &str) -> String {
     let scrubbed = super::scrub::scrub_and_bound(s, super::lineage::MAX_LINEAGE_FIELD_CHARS);
     crate::sanitize::collapse_whitespace_and_control(&scrubbed.text, true)
@@ -66,27 +87,149 @@ pub(super) fn storage_key(a: &Assessment) -> String {
     )
 }
 
+/// The hosted vote. Its reason can be from before a rule that would have
+/// removed something.
+fn hosted(a: &Assessment) -> Option<assessment::HostedReview> {
+    let mut hosted = a.hosted.clone()?;
+    hosted.reason = clean(&hosted.reason);
+    Some(hosted)
+}
+
 impl Report {
+    /// One read back from a merge record. An earlier version may have stored
+    /// it with less scrubbing.
+    pub(super) fn scrubbed(mut self) -> Self {
+        if let Some(hosted) = &mut self.hosted {
+            hosted.reason = clean(&hosted.reason);
+        }
+        for reviewer in &mut self.reviewers {
+            // Line breaks stay, as in a report that was not stored.
+            reviewer.reason = assessment::clean(&reviewer.reason);
+            reviewer
+                .findings
+                .iter_mut()
+                .for_each(assessment::scrub_finding);
+        }
+        for check in &mut self.checks {
+            check.reason = clean(&check.reason);
+            check
+                .replayed_findings
+                .iter_mut()
+                .for_each(assessment::scrub_finding);
+        }
+        self
+    }
+
+    /// What is known without reading the round's evidence, for a review that
+    /// was paid for and whose evidence cannot be read back.
+    pub(super) fn without_evidence(a: &Assessment) -> Self {
+        Self {
+            drawer_id: None,
+            hosted: hosted(a),
+            failures: a.failures.clone(),
+            round: a.round,
+            tier: a.tier,
+            reasons: vec![],
+            replaced: None,
+            reviewers: vec![],
+            checks: vec![],
+            skipped: vec!["the stored evidence could not be read".into()],
+            decision: String::new(),
+        }
+    }
+
     pub(super) fn load(
         db: &Database,
         a: &Assessment,
         selected: Slot,
         decision: Decision,
     ) -> Result<(Self, Option<MergeHold>), MemoryError> {
-        let reviews = assessment::review_results(db, &a.key, a.round)?;
-        let checks = assessment::check_results(db, &a.key, a.round)?;
-        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
         let mut history = Vec::new();
         for n in 1..a.round {
             let Some(prior) = assessment::by_round(db, &a.key.repo, a.key.issue, a.key.pr, n)?
             else {
-                skipped.push(format!("missing replay history for round {n}"));
                 break;
             };
-            history.push(assessment::check_results(db, &prior.key, n)?);
+            history.push(evidence::replay_checks(db, &prior)?);
         }
-        let replay = evidence::replay_requirements(&history);
-        let missing_history = history.len() as u64 != a.round.saturating_sub(1) || replay.is_err();
+        let (mut report, hold) = Self::load_with(db, a, selected, decision, &history)?;
+        let earlier = evidence::unverified_findings(db, &a.key, a.round)?;
+        for open in earlier.iter().filter(|open| open.round < a.round) {
+            report.skipped.push(format!(
+                "round {} reported a defect at {} that no check has verified",
+                open.round,
+                clean(&open.finding.location)
+            ));
+        }
+        // An earlier reviewer described this defect, and only now did its check
+        // reproduce it. The fix needs that description.
+        let described = evidence::unsettled_findings(db, &a.key, a.round.saturating_sub(1))?;
+        for check in &mut report.checks {
+            if check.outcome == Outcome::Reproduced && check.replayed_findings.is_empty() {
+                check.replayed_findings.extend(
+                    described
+                        .iter()
+                        .map(|open| &open.finding)
+                        .filter(|f| f.proposed_checks.iter().any(|n| clean(n) == check.name))
+                        .cloned(),
+                );
+            }
+        }
+        // Or it already did at an earlier head, where the round that reproduced
+        // it had no description of its own either. Follow the same artifact.
+        let current = assessment::check_results(db, &a.key, a.round)?;
+        for check in &mut report.checks {
+            if check.outcome != Outcome::Reproduced || !check.replayed_findings.is_empty() {
+                continue;
+            }
+            let Some(artifact) = current
+                .iter()
+                .find(|c| clean(&c.check.name) == check.name)
+                .and_then(|c| c.verification.artifact.as_ref())
+            else {
+                continue;
+            };
+            for (index, round) in history.iter().enumerate().rev() {
+                let Some(old) = round.iter().find(|c| {
+                    c.verification.outcome == Outcome::Reproduced
+                        && c.verification.artifact.as_ref() == Some(artifact)
+                }) else {
+                    continue;
+                };
+                check.replayed_findings.extend(
+                    evidence::unsettled_findings(db, &old.verification.key, index as u64)?
+                        .into_iter()
+                        .map(|open| open.finding)
+                        .filter(|f| f.proposed_checks.contains(&old.check.name)),
+                );
+                if !check.replayed_findings.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok((report, hold))
+    }
+
+    /// `history` holds the checks of every round before this one, in order.
+    pub(super) fn load_with(
+        db: &Database,
+        a: &Assessment,
+        selected: Slot,
+        decision: Decision,
+        history: &[Vec<assessment::CheckEvidence>],
+    ) -> Result<(Self, Option<MergeHold>), MemoryError> {
+        let reviews = assessment::review_results(db, &a.key, a.round)?;
+        let checks = assessment::check_results(db, &a.key, a.round)?;
+        let mut skipped: Vec<_> = a.missing_or_skipped.iter().map(|s| clean(s)).collect();
+        let gap = history.len() as u64 != a.round.saturating_sub(1);
+        if gap {
+            skipped.push(format!(
+                "missing replay history for round {}",
+                history.len() + 1
+            ));
+        }
+        let replay = evidence::replay_requirements(history);
+        let missing_history = gap || replay.is_err();
         if replay.is_err() {
             for c in history
                 .iter()
@@ -135,24 +278,7 @@ impl Report {
             reason.rule = clean(&reason.rule);
             reason.paths = reason.paths.iter().map(|s| clean(s)).collect();
         }
-        let reviewers = reviews
-            .into_iter()
-            .map(|r| {
-                let result = r.result;
-                Reviewer {
-                    slot: result.slot,
-                    requested_model: clean(&result.requested_model),
-                    actual_model: clean(&result.actual_model),
-                    reviewed_sha: result.reviewed_sha,
-                    verdict: result.judgment.verdict,
-                    reason: result.judgment.reason,
-                    risk_class: result.judgment.risk_class,
-                    total_cost_usd: result.total_cost_usd,
-                    // assessment::record_review scrubs all finding fields.
-                    findings: result.judgment.findings,
-                }
-            })
-            .collect();
+        let reviewers = reviews.into_iter().map(|r| r.result.into()).collect();
         for check in &a.required_checks {
             if !checks.iter().any(|e| e.check == *check) {
                 skipped.push(format!("{} was not run", clean(&check.name)));
@@ -211,11 +337,16 @@ impl Report {
         Ok((
             Report {
                 drawer_id: super::read_current(db, &storage_key(a))?.map(|d| d.id),
-                hosted: a.hosted.clone(),
+                hosted: hosted(a),
                 failures: a.failures.clone(),
                 round: a.round,
                 tier: a.tier,
                 reasons,
+                replaced: (a.tier == Tier::Thorough
+                    && selected != Slot::Claude
+                    && a.required_roles.iter().any(|r| r.slot == Slot::Opus)
+                    && !a.required_roles.iter().any(|r| r.slot == selected))
+                .then_some(selected),
                 reviewers,
                 checks,
                 skipped,
@@ -252,6 +383,9 @@ impl Report {
         }
         for r in &self.reasons {
             lines.push(format!("  {} {}", r.rule, r.paths.join(", ")));
+        }
+        if let Some(slot) = self.replaced {
+            lines.push(format!("  Opus replaces the selected {slot:?} reviewer"));
         }
         for r in &self.reviewers {
             let cost = r
@@ -523,6 +657,7 @@ mod tests {
             round: 3,
             tier: Tier::Deep,
             reasons: vec![],
+            replaced: None,
             reviewers: vec![],
             checks: vec![
                 check("small", "artifact-a"),

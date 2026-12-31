@@ -556,10 +556,19 @@ pub fn plan_queue(
             let succeeded = status
                 .as_ref()
                 .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
-            if succeeded && remediate::active_remediation(db, &issue)?.is_none() {
+            // An attempt that is not recorded yet still has to be, even if its
+            // fix was cleared. The run records it and dispatches nothing.
+            // It also deletes a fix that cannot be read.
+            let unrecorded = succeeded && remediate::attempt_unrecorded(db, &issue)?;
+            if succeeded
+                && !unrecorded
+                && remediate::active_remediation(db, &issue)?.is_none_or(|fix| fix.ended)
+            {
                 defer(DeferReason::AlreadySucceeded);
                 continue;
             }
+            // Then no cap on new attempts applies.
+            let only_records = unrecorded && remediate::dispatches_nothing(db, &issue)?;
             let cumulative_attempt_n = status.as_ref().map(|s| s.cumulative_attempt_n).unwrap_or(0);
             // Read through the same count `run_issue` applies. The cap is
             // enforced in both places on purpose ("same predicate, one place
@@ -569,16 +578,18 @@ pub fn plan_queue(
             // as `AttemptCapReached` on every tick and `run_issue` would never
             // see it.
             let charged = remediate::attempts_charged(db, &issue, cumulative_attempt_n, succeeded)?;
-            if charged >= config.attempt_cap {
+            if !only_records && charged >= config.attempt_cap {
                 defer(DeferReason::AttemptCapReached {
                     cumulative_attempt_n,
                 });
                 continue;
             }
 
-            if let Some(signature) = supervise::escalated_signature(db, &issue)? {
-                defer(DeferReason::StrategyEscalated { signature });
-                continue;
+            if !only_records {
+                if let Some(signature) = supervise::escalated_signature(db, &issue)? {
+                    defer(DeferReason::StrategyEscalated { signature });
+                    continue;
+                }
             }
 
             let key = dispatch_state::dispatch_state_key(&issue);
@@ -1090,6 +1101,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reason_for(&plan, 1), DeferReason::AlreadySucceeded);
+    }
+
+    #[test]
+    fn a_succeeded_issue_is_run_to_record_its_last_attempt() {
+        use crate::autopilot::implementer::Implementer;
+        use crate::autopilot::process_tree::testing;
+        struct AllEnded;
+        impl LivenessSnapshot for AllEnded {
+            fn liveness(&self, _: &DispatchState) -> Liveness {
+                Liveness::NotListed
+            }
+            fn reason(&self, _: Implementer) -> String {
+                String::new()
+            }
+            fn claude_names(&self) -> Vec<&str> {
+                Vec::new()
+            }
+        }
+        let db = approved(&[REPO]);
+        let issue = IssueRef::new(REPO, 1);
+        put_status(&db, &issue, 1, true);
+        put_state_for(&db, &issue, "ic", Implementer::Codex);
+        let run = tempfile::tempdir().unwrap();
+        let (artifacts, _) = testing::invocation(run.path());
+        testing::complete(&artifacts);
+        let artifacts = serde_json::to_string(&artifacts)
+            .unwrap()
+            .replace("owner-repo-42", &issue.slug());
+        let mut state = dispatch_state::get_dispatch_state(&db, &issue)
+            .unwrap()
+            .unwrap();
+        state.invocation_artifacts = Some(serde_json::from_str(&artifacts).unwrap());
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+        // Without a fix armed: `remediate --clear` can have dropped it. Or it
+        // cannot be read.
+        let fix = remediate::remediation_key(&issue);
+        for (attempts, unreadable, admitted) in
+            [(1, true, true), (1, false, true), (2, false, false)]
+        {
+            remediate::clear_remediation(&db, &issue).unwrap();
+            if unreadable {
+                crate::autopilot::write_current(&db, &fix, "{").unwrap();
+            }
+            put_status(&db, &issue, attempts, true);
+            let backlog = [backlog(REPO, vec![ready(1)])];
+            let plan = plan_queue(&db, &backlog, &AllEnded, &config()).unwrap();
+            assert_eq!(plan.dispatch.len(), usize::from(admitted), "{plan:?}");
+            if !admitted {
+                assert_eq!(reason_for(&plan, 1), DeferReason::AlreadySucceeded);
+            }
+            // So the Lead pays for no advice on it.
+            assert!(remediate::dispatches_nothing(&db, &issue).unwrap());
+        }
     }
 
     #[test]

@@ -39,10 +39,16 @@ fn open_head(
         "open",
         "number,headRefName,headRefOid,baseRefName,isCrossRepository",
     ))?;
-    let [head]: [Head; 1] = serde_json::from_str(
+    let mut heads: Vec<Head> = serde_json::from_str(
         out.require_success("gh pr list for regate", gh::GhFailure::NotFound)?,
     )
     .map_err(|_| refused("expected exactly one open PR with complete head information"))?;
+    gh::require_whole_pr_list(heads.len())?;
+    // Anyone can open one from a fork's branch of the same name.
+    heads.retain(|head| !head.is_cross_repository);
+    let [head]: [Head; 1] = heads
+        .try_into()
+        .map_err(|_| refused("expected exactly one open PR with complete head information"))?;
     if head.number == 0
         || head.head_ref_name != branch
         || head.base_ref_name.trim().is_empty()
@@ -64,7 +70,7 @@ fn inputs(
         .filter(|s| s.issue == *issue && s.best_verdict == Some(lineage::AttemptOutcome::Success))
         .ok_or_else(|| refused("no prior successful attempt for this issue"))?;
     if dispatch_state::raw_dispatch_state(db, issue)?.is_some()
-        || remediate::active_remediation(db, issue)?.is_some()
+        || remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended)
     {
         return Err(refused(
             "resolve the outstanding dispatch or armed remediation first",
@@ -117,10 +123,11 @@ pub fn regate(
     status.best_commit_sha = Some(head.head_ref_oid.clone());
     db.with_immediate_transaction(|tx| {
         unchanged()?;
-        lineage::upsert_issue_status_tx(tx, &status)?;
+        let gate = gate_config::commands_sha256(config.gate_commands());
+        lineage::upsert_green_status_tx(tx, &status, Some(gate))?;
         // A -> B -> A can resurrect a dormant remediation armed against A.
         // Read our own write and roll it back before Lead can see that state.
-        if remediate::active_remediation(db, issue)?.is_some() {
+        if remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended) {
             return Err(refused("this head would reactivate a past remediation"));
         }
         Ok(())
@@ -190,7 +197,36 @@ fn run_command(
 mod tests {
     use std::time::Duration;
 
-    use crate::autopilot::regate::{gate_shell, run_command};
+    use crate::autopilot::regate::{gate_shell, open_head, run_command};
+    use crate::autopilot::{gh, IssueRef};
+
+    #[test]
+    fn regate_ignores_forks_but_refuses_a_list_that_can_be_cut_off() {
+        struct Listing(String);
+        impl gh::GhRunner for Listing {
+            fn run(&mut self, _: &[String]) -> Result<gh::GhOutput, crate::error::MemoryError> {
+                Ok(gh::GhOutput {
+                    success: true,
+                    stdout: self.0.clone(),
+                    stderr: String::new(),
+                    code: Some(0),
+                })
+            }
+        }
+        let pr = |fork: bool| {
+            serde_json::json!({
+                "number": 1, "headRefName": "b", "headRefOid": "a".repeat(40),
+                "baseRefName": "main", "isCrossRepository": fork,
+            })
+        };
+        for (forks, accepted) in [(0, true), (98, true), (99, false)] {
+            let mut prs = vec![pr(false)];
+            prs.extend((0..forks).map(|_| pr(true)));
+            let mut gh = Listing(serde_json::to_string(&prs).unwrap());
+            let head = open_head(&mut gh, &IssueRef::new("o/r", 1), "b");
+            assert_eq!(head.is_ok(), accepted, "{forks} forks");
+        }
+    }
 
     #[test]
     fn regate_cannot_inherit_a_noop_shell_or_overridden_command() {

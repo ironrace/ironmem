@@ -2181,6 +2181,9 @@ pub struct PrReview {
     pub dispatched: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<super::evidence_report::Report>,
+    /// Whether this call ran a focused check, as against reporting saved ones.
+    #[serde(skip)]
+    pub checked: bool,
     /// Available to report builders. Never serialize raw paths or test source.
     #[serde(skip)]
     pub assessment: Option<super::assessment::Assessment>,
@@ -2189,8 +2192,10 @@ pub struct PrReview {
     pub pr_number: u64,
     pub outcome: ReviewOutcome,
     pub decision: MergeDecision,
-    /// The drawer id of the appended review record, or `None` when the
-    /// review was refused before it ran (see [`PrReview::dispatched`]).
+    /// The drawer id of the appended review record. `None` when the review
+    /// was refused before it ran (see [`PrReview::dispatched`]) or left the
+    /// round unfinished. With [`PrReview::retry`] it is set only if the round
+    /// settled before the step that failed.
     pub record_drawer_id: Option<String>,
     /// Why no reviewer was launched, or `None` when one was.
     ///
@@ -2199,6 +2204,10 @@ pub struct PrReview {
     /// decision. This field exists so a Lead can tell "retry when the day
     /// rolls over" from "something is broken".
     pub refusal: Option<ReviewRefusal>,
+    /// Why this review has to run again, if it does. It never authorizes a
+    /// merge, even if its round was settled before a later step failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
     /// Whether the review's non-empty `follow_up` reached the PR as a
     /// comment (#403). `None` when there was nothing to post, or when the
     /// caller does not post — only [`super::advance`] does. Set by the
@@ -2216,6 +2225,57 @@ pub struct PrReview {
     /// ceiling refused the review before a prompt was chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub round: Option<ReviewRound>,
+}
+
+/// A review that was reported but not settled. See [`PrReview::retry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Retry {
+    pub reason: RetryReason,
+    pub detail: String,
+}
+
+impl Retry {
+    /// `detail` can quote `gh`, and is printed as it is.
+    pub(super) fn new(reason: RetryReason, detail: impl AsRef<str>) -> Self {
+        Self {
+            reason,
+            detail: one_line(
+                &super::scrub::scrub_secrets(&super::scrub::strip_hidden(detail.as_ref()).0).0,
+                MAX_LINEAGE_FIELD_CHARS,
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryReason {
+    /// The base moved. The next review gets a fresh assessment.
+    BaseMoved,
+    /// The head, base branch or requirements changed before every vote was in.
+    PrChanged,
+    /// The PR closed or merged.
+    PrNotOpen,
+    /// The final GitHub read failed. The votes are saved.
+    SnapshotUnread,
+    /// A step failed after a reviewer started. Any votes so far are saved, but
+    /// if a reviewer may still have been running the next run holds.
+    Interrupted,
+    /// A finished vote could not be saved, so the next run may need a human.
+    VoteNotSaved,
+}
+
+impl RetryReason {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::BaseMoved => "Retry with a fresh assessment on the new base",
+            Self::PrChanged => "Retry on the current PR",
+            Self::PrNotOpen => "The PR is no longer open",
+            Self::SnapshotUnread => "Retry the snapshot check (votes saved)",
+            Self::Interrupted => "Run it again. It may hold for a human",
+            Self::VoteNotSaved => "A vote could not be saved. The next run may hold for a human",
+        }
+    }
 }
 
 /// Which prompt a review was rendered with (#403).
@@ -2436,14 +2496,17 @@ impl PrReview {
     /// comment and the `--json` report say it.
     ///
     /// The reason and the follow-up (#403) are the reviewer's text, already
-    /// scrubbed by [`review_pr`]. Here their control characters are dropped
+    /// scrubbed by [`review_pr`]. Here their control, bidirectional and
+    /// zero-width characters are dropped
     /// and their later lines are indented six spaces, past the report's own
     /// two-space fields, so no part of them reads as a report field or
     /// reaches the terminal as an escape sequence (`report_entry`). The
     /// standalone command posts no comment, so without `--json` this entry
     /// is where the person who ran it sees the follow-up; it is also stored
     /// in the review's drawer, and the next `advance` pass that finds the PR
-    /// at this head posts it (#408).
+    /// at this head posts it (#408). A review that must run again
+    /// ([`PrReview::retry`]) has no drawer yet, so its follow-up is only in
+    /// this report.
     pub fn text_report(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -2454,7 +2517,12 @@ impl PrReview {
             self.pr_number
         );
         if let Some(refusal) = &self.refusal {
-            let _ = writeln!(out, "  reviewer: not dispatched ({refusal:?})");
+            let which = if self.has_votes() {
+                "the next reviewer was"
+            } else {
+                "reviewer:"
+            };
+            let _ = writeln!(out, "  {which} not dispatched ({refusal:?})");
         } else if self.outcome.timed_out {
             let _ = writeln!(out, "  reviewer: timed out");
         }
@@ -2498,6 +2566,13 @@ impl PrReview {
         out
     }
 
+    /// Whether an earlier reviewer already voted in this round.
+    fn has_votes(&self) -> bool {
+        self.evidence
+            .as_ref()
+            .is_some_and(|e| !e.reviewers.is_empty())
+    }
+
     /// The lines `ironmem autopilot advance` prints for this review without
     /// `--json`, unindented: the verdict and decision (or why no reviewer
     /// ran), which prompt the reviewer was given (#403: the whole PR and
@@ -2505,6 +2580,10 @@ impl PrReview {
     /// when there was one to post. A failed post is named here because the
     /// pass does not stop for it, and the text output would otherwise read
     /// like a pass whose review had no follow-up.
+    ///
+    /// Each reviewer that asked for changes gets a `review reason (<role>):`
+    /// line. Without one, a single `review reason:` line says why a hosted
+    /// review asked for changes, or why there is no verdict.
     ///
     /// Every entry is one line. The failed post's error is the
     /// [`MemoryError`] text, which ends with `gh`'s stderr and can span
@@ -2519,18 +2598,51 @@ impl PrReview {
             // that refused the review is "retry when the day rolls over",
             // and the pass stops the issue here rather than letting the
             // merge report it as unreviewed.
+            // An earlier reviewer may already have voted this round.
+            Some(refusal) if self.has_votes() => {
+                format!("review: incomplete, the next reviewer was NOT dispatched ({refusal:?}) — the merge was not attempted")
+            }
             Some(refusal) => {
                 format!("review: NOT dispatched ({refusal:?}) — the merge was not attempted")
             }
             None if self.outcome.timed_out => format!("review: timed out / {:?}", self.decision),
             None => format!("review: {:?} / {:?}", self.outcome.verdict, self.decision),
         }];
-        if self.refusal.is_none()
-            && ((self.round.is_none() && self.outcome.risk_class.is_none())
-                || self
-                    .assessment
-                    .as_ref()
-                    .is_some_and(|a| !a.missing_or_skipped.is_empty()))
+        let objections = self
+            .evidence
+            .iter()
+            .flat_map(|e| &e.reviewers)
+            .filter(|r| r.verdict == ReviewVerdict::NeedsChanges && !r.reason.is_empty())
+            .collect::<Vec<_>>();
+        if !objections.is_empty() {
+            // One line each, so a long objection cannot hide another.
+            for r in objections {
+                lines.push(format!(
+                    "review reason ({:?}): {}",
+                    r.slot,
+                    one_line(&r.reason, MAX_ADVANCE_LINE_ERROR_CHARS)
+                ));
+            }
+            // An objection does not explain why another reviewer is missing.
+            if let Some(a) = self.assessment.as_ref().filter(|a| {
+                self.refusal.is_none() && self.retry.is_none() && !a.missing_or_skipped.is_empty()
+            }) {
+                lines.push(format!(
+                    "review incomplete: {}",
+                    one_line(
+                        &a.missing_or_skipped.join("; "),
+                        MAX_ADVANCE_LINE_ERROR_CHARS
+                    )
+                ));
+            }
+        } else if self.refusal.is_none()
+            && ((self.outcome.verdict == Some(ReviewVerdict::NeedsChanges)
+                && self.evidence.as_ref().is_none_or(|e| e.hosted.is_some()))
+                || (self.round.is_none() && self.outcome.risk_class.is_none())
+                || self.assessment.as_ref().is_some_and(|a| {
+                    !a.missing_or_skipped.is_empty()
+                        || (self.outcome.verdict.is_none() && self.outcome.process_success)
+                }))
         {
             if let Some(reason) = &self.outcome.reason {
                 lines.push(format!(
@@ -2538,6 +2650,12 @@ impl PrReview {
                     one_line(reason, MAX_ADVANCE_LINE_ERROR_CHARS)
                 ));
             }
+        }
+        if let Some(retry) = &self.retry {
+            lines.push(format!(
+                "review incomplete: {}",
+                one_line(&retry.detail, MAX_ADVANCE_LINE_ERROR_CHARS)
+            ));
         }
         if let Some(round) = &self.round {
             lines.push(format!("round: {}", round.describe()));
@@ -2574,8 +2692,8 @@ impl PrReview {
 /// stderr, which names the failure; the `--json` report carries more.
 const MAX_ADVANCE_LINE_ERROR_CHARS: usize = 300;
 
-/// A reviewer's text as one entry of [`PrReview::text_report`]: every
-/// control character is dropped, every line break (a newline, a carriage
+/// A reviewer's text as one entry of [`PrReview::text_report`]: a tab becomes
+/// a space, every other control character is dropped, every line break (a newline, a carriage
 /// return, or one of Unicode's line and paragraph separators) starts a new
 /// line, blank lines go, and each line after the first is indented six
 /// spaces. The report's own fields sit at two, so reviewer text can neither
@@ -2584,7 +2702,9 @@ fn report_entry(text: &str) -> String {
     text.split(is_line_break)
         .map(|line| {
             line.chars()
-                .filter(|c| !c.is_control())
+                // Dropped, it could join the halves of a secret.
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control() && !crate::sanitize::is_forgeable_invisible(*c))
                 .collect::<String>()
                 .trim()
                 .to_string()
@@ -2603,12 +2723,14 @@ fn is_line_break(c: char) -> bool {
 }
 
 /// `text` as one line of at most `max_chars` characters: every control
-/// character (a newline, a tab, an escape) becomes a space, runs of
+/// character (a newline, a tab, an escape) becomes a space, bidirectional
+/// and zero-width characters are dropped, runs of
 /// whitespace collapse to one space, and a cut is marked with `…`, which
 /// counts toward the bound.
 fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text
         .chars()
+        .filter(|c| !crate::sanitize::is_forgeable_invisible(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2778,6 +2900,10 @@ pub(super) fn later_round_context(
         }
         earlier_follow_ups.extend(review.follow_up.filter(|text| !text.trim().is_empty()));
     }
+    // An earlier version may have stored them with less scrubbing.
+    for text in earlier_findings.iter_mut().chain(&mut earlier_follow_ups) {
+        *text = super::scrub::scrub_joined(text, super::scrub::scrub_secrets).0;
+    }
     Ok(Ok(LaterRoundContext {
         last_judged_head,
         head_sha: head_sha.to_string(),
@@ -2848,6 +2974,7 @@ pub fn review_pr(
         return Ok(PrReview {
             assessment: None,
             dispatched: None,
+            checked: false,
             evidence: None,
             issue: request.issue.clone(),
             pr_number: request.pr_number,
@@ -2856,6 +2983,7 @@ pub fn review_pr(
             record_drawer_id: None,
             refusal: Some(refusal),
             follow_up_comment: None,
+            retry: None,
             follow_up_truncated: false,
             round: None,
         });
@@ -3003,6 +3131,7 @@ pub fn review_pr(
     Ok(PrReview {
         assessment: None,
         dispatched: None,
+        checked: false,
         evidence: None,
         issue: request.issue.clone(),
         pr_number: request.pr_number,
@@ -3011,6 +3140,7 @@ pub fn review_pr(
         record_drawer_id: Some(recorded.drawer_id),
         refusal: None,
         follow_up_comment: None,
+        retry: None,
         follow_up_truncated,
         round,
     })
@@ -4577,6 +4707,7 @@ not json at all
         PrReview {
             assessment: None,
             dispatched: None,
+            checked: false,
             evidence: None,
             issue: IssueRef::new("ironrace/ironmem", 283),
             pr_number: 322,
@@ -4585,6 +4716,7 @@ not json at all
             record_drawer_id: Some("drawer-1".into()),
             refusal: None,
             follow_up_comment: None,
+            retry: None,
             follow_up_truncated: false,
             round: None,
         }
@@ -4794,6 +4926,9 @@ not json at all
     fn one_line_flattens_control_characters_and_marks_a_cut() {
         assert_eq!(one_line("a\nb\tc\r\n\x1b d", 80), "a b c d");
         assert_eq!(one_line("  padded  ", 80), "padded");
+        assert_eq!(one_line("a\u{202E}b\u{200B}c", 80), "abc");
+        assert_eq!(report_entry("a\u{202E}b\u{200B}c"), "abc");
+        assert_eq!(report_entry("Bea\trer\u{7}x"), "Bea rerx");
         assert_eq!(one_line("abcde", 5), "abcde");
         assert_eq!(one_line("abcdef", 5), "abcd…");
         // Counted in characters, not bytes.

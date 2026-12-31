@@ -237,9 +237,9 @@ fn artifact<'a>(check: &Check, command: impl Iterator<Item = &'a str>) -> Option
     // package or target could provide the only match on the next head.
     let file = check.file.as_ref()?;
     let argv: Vec<_> = command.map(str::to_owned).collect();
-    if argv.iter().any(|s| scrub::scrub_secrets(s).1)
-        || scrub::scrub_secrets(&file.path).1
-        || scrub::scrub_secrets(&file.source).1
+    if argv.iter().any(|s| scrub::looks_secret(s))
+        || scrub::looks_secret(&file.path)
+        || scrub::looks_secret(&file.source)
     {
         return None;
     }

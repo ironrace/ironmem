@@ -466,6 +466,9 @@ struct ReviewDebit {
     /// None reserves one unpriced review instead.
     ceiling: Option<f64>,
     state: DebitState,
+    /// Settled without its reviewer ever starting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    released: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -562,6 +565,7 @@ pub(super) fn reserve_reviews(
                 index,
                 ceiling,
                 state: DebitState::Held,
+                released: false,
             });
         }
         entry.total_cost_usd = total;
@@ -626,13 +630,14 @@ pub(super) fn settle_review(
     finish_reviews(db, date, id, Some((index, charge)))
 }
 
-/// No started debit means an interruption preceded the first launch.
-pub(super) fn batch_started(db: &Database, date: &str, id: &str) -> Result<bool, MemoryError> {
-    Ok(get_daily_spend(db, date)?.is_some_and(|entry| {
+/// How many reviewers of this batch started, or may have.
+pub(super) fn started_reviews(db: &Database, date: &str, id: &str) -> Result<usize, MemoryError> {
+    Ok(get_daily_spend(db, date)?.map_or(0, |entry| {
         entry
             .review_debits
             .iter()
-            .any(|d| d.batch == id && d.state != DebitState::Held)
+            .filter(|d| d.batch == id && d.state != DebitState::Held && !d.released)
+            .count()
     }))
 }
 
@@ -682,6 +687,7 @@ fn finish_reviews(
                 }
             }
             debit.state = DebitState::Settled;
+            debit.released = matches!(charge, ReviewCharge::NotLaunched);
             changed = true;
         }
         if !entry.total_cost_usd.is_finite() {

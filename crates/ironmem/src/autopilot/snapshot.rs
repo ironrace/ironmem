@@ -29,13 +29,87 @@ pub struct SnapshotKey {
     pub minimum: Tier,
 }
 
+impl SnapshotKey {
+    /// Whether the base tip differs and nothing else does, apart from the
+    /// merge base that follows from it.
+    pub(super) fn only_base_changed(&self, live: &Self) -> bool {
+        let mut updated = self.clone();
+        updated.base.clone_from(&live.base);
+        updated.merge_base.clone_from(&live.merge_base);
+        self.base != live.base && &updated == live
+    }
+
+    /// Whether a review of `newer` only repeats one of this: the head, issue
+    /// text and settings are the same, and the base or the policy version
+    /// moved on.
+    pub(super) fn is_repeated_by(&self, newer: &Self) -> bool {
+        self.head == newer.head
+            && self.same_review_scope(newer)
+            && (self.base != newer.base || self.policy_version != newer.policy_version)
+    }
+
+    /// Whether this is the same PR, base branch, requirements and settings,
+    /// whatever commits the base and head are at. The policy version does not
+    /// count.
+    pub(super) fn same_review_scope(&self, live: &Self) -> bool {
+        self.requirements_sha256 == live.requirements_sha256 && self.same_head_policy(live, false)
+    }
+
+    /// Whether this is the same PR head, base branch and settings, whatever the
+    /// base tip, the issue text and the policy version are.
+    pub(super) fn same_head(&self, live: &Self) -> bool {
+        self.same_head_policy(live, true)
+    }
+
+    /// Whether this is the same PR head. What a review reported or lost about a
+    /// commit does not depend on the review settings or the base branch.
+    pub(super) fn same_commit(&self, live: &Self) -> bool {
+        self.head == live.head
+    }
+
+    fn same_head_policy(&self, live: &Self, same_head: bool) -> bool {
+        if same_head && self.head != live.head {
+            return false;
+        }
+        let mut updated = self.clone();
+        updated.base.clone_from(&live.base);
+        updated.merge_base.clone_from(&live.merge_base);
+        updated.head.clone_from(&live.head);
+        updated
+            .requirements_sha256
+            .clone_from(&live.requirements_sha256);
+        // An upgrade does not answer what an earlier round reported.
+        updated.policy_version = live.policy_version;
+        &updated == live
+    }
+}
+
 #[derive(Debug)]
 /// A resolved PR and its private object repository, removed on drop.
 pub struct Snapshot {
     key: SnapshotKey,
+    state: PrState,
     objects: Checkout,
     requirements: String,
     selection: Selection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrState {
+    Open,
+    Closed,
+    Merged,
+}
+
+/// How the live PR compares with a snapshot taken earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Live {
+    Unchanged,
+    /// Only the base tip moved.
+    BaseMoved,
+    /// The head, base branch or requirements changed.
+    Changed,
+    NotOpen,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,14 +134,44 @@ pub enum Incomplete {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Pr {
+    state: String,
     base_ref_name: String,
-    base_ref: BaseRef,
+    /// Null once the base branch is deleted.
+    base_ref: Option<BaseRef>,
     head_ref_oid: String,
 }
+impl Pr {
+    fn parsed_state(&self) -> Result<PrState, Incomplete> {
+        match self.state.as_str() {
+            "OPEN" => Ok(PrState::Open),
+            "CLOSED" => Ok(PrState::Closed),
+            "MERGED" => Ok(PrState::Merged),
+            _ => Err(Incomplete::Input("PR state")),
+        }
+    }
+
+    fn validated_base(&self) -> Result<String, Incomplete> {
+        let base = &self
+            .base_ref
+            .as_ref()
+            .ok_or(Incomplete::Input("PR base"))?
+            .target
+            .oid;
+        if !oid(base) || !oid(&self.head_ref_oid) || self.base_ref_name.trim().is_empty() {
+            return Err(Incomplete::Input("PR refs"));
+        }
+        Ok(base.clone())
+    }
+}
+
 #[derive(Deserialize)]
 struct Requirements {
     title: String,
     body: String,
+}
+
+fn requirements_digest(requirements: &str) -> String {
+    format!("{:x}", Sha256::digest(requirements.as_bytes()))
 }
 
 fn oid(id: &str) -> bool {
@@ -119,6 +223,34 @@ fn read(gh: &mut dyn GhRunner, issue: &IssueRef, pr: u64) -> Result<Repository, 
 }
 
 impl Snapshot {
+    /// Read the PR again and say how it compares with this snapshot. A human
+    /// merge can itself move the base, so a PR that is no longer open is
+    /// always [`Live::NotOpen`], never a reason to review it again.
+    pub(super) fn live(&self, gh: &mut dyn GhRunner, issue: &IssueRef) -> Result<Live, Incomplete> {
+        let Repository { pr, issue: req } = read(gh, issue, self.key.pr)?;
+        if pr.parsed_state()? != PrState::Open {
+            return Ok(Live::NotOpen);
+        }
+        let base = pr.validated_base()?;
+        let mut live = self.key.clone();
+        live.base_branch = pr.base_ref_name;
+        live.head = pr.head_ref_oid;
+        live.base = base;
+        live.requirements_sha256 = requirements_digest(&format!("{}\n\n{}", req.title, req.body));
+        Ok(if live == self.key {
+            Live::Unchanged
+        } else if self.key.only_base_changed(&live) {
+            Live::BaseMoved
+        } else {
+            Live::Changed
+        })
+    }
+
+    /// Whether the PR was open when this snapshot was read.
+    pub(super) fn is_open(&self) -> bool {
+        self.state == PrState::Open
+    }
+
     /// Identity of the exact evidence reviewed.
     pub fn key(&self) -> &SnapshotKey {
         &self.key
@@ -156,19 +288,13 @@ impl Snapshot {
             pr: meta,
             issue: req,
         } = read(gh, issue, pr)?;
-        if !oid(&meta.base_ref.target.oid)
-            || !oid(&meta.head_ref_oid)
-            || meta.base_ref_name.trim().is_empty()
-        {
-            return Err(Incomplete::Input("PR refs"));
-        }
-
+        let base = meta.validated_base()?;
         if req.title.trim().is_empty() {
             return Err(Incomplete::Input("issue title"));
         }
         let requirements = format!("{}\n\n{}", req.title, req.body);
 
-        let base = meta.base_ref.target.oid;
+        let state = meta.parsed_state()?;
         let head = meta.head_ref_oid;
         // Inspect an empty index and working tree, so neither stale local
         // attributes nor PR-controlled diff drivers can hide changed lines.
@@ -241,13 +367,14 @@ impl Snapshot {
             base,
             head,
             merge_base,
-            requirements_sha256: format!("{:x}", Sha256::digest(requirements.as_bytes())),
+            requirements_sha256: requirements_digest(&requirements),
             policy_version: tier::POLICY_VERSION,
             policy_sha256,
             minimum,
         };
         Ok(Self {
             key,
+            state,
             objects: source,
             requirements,
             selection,

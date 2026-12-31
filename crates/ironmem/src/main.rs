@@ -424,6 +424,13 @@ enum AutopilotCmd {
         json: bool,
     },
     /// Assess the full PR. Thorough requires Opus, Deep also requires an independent review and a human merge.
+    ///
+    /// If a review that started cannot be settled, this prints the report with
+    /// the reason under `retry` and exits nonzero. Run it again. That happens
+    /// when the base moves, the PR changes before every reviewer has voted, or
+    /// a check, a GitHub read or a write then fails. A reviewer that times out
+    /// or a budget that runs out is reported as an unfinished review with exit
+    /// status 0. Run that again too.
     Review {
         /// Path to the database
         #[arg(long)]
@@ -936,7 +943,9 @@ enum AutopilotCmd {
     /// A remediation is armed by `autopilot advance --remediate` when a
     /// reviewer returns NEEDS CHANGES, dispatched by `autopilot lead`, and
     /// ends by itself when the IC pushes a fix that goes green — there is
-    /// nothing to clear on the happy path. `--clear` is the human override: it
+    /// nothing to clear on the happy path. `advance` also ends one whose PR
+    /// closed, merged or was replaced, or whose finding a newer review passed.
+    /// It is kept as ended while its last attempt is still to be recorded. `--clear` is the human override: it
     /// drops the record, so the Lead stops re-dispatching from the next tick.
     ///
     /// It does **not** opt the issue out for good. The reviewer's NEEDS
@@ -1399,6 +1408,23 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
                     "    remediation already in force on PR #{pr_number} at {head_sha} — {dispatches_since} attempt(s) since it was armed"
                 );
             }
+            Some(ArmOutcome::Refreshed {
+                pr_number,
+                head_sha,
+                dispatches_since,
+            }) => {
+                println!(
+                    "    remediation UPDATED with newer findings on PR #{pr_number} at {head_sha} — {dispatches_since} attempt(s) since it was armed"
+                );
+            }
+            Some(ArmOutcome::Withdrawn {
+                pr_number,
+                head_sha,
+            }) => {
+                println!(
+                    "    remediation WITHDRAWN on PR #{pr_number} at {head_sha} — it no longer applies, so nothing is dispatched for it"
+                );
+            }
             Some(ArmOutcome::CapReached {
                 attempt_cap,
                 attempts_charged,
@@ -1442,7 +1468,7 @@ fn print_advance_report(report: &ironmem::autopilot::advance::AdvanceReport) {
                 WorktreeRemoval::Removed { path } => println!("    worktree removed: {path}"),
                 WorktreeRemoval::Absent => println!("    worktree: nothing to remove"),
                 WorktreeRemoval::Skipped { path } => println!(
-                    "    worktree SKIPPED (a controller holds the issue): {path} is left in place"
+                    "    worktree SKIPPED (the issue is still in use): {path} is left in place"
                 ),
                 WorktreeRemoval::DirtyRefused { path } => println!(
                     "    worktree KEPT (uncommitted changes the merge did not include): {path}"
@@ -2551,7 +2577,8 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                 // commands, so there is nothing coherent to dispatch without
                 // them.
                 let gate_commands =
-                    ironmem::autopilot::run::approved_gate_commands(&database, &issue_ref.repo)?;
+                    ironmem::autopilot::run::approved_gate_commands(&database, &issue_ref.repo)
+                        .map_err(ironmem::autopilot::coordinator::without_record_contents)?;
 
                 settings.reviewer = parse_reviewer(&reviewer)?;
                 settings.model = model;
@@ -2588,6 +2615,14 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     println!("{}", serde_json::to_string_pretty(&review)?);
                 } else {
                     print!("{}", review.text_report());
+                }
+                if let Some(retry) = &review.retry {
+                    if json {
+                        if let Some(report) = &review.evidence {
+                            eprintln!("{}", report.text());
+                        }
+                    }
+                    return Err(ironmem::error::MemoryError::NotReady(retry.detail.clone()));
                 }
                 Ok(())
             }
@@ -2673,6 +2708,11 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                         // erroring.
                         println!("  WARNING: labels were NOT updated: {err}");
                         println!("  the next run clears them once it sees the PR as merged");
+                    }
+                    if exec.branch_in_use {
+                        println!(
+                            "  another PR is, or may be, open on the branch: labels were left"
+                        );
                     }
                     if exec.commented {
                         println!("  commented on the issue");
@@ -3220,7 +3260,8 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                     dispatcher.as_mut(),
                     advisor.as_mut(),
                     &config,
-                )?;
+                )
+                .map_err(ironmem::autopilot::coordinator::without_record_contents)?;
 
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3604,7 +3645,8 @@ issue agent:blocked, to hand the PR to a human for good"
                 // landed since. An armed record that is no longer active means
                 // the IC pushed the fix and rung 10 will review the new head.
                 let record = remediate::get_remediation(&database, &issue_ref)?;
-                let active = remediate::active_remediation(&database, &issue_ref)?.is_some();
+                let active = remediate::active_remediation(&database, &issue_ref)?
+                    .is_some_and(|fix| !fix.ended);
 
                 if json {
                     println!(
@@ -3613,6 +3655,7 @@ issue agent:blocked, to hand the PR to a human for good"
                             "issue": issue_ref.canonical(),
                             "armed": record.is_some(),
                             "in_force": active,
+                            "ended": record.as_ref().is_some_and(|r| r.ended),
                             "pr_number": record.as_ref().map(|r| r.pr_number),
                             "head_sha": record.as_ref().map(|r| r.head_sha.clone()),
                             "armed_at": record.as_ref().map(|r| r.armed_at.clone()),
@@ -3635,6 +3678,9 @@ after {n} attempt(s)",
                                 issue = issue_ref.canonical(),
                                 state = if active {
                                     "IN FORCE"
+                                } else if record.ended {
+                                    "ended, but its last attempt is not recorded yet (the next \
+`autopilot run` for the issue records it)"
                                 } else {
                                     "superseded (a newer success has landed)"
                                 },
@@ -4124,6 +4170,7 @@ mod tests {
                 remove: vec!["agent:ready".to_string()],
             }),
             label_error: None,
+            branch_in_use: false,
             commented,
             record_appended: true,
             rehearsed,

@@ -197,6 +197,20 @@ pub struct Replay {
     pub unresolved: bool,
 }
 
+/// The checks of an earlier round, as history for [`replay_requirements`]. A
+/// pass counts as a fix only if its round still answers for its snapshot. One
+/// from a review that was set aside clears nothing, so the replay runs again.
+pub(super) fn replay_checks(
+    db: &crate::db::schema::Database,
+    prior: &Assessment,
+) -> Result<Vec<CheckEvidence>, crate::error::MemoryError> {
+    let mut checks = crate::autopilot::assessment::check_results(db, &prior.key, prior.round)?;
+    if !prior.is_final() || super::coordinator::unconfirmed(prior) {
+        checks.retain(|c| c.verification.outcome != Outcome::NotReproduced);
+    }
+    Ok(checks)
+}
+
 /// Scan all prior rounds in chronological order; omitted rounds must be treated
 /// as an error by the caller. Never rebuild a check from reviewer text.
 pub fn replay_requirements(rounds: &[Vec<CheckEvidence>]) -> Result<Vec<Replay>, ReplayError> {
@@ -322,7 +336,7 @@ fn derive_stored(
         if matches!(prior.state, State::Incomplete | State::DeferredBudget) {
             history_complete = false;
         }
-        history.push(assessment::check_results(db, &prior.key, round)?);
+        history.push(replay_checks(db, &prior)?);
     }
     let replay = replay_requirements(&history);
     let preliminary = decide(
@@ -334,6 +348,11 @@ fn derive_stored(
     );
     let latest = assessment::latest(db, &key.repo, key.issue, key.pr)?;
     if latest.as_ref() != Some(&current) {
+        return Ok(Decision::Hold);
+    }
+    // The PR changed under these votes and checks. Nothing they say can arm a
+    // fix or allow a merge.
+    if super::coordinator::outdated(&current) {
         return Ok(Decision::Hold);
     }
     let current_reproduced = checks.iter().any(|e| {
@@ -366,6 +385,13 @@ fn derive_stored(
         return Ok(Decision::Remediate);
     }
     if (require_settled && current.state != State::Complete) || !history_complete || replay.is_err()
+    {
+        return Ok(Decision::Hold);
+    }
+    // A clean vote on a new base says nothing about a defect an earlier
+    // reviewer reported in this PR.
+    if preliminary == Decision::Satisfied
+        && !unverified_findings(db, key, current.round)?.is_empty()
     {
         return Ok(Decision::Hold);
     }
@@ -469,6 +495,167 @@ pub(super) fn aggregate(
     }
 }
 
+/// A defect a passing vote reported that no focused check confirmed or ruled
+/// out.
+pub(super) struct Unverified {
+    pub round: u64,
+    pub finding: super::review::structured::Finding,
+    /// Whether it was reported about the commit asked about.
+    at_head: bool,
+    /// Whether the vote asked for changes. A fix answers that one.
+    objection: bool,
+}
+
+/// The defects that votes with this verdict reported in one round and its own
+/// checks leave open. A check is matched to a finding by name (#491).
+pub(super) fn open_findings<'a>(
+    reviews: &'a [ReviewEvidence],
+    checks: &'a [CheckEvidence],
+    verdict: ReviewVerdict,
+) -> impl Iterator<Item = &'a super::review::structured::Finding> {
+    reviews
+        .iter()
+        .filter(move |r| r.result.judgment.verdict == verdict)
+        .flat_map(|r| &r.result.judgment.findings)
+        .filter(|f| f.category != super::review::structured::Category::Other)
+        .filter(|f| !verified(f, checks))
+}
+
+/// One reproduction settles a finding. Ruling it out takes every check it
+/// names, since each may cover a different part of it.
+fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidence]) -> bool {
+    let outcome = |name: &String| {
+        let mut named = checks.iter().filter(|c| c.check.name == *name);
+        match (named.next(), named.next()) {
+            (Some(c), None) => Some(&c.verification.outcome),
+            _ => None,
+        }
+    };
+    let names = &finding.proposed_checks;
+    names
+        .iter()
+        .any(|n| outcome(n) == Some(&Outcome::Reproduced))
+        || (!names.is_empty()
+            && names
+                .iter()
+                .all(|n| outcome(n) == Some(&Outcome::NotReproduced)))
+}
+
+/// Every defect a passing vote reported about this PR, up to and including
+/// round `through`, that no check has settled since. It holds the PR for a
+/// human until a check settles it. A push, a new base, new issue text or a
+/// later clean vote does not clear it, since none shows that it is gone. A check
+/// that ran on another commit does not clear it either if the PR is back at the
+/// commit it was reported about.
+///
+/// One from an earlier vote that asked for changes counts too, but only at the
+/// same commit: a push is the answer to it, and the next reviewer sees it.
+pub(super) fn unverified_findings(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Vec<Unverified>, crate::error::MemoryError> {
+    let mut open = unsettled_findings(db, key, through)?;
+    open.retain(|u| !u.objection || (u.at_head && u.round < through));
+    Ok(open)
+}
+
+/// The same with every finding from a vote that asked for changes. They do not
+/// all hold the PR, but they describe what a check reproduces later.
+pub(super) fn unsettled_findings(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Vec<Unverified>, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    let mut open: Vec<Unverified> = vec![];
+    for round in 1..=through {
+        // A missing round holds the PR on its own. See derive_stored().
+        let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
+            continue;
+        };
+        let reviews = assessment::review_results(db, &a.key, round)?;
+        // A pass from a review that was set aside settles nothing. One from
+        // the review still in progress does.
+        let checks = if a.is_settled() || a.is_superseded() {
+            replay_checks(db, &a)?
+        } else {
+            assessment::check_results(db, &a.key, round)?
+        };
+        let at_head = a.key.same_commit(key);
+        open.retain(|u| (u.at_head && !at_head) || !verified(&u.finding, &checks));
+        for verdict in [ReviewVerdict::Pass, ReviewVerdict::NeedsChanges] {
+            open.extend(
+                open_findings(&reviews, &checks, verdict).map(|f| Unverified {
+                    round,
+                    finding: f.clone(),
+                    at_head,
+                    objection: verdict == ReviewVerdict::NeedsChanges,
+                }),
+            );
+        }
+    }
+    Ok(open)
+}
+
+/// Whether a check reproduced a defect at this head in any round up to and
+/// including `through`, or may have. Only a new commit can fix that.
+pub(super) fn reproduced_at_head(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<bool, crate::error::MemoryError> {
+    Ok(reproduction_at_head(db, key, through)?.unwrap_or(true))
+}
+
+/// The same, but `None` if a missing round or a lost check result leaves it
+/// unknown.
+pub(super) fn reproduction_at_head(
+    db: &crate::db::schema::Database,
+    key: &super::snapshot::SnapshotKey,
+    through: u64,
+) -> Result<Option<bool>, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    let mut reproduced = false;
+    for round in 1..=through {
+        let Some(a) = assessment::by_round(db, &key.repo, key.issue, key.pr, round)? else {
+            return Ok(None);
+        };
+        if a.key.head != key.head {
+            continue;
+        }
+        if a.missing_or_skipped
+            .iter()
+            .any(|m| super::coordinator::lost_check(m))
+        {
+            return Ok(None);
+        }
+        reproduced |= assessment::check_results(db, &a.key, round)?
+            .iter()
+            .any(|c| c.verification.outcome == Outcome::Reproduced);
+    }
+    Ok(Some(reproduced))
+}
+
+/// Whether every required vote is in and a reported defect is still
+/// unverified. Such a round holds for a human. A reproduced defect still goes
+/// to remediation.
+pub(super) fn has_unverified_finding(
+    db: &crate::db::schema::Database,
+    a: &Assessment,
+    selected: Slot,
+) -> Result<bool, crate::error::MemoryError> {
+    use crate::autopilot::assessment;
+    if a.reviews.len() != a.required_roles.len()
+        || unverified_findings(db, &a.key, a.round)?.is_empty()
+    {
+        return Ok(false);
+    }
+    let reviews = assessment::review_results(db, &a.key, a.round)?;
+    let checks = assessment::check_results(db, &a.key, a.round)?;
+    Ok(decide_detailed(a, selected, &reviews, &checks, &[]) != DecisionDetail::Remediate)
+}
+
 pub(super) fn settle_round(
     db: &crate::db::schema::Database,
     supplied: &Assessment,
@@ -483,6 +670,10 @@ pub(super) fn settle_round(
     let reviews = assessment::review_results(db, &supplied.key, supplied.round)?;
     let checks = assessment::check_results(db, &supplied.key, supplied.round)?;
     let mut outcome = aggregate(&reviews, decision);
+    // It is about a PR that has since changed, so no pass may post it there.
+    if super::coordinator::unconfirmed(supplied) {
+        outcome.follow_up = None;
+    }
     if let Some(hosted) = &supplied.hosted {
         outcome.reason = Some(hosted.reason.clone());
     }
@@ -500,7 +691,9 @@ pub(super) fn settle_round(
     let judgment = outcome.judgment();
     let held_votes: Vec<_> = reviews
         .iter()
-        .filter(|_| outcome.verdict.is_none())
+        // Votes on a PR that has since changed are no baseline for the next
+        // review. The assessment still quotes their objections.
+        .filter(|_| outcome.verdict.is_none() && !super::coordinator::outdated(supplied))
         .map(|r| r.result.judgment.verdict)
         .collect();
     let record = (outcome.verdict.is_some() || !held_votes.is_empty()).then(|| ReviewRecord {

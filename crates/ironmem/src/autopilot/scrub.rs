@@ -65,17 +65,20 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// match. The key name is captured separately from the value so the
 /// replacement can keep it — "API_KEY=[REDACTED]" is a useful diagnostic
 /// line; blanking the whole thing is not.
-///
-/// The value alternates a double-quoted or single-quoted run before falling
-/// back to a bare `\S+`: without the quoted alternatives, `PASSWORD="hello
-/// world"` would only match up to the first space (`"hello`), leaving
-/// ` world"` — the rest of the secret — in the output untouched. Quoting is
-/// the only reliable signal this module has for "the value contains
-/// whitespace"; an unquoted multi-word value has no such marker and is out
-/// of scope here.
-static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// [`BARE_VALUE_RE`] matches the value.
+static ASSIGNMENT_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?i)\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*(?:=>|[:=])\s*"#,
+    )
+    .unwrap()
+});
+
+/// The same with a quoted key, as in JSON, which can itself be in a string.
+/// Only for a quoted value: a number or an object is no credential, and what
+/// follows it in minified JSON would be lost. Not part of [`looks_secret`].
+static QUOTED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?P<prefix>\\?["'][A-Za-z0-9_.-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_-]*\\?["']\s*(?:=>|[:=])\s*)(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*')"#,
     )
     .unwrap()
 });
@@ -84,12 +87,88 @@ static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// prefix so an outer label cannot consume the key in `secret: KEY = value`.
 static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*",
+        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*(?:=>|[:=])\s*"#,
     )
     .unwrap()
 });
-static BARE_VALUE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^(?:"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap());
+/// The value of an assignment. It alternates a double-quoted or single-quoted run before falling
+/// back to a bare `\S+`: without the quoted alternatives, `PASSWORD="hello
+/// world"` would only match up to the first space (`"hello`), leaving
+/// ` world"` — the rest of the secret — in the output untouched. Quoting is
+/// the only reliable signal this module has for "the value contains
+/// whitespace"; an unquoted multi-word value has no such marker and is out
+/// of scope here.
+///
+/// A quoted value can hold escaped quotes. If its last quote is an escaped one,
+/// it is read as if a backslash were an ordinary character. In JSON that is
+/// itself in a string, three backslashes escape a quote and four are one.
+static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#).unwrap()
+});
+
+/// Whether a key before two colons is part of a Rust path: a type, or a module
+/// or function after other parts of the path. `name=db_password::value`, as in
+/// a workflow command, is not.
+fn is_rust_path(text: &str, start: usize, key: &str) -> bool {
+    text[..start].ends_with("::")
+        || key.starts_with(|c: char| c.is_ascii_uppercase())
+            && key.contains(|c: char| c.is_ascii_lowercase())
+}
+
+fn redact_assignments(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut copied, mut from) = (0, 0);
+    while let Some(key) = ASSIGNMENT_KEY_RE.find_at(text, from) {
+        from = key.end();
+        let rest = &text[key.end()..];
+        if key.as_str().ends_with(':') && rest.starts_with(':') {
+            // What follows a Rust path can still be a credential.
+            if is_rust_path(text, key.start(), key.as_str()) {
+                continue;
+            }
+        }
+        let Some(value) = BARE_VALUE_RE.find(rest) else {
+            continue;
+        };
+        out.push_str(&text[copied..key.end()]);
+        out.push_str(REDACTED);
+        copied = nested_value_end(text, key.end(), key.end() + value.end());
+        from = copied;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
+/// Where the value at `start..end` ends if it holds the key of another
+/// credential, as in `API_KEY: DB_PASSWORD = value`. The value of that key can
+/// go on after the end. Redacting only the key would leave it in the text.
+fn nested_value_end(text: &str, start: usize, mut end: usize) -> usize {
+    static KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*(?:=>|[:=])\s*",
+        )
+        .unwrap()
+    });
+    let mut from = start;
+    while let Some(key) = KEY_RE.find_at(text, from) {
+        if key.start() >= end {
+            break;
+        }
+        from = key.end();
+        let rest = &text[key.end()..];
+        // Without a quote it ends where the outer value does, at a space.
+        if key.end() < end && !rest.starts_with(['"', '\'', '\\']) {
+            continue;
+        }
+        if let Some(value) = BARE_VALUE_RE.find(rest) {
+            end = end.max(key.end() + value.end());
+        }
+    }
+    end
+}
 
 fn redact_bare_assignments(text: &str) -> Option<String> {
     let mut out = String::new();
@@ -97,7 +176,11 @@ fn redact_bare_assignments(text: &str) -> Option<String> {
     for key in BARE_KEY_RE.find_iter(text) {
         let rest = &text[key.end()..];
         if key.as_str().ends_with(':') && rest.starts_with(':') {
-            continue; // Rust path separator.
+            // Also ambiguous without a prefix, unless it is itself a value.
+            let assigned = text[..key.start()].ends_with('=');
+            if !assigned || is_rust_path(text, key.start(), key.as_str()) {
+                continue;
+            }
         }
         let Some(value) = BARE_VALUE_RE.find(rest) else {
             continue;
@@ -121,7 +204,7 @@ fn redact_bare_assignments(text: &str) -> Option<String> {
 ///
 /// `=` is deliberately excluded from this class entirely (earlier revisions
 /// of this pattern included it, for base64 padding). Including it let a
-/// `KEY=value` assignment whose key name doesn't match [`ASSIGNMENT_RE`]'s
+/// `KEY=value` assignment whose key name doesn't match [`ASSIGNMENT_KEY_RE`]'s
 /// known-credential vocabulary merge into one candidate spanning both the key
 /// name and the value — including a trailing `=*` after the body class has
 /// the same failure mode, since it greedily swallows the assignment's own
@@ -171,12 +254,186 @@ static URL_PASSWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// Where to look for the next match after one, as an offset into it. A match
+/// can start inside another and end after it. Offsets skip only the starts
+/// whose match would end where this one does, which keeps hostile text from
+/// costing quadratic time.
+type NextStart = fn(&str) -> usize;
+
+/// Each of these ends in one run of characters. Only a prefix (`github_pat_`
+/// is the longest) that starts at the very end of the run can reach past it.
+const IN_LAST_RUN: NextStart = |found| found.len().saturating_sub(16).max(1);
+
+/// The credential shapes above without what a dropped hidden character can
+/// take away: the word boundary around a secret and the space inside one.
+/// Every match starts with an ASCII character.
+static UNBOUNDED_RES: LazyLock<Vec<(Regex, NextStart)>> = LazyLock::new(|| {
+    let shapes: [(&str, NextStart); 8] = [
+        (r"(?i-u:Bearer)\s*[A-Za-z0-9._~+/=-]{8,}", IN_LAST_RUN),
+        (r"(?i-u:Basic)\s*[A-Za-z0-9+/=]{8,}", IN_LAST_RUN),
+        (
+            r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}",
+            IN_LAST_RUN,
+        ),
+        (r"(?:AKIA|ASIA)[0-9A-Z]{16,}", IN_LAST_RUN),
+        (r"xox[baprs]-[A-Za-z0-9-]{10,}", IN_LAST_RUN),
+        (r#"/+(?:Users|home)/[^\s"'<>]+"#, IN_LAST_RUN),
+        (
+            r"ey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+            |found| found.find('.').unwrap_or(1),
+        ),
+        // A scheme holds no `@`, so none starts inside a match.
+        (
+            r#"(?i-u:[a-z][a-z0-9+.-]*)://[^\s/?#@:"<>\\^`{|}\[\]]*:[^\s/?#"<>\\^`{|}\[\]]+@"#,
+            str::len,
+        ),
+    ];
+    shapes
+        .into_iter()
+        .map(|(pattern, next)| (Regex::new(pattern).unwrap(), next))
+        .collect()
+});
+
+/// [`BARE_KEY_RE`] without its word boundary, and with any suffix.
+static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*(?:=>|[:=])\s*"#,
+    )
+    .unwrap()
+});
+
+/// Drop hidden characters, so that no output needs to. Call it before
+/// scrubbing, because one can split a secret.
+///
+/// One can also be all that keeps a secret apart from other text, as in
+/// `x<hidden>Bearer ...`, and [`scrub_secrets`] would no longer see that
+/// secret. So anything secret-shaped that held or touched a hidden character
+/// is redacted here, whether or not it stands alone. So is anything
+/// secret-shaped that overlaps it, or part of that secret would be left
+/// without the prefix that identifies it. That can redact too much, which is
+/// the safe direction.
+///
+/// Returns the text and whether anything was redacted.
+pub(crate) fn strip_hidden(text: &str) -> (String, bool) {
+    // A report drops control characters too, which would join what one split.
+    let hidden = |c: char| {
+        crate::sanitize::is_forgeable_invisible(c) || (c.is_control() && !c.is_whitespace())
+    };
+    let mut joined = String::with_capacity(text.len());
+    let mut gaps = Vec::new();
+    for c in text.chars() {
+        if hidden(c) {
+            gaps.push(joined.len());
+        } else {
+            joined.push(c);
+        }
+    }
+    if gaps.is_empty() {
+        return (joined, false);
+    }
+    let touches_gap = |start: usize, end: usize| {
+        let next = gaps.partition_point(|gap| *gap < start);
+        gaps.get(next).is_some_and(|gap| *gap <= end)
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // Everything secret-shaped, and whether a hidden character touched it.
+    let mut shapes = Vec::new();
+    // The gap can be further back in the word that a match starts in.
+    // Matches come in order, so only the text since the last one is read.
+    let word_start = |seen: &mut (usize, usize), at: usize| {
+        let ended = joined[seen.0..at].trim_end_matches(word).len();
+        if ended > 0 {
+            seen.1 = seen.0 + ended;
+        }
+        seen.0 = at;
+        seen.1
+    };
+    for (pattern, next) in UNBOUNDED_RES.iter() {
+        let mut from = 0;
+        let mut seen = (0, 0);
+        while let Some(found) = pattern.find_at(&joined, from) {
+            let touched = touches_gap(word_start(&mut seen, found.start()), found.end());
+            shapes.push((found.range(), touched));
+            from = joined.floor_char_boundary(found.start() + next(found.as_str()));
+            from = from.max(found.start() + 1);
+        }
+    }
+    let mut shared_end = 0;
+    let mut seen = (0, 0);
+    for key in UNBOUNDED_KEY_RE.find_iter(&joined) {
+        let rest = &joined[key.end()..];
+        let quoted = rest.starts_with(['"', '\'']);
+        // Several keys can share one value that has no spaces.
+        let value_end = if quoted || shared_end < key.end() {
+            let Some(value) = BARE_VALUE_RE.find(rest) else {
+                continue;
+            };
+            key.end() + value.end()
+        } else {
+            shared_end
+        };
+        if !quoted {
+            shared_end = value_end;
+        }
+        let touched = touches_gap(word_start(&mut seen, key.start()), value_end);
+        shapes.push((key.start()..value_end, touched));
+    }
+    for found in ENTROPY_CANDIDATE_RE.find_iter(&joined) {
+        // Its entropy says little, since part of it may be ordinary text.
+        if touches_gap(found.start(), found.end()) && !is_low_signal_token(found.as_str()) {
+            shapes.push((found.range(), true));
+        }
+    }
+    shapes.sort_by_key(|(range, _)| range.start);
+    let mut secrets: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for (range, touched) in shapes {
+        match secrets.last_mut() {
+            Some((last, any)) if range.start < last.end => {
+                last.end = last.end.max(range.end);
+                *any |= touched;
+            }
+            _ => secrets.push((range, touched)),
+        }
+    }
+    secrets.retain(|(_, touched)| *touched);
+    if secrets.is_empty() {
+        return (joined, false);
+    }
+    let mut out = String::with_capacity(joined.len());
+    let mut copied = 0;
+    for (range, _) in secrets {
+        out.push_str(&joined[copied..range.start]);
+        out.push_str(REDACTED);
+        copied = range.end;
+    }
+    out.push_str(&joined[copied..]);
+    (out, true)
+}
+
 /// Redact every recognizable credential-shaped substring in `input`.
 /// Returns the scrubbed text and whether anything was redacted.
 pub fn scrub_secrets(input: &str) -> (String, bool) {
-    let (text, redacted) = redact_credentials(input);
+    let (text, quoted) = redact_quoted_keys(input);
+    let (text, redacted) = redact_credentials(&text);
     let (text, entropy_redacted) = redact_high_entropy_tokens(&text);
-    (text, redacted || entropy_redacted)
+    (text, quoted || redacted || entropy_redacted)
+}
+
+/// Whether a check, a command or a name holds something secret-shaped, so it
+/// is refused rather than redacted. Stored evidence is judged by this on every
+/// read, so matching more would make old rounds unreadable. It does not match
+/// a quoted key, which is ordinary in the source of a test.
+pub(super) fn looks_secret(input: &str) -> bool {
+    redact_credentials(input).1 || redact_high_entropy_tokens(input).1
+}
+
+fn redact_quoted_keys(input: &str) -> (String, bool) {
+    if !QUOTED_KEY_RE.is_match(input) {
+        return (input.to_owned(), false);
+    }
+    let keep_key = |caps: &Captures<'_>| format!("{}{REDACTED}", &caps["prefix"]);
+    let text = QUOTED_KEY_RE.replace_all(input, keep_key);
+    (text.into_owned(), true)
 }
 
 /// [`scrub_and_bound`] with only the credential shapes (layers 1 and 2, and a
@@ -184,7 +441,11 @@ pub fn scrub_secrets(input: &str) -> (String, bool) {
 /// whose paths and ref names (`autopilot/<owner-repo-n>`, a temp directory)
 /// that pass would take for secrets, leaving an error that names nothing.
 pub fn scrub_credentials_and_bound(input: &str, max_chars: usize) -> ScrubOutcome {
-    let (scrubbed, redacted) = redact_credentials(input);
+    let (scrubbed, redacted) = scrub_joined(input, |text| {
+        let (text, quoted) = redact_quoted_keys(text);
+        let (text, redacted) = redact_credentials(&text);
+        (text, quoted || redacted)
+    });
     bound(scrubbed, redacted, max_chars)
 }
 
@@ -216,13 +477,9 @@ fn redact_credentials(input: &str) -> (String, bool) {
             .into_owned();
     }
 
-    if ASSIGNMENT_RE.is_match(&text) {
+    if let Some(scrubbed) = redact_assignments(&text) {
         redacted = true;
-        text = ASSIGNMENT_RE
-            .replace_all(&text, |caps: &Captures<'_>| {
-                format!("{}{REDACTED}", &caps["prefix"])
-            })
-            .into_owned();
+        text = scrubbed;
     }
 
     if let Some(scrubbed) = redact_bare_assignments(&text) {
@@ -247,8 +504,19 @@ pub struct ScrubOutcome {
 /// near-boundary secret is still recognized as a whole token rather than
 /// being sliced first and silently surviving as a fragment.
 pub fn scrub_and_bound(input: &str, max_chars: usize) -> ScrubOutcome {
-    let (scrubbed, redacted) = scrub_secrets(input);
+    let (scrubbed, redacted) = scrub_joined(input, scrub_secrets);
     bound(scrubbed, redacted, max_chars)
+}
+
+/// Scrub `input` as it reads once an output has dropped its hidden characters,
+/// which would join what one split. Text without a secret keeps them, for the
+/// caller to escape or drop.
+pub(crate) fn scrub_joined(input: &str, scrub: fn(&str) -> (String, bool)) -> (String, bool) {
+    let (joined, was_hidden) = strip_hidden(input);
+    match scrub(&joined) {
+        (text, found) if found || was_hidden => (text, true),
+        _ => (input.to_owned(), false),
+    }
 }
 
 /// `scrubbed` cut to `max_chars` characters.
@@ -364,6 +632,169 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_ruby_style_pair_is_redacted_even_with_a_hidden_character_in_its_key() {
+        for (case, key) in [
+            "'pass\u{200B}word'",
+            "'password'",
+            "password",
+            "db_password",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = strip_hidden(&format!("{key} => 'abc defgh' end")).0;
+            let (clean, _) = scrub_secrets(&text);
+            assert!(
+                !clean.contains("defgh") && clean.ends_with(" end"),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rust_path_is_no_credential_but_can_lead_to_one() {
+        let path = "auth::refresh_token::rejects_expired";
+        assert_eq!(scrub_secrets(path), (path.to_owned(), false));
+        let (clean, _) = scrub_secrets("auth::refresh_token::db_password=abcdefgh end");
+        assert!(!clean.contains("defgh") && clean.ends_with(" end"));
+    }
+
+    #[test]
+    fn text_right_after_an_escaped_quote_is_redacted_too() {
+        for (case, key) in ["password", "db_password"].into_iter().enumerate() {
+            let (clean, _) = scrub_secrets(&format!(r#"{key}=\"abc\"defgh end"#));
+            assert!(
+                !clean.contains("defgh") && clean.ends_with(" end"),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quoted_key_names_a_credential_too() {
+        for (case, text) in [
+            r#"{"password":"abcdefgh"} end"#,
+            r#"{'db_password' : 'abc defgh'} end"#,
+            r#"{\"api_key\":\"abcdefgh\"} end"#,
+            r#"{\"api_key\":\"abc defgh\"} end"#,
+            r#"{"password":"abc\"defgh"} end"#,
+            r#"{"password":"abc\" defgh \\"} end"#,
+            r#"password='abc\' defgh' end"#,
+            r#"{\"api_key\":\"abc\\\" defgh\"} end"#,
+            r#"password=\"abc\\\\\\\" defgh\" end"#,
+            r#"password="abc defgh\" end"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (clean, redacted) = scrub_secrets(text);
+            assert!(redacted && !clean.contains("defgh"), "case {case}");
+            assert!(clean.ends_with(" end"), "case {case}");
+        }
+        // A number or an object is none, nor is what follows it.
+        for text in [
+            r#"{"max_tokens":4096,"b":1}"#,
+            r#"json!({"key": {"a": 1}})"#,
+        ] {
+            assert_eq!(scrub_secrets(text), (text.to_owned(), false));
+        }
+        // It does not make a check unsafe to run or to read back.
+        assert!(!looks_secret(r#"json!({"key": "value"})"#));
+    }
+
+    #[test]
+    fn hidden_characters_neither_split_nor_hide_the_start_of_a_secret() {
+        // Built here so that no scanner takes it for a real key.
+        let body: String = ('a'..='r')
+            .zip('2'..='9')
+            .flat_map(|(a, b)| [a, b])
+            .collect();
+        let (head, tail) = (format!("ghp{}{body}", '_'), body.to_uppercase());
+        // Name the case, not its text: a failure must not print a secret.
+        for (case, text) in [
+            "x\u{200b}Bearer abcdefgh1234 end".to_string(),
+            "Bea\u{200b}rer abcdefgh1234 end".to_string(),
+            format!("{head}\u{200b}{tail} end"),
+            format!("{head}\u{200b}{tail} x\u{200b}Bearer abcdefgh1234 end"),
+            "\u{200b}x\u{200b}\u{200b}Bearer abcdefgh1234\u{200b} end".to_string(),
+            "Bearer mnopqrst\u{200b}Bearer abcdefgh end".to_string(),
+            "x\u{200b}Bearer\u{200b}abcdefgh end".to_string(),
+            "x\u{200b}Bea\u{200b}rer\u{200b}abcdefgh end".to_string(),
+            "9\u{200b}my_password\u{200b}=\u{200b}abcdefgh end".to_string(),
+            "x\u{200b}/Us\u{200b}ers/abcdefgh end".to_string(),
+            "Bea\u{0}rer abcdefgh1234 end".to_string(),
+            "x\u{1b}Bea\u{180b}rer\u{7f}abcdefgh end".to_string(),
+            "x\u{200b}KEY=\"1 2\u{200b}KEY=3\"abcdefgh end".to_string(),
+            "TO\u{200b}KEN: Bearer abcdefgh1234 end".to_string(),
+            "TO\u{200b}KEN: Basic abcdefgh1234 end".to_string(),
+            "{\"pass\u{200b}word\":\"abcdefgh\"} end".to_string(),
+            format!("{}\u{200b}X end", ["AKIA", "MNOPQRST", "UVWXYZ23"].concat()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (text, unbounded) = strip_hidden(&text);
+            let (clean, found) = scrub_secrets(&text);
+            assert!(
+                (found || unbounded) && clean.ends_with(" end"),
+                "case {case}"
+            );
+            for part in [
+                "abcdefgh",
+                "mnopqrst",
+                "MNOPQRST",
+                &body[..8],
+                &tail[..8],
+                "\u{200b}",
+            ] {
+                assert!(!clean.contains(part), "case {case}");
+            }
+        }
+        assert_eq!(strip_hidden("so\u{ad}ft words").0, "soft words");
+        // Every way to place hidden characters in one short credential.
+        let sample = "xBearerabcdefgh";
+        for places in 0..1u32 << (sample.len() - 1) {
+            let mut text = String::new();
+            for (at, c) in sample.chars().enumerate() {
+                text.push(c);
+                if places >> at & 1 == 1 {
+                    text.push('\u{200b}');
+                }
+            }
+            // With none, it is one ordinary word.
+            let (clean, _) = strip_hidden(&text);
+            assert_eq!(clean.contains("abcdefgh"), places == 0, "case {places}");
+        }
+    }
+
+    #[test]
+    fn hostile_text_with_hidden_characters_stays_cheap() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "a\u{200b}",
+            "KEY=\u{200b}",
+            "key\u{200b}=a",
+            "'key='\u{200b}",
+            "KEY=\u{200b}'",
+            "KEY\u{200b}",
+            "a://\u{200b}:",
+            "Bearer\u{200b}",
+            "Bearer \u{200b}",
+            "ey\u{200b}",
+            "ey\u{200b}aaaaaaaaaaa.",
+            "/home/\u{200b}",
+            "xoxb-\u{200b}",
+        ] {
+            strip_hidden(&unit.repeat((64 << 10) / unit.len()));
+        }
+        // One long word of secret shapes, with a hidden character before it.
+        let unit = format!("{}{}_", ["AK", "IA"].concat(), "A".repeat(16));
+        strip_hidden(&format!("\u{200b}{}", unit.repeat((8 << 20) / unit.len())));
+        // It takes well under a second here. Quadratic work took over 40 s.
+        assert!(started.elapsed().as_secs() < 20);
+    }
+
+    #[test]
     fn review_locations_survive_the_entropy_scan() {
         let reason = "In crates/ironmem/src/autopilot/advance.rs:1064, \
                       review::unposted_follow_ups calls module::function. \
@@ -443,6 +874,47 @@ mod tests {
         ] {
             assert_eq!(scrub_secrets(path), (path.into(), false));
         }
+    }
+
+    #[test]
+    fn a_credential_key_as_the_value_of_another_does_not_hide_its_value() {
+        for (case, text) in [
+            "API_KEY: DB_PASSWORD = hunter2",
+            "API_KEY: DB_PASSWORD= hunter2",
+            "API_KEY=DB_PASSWORD: \"hunter2 x\"",
+            "API_KEY: (DB_PASSWORD = hunter2",
+            "API_KEY: PASSWORD => hunter2",
+            "API_KEY: DB_PASSWORD = AUTH_TOKEN = hunter2",
+            "a API_KEY: DB_PASSWORD = AUTH_TOKEN: hunter2 b",
+            "API_KEY: DB_PASSWORD=\"first hunter2\"",
+            "API_KEY: DB_PASSWORD='first hunter2'",
+            "API_KEY: x,DB_PASSWORD=\\\"first hunter2\\\"",
+            "API_KEY: PASSWORD=\"first hunter2\"",
+            "API_KEY: DB_PASSWORD=AUTH_TOKEN=\"first hunter2\"",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, redacted) = scrub_secrets(text);
+            assert!(redacted && !out.contains("hunter2"), "case {case}");
+        }
+        // Workflow commands separate with two colons.
+        for key in [
+            "DB_PASSWORD",
+            "db_password",
+            "accessToken",
+            "password",
+            "TOKEN",
+        ] {
+            let (out, _) = scrub_secrets(&format!("::set-output name={key}::hunter2"));
+            assert!(!out.contains("hunter2"), "workflow command with {key}");
+        }
+        for path in ["auth::refresh_token::expires", "AccessToken::new"] {
+            assert_eq!(scrub_secrets(path), (path.into(), false));
+        }
+        // Ordinary text after a value stays.
+        let (out, _) = scrub_secrets("API_KEY: abc = 5, then DB_TOKEN=abc is read");
+        assert!(out.contains("= 5, then") && out.ends_with(" is read"));
     }
 
     #[test]

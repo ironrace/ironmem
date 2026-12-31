@@ -25,6 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Autopilot selects Standard, Thorough or Deep review from the full PR and issue requirements. Review and advance share independent reviewer sessions, focused checks and durable evidence. Standalone merge rechecks the same policy and live PR. Legacy verdicts alone cannot authorize a merge. Deep requires a human merge on GitHub. See [configuration and recovery](docs/AUTOPILOT.md#review-policy-and-evidence) (#455, #463).
+  - If the base moves during a review, the PR changes before every reviewer has voted, or a GitHub read or write then fails, `review` prints the report with a `retry` reason and exits nonzero, with or without `--json`. Run it again. Saved votes are reused on the same snapshot. Check `advance` output for `problems` even on success. A stale verdict does not count as a remediation round.
+  - Three reviews in a row set aside because the PR or its base changed are held for a human. A review repeated only for a new base does not use up a second round.
+  - An interrupted review still counts as context. The next reviewer sees its unanswered objections, even after a push. The review tier never drops while the head and review settings stay the same, and risk that a reviewer reported counts for the rest of the PR.
+  - A correctness or security finding on a passing vote that no check confirmed or ruled out holds for a human. The hold stays through later reviews of the PR, a push included, until its check settles it. If it names no check, a person has to merge the PR. Such a finding from a vote that asked for changes holds a later pass of the same commit only.
+  - If a reviewer or check was cut off, or its result could not be saved, every review of that commit holds for a human until the next push.
+  - A newly armed fix is withdrawn if the merge guard finds the PR changed or cannot read it. Any fix is withdrawn if its PR closes, merges or is replaced, or if every reviewer in a newer review of the same or a later commit passes it, hosted Codex excepted. A fix for a defect that a check reproduced stays until the next push. New findings on the same commit replace the old ones. If a paid attempt at a withdrawn fix was never recorded, the next `run` records it and starts nothing new.
+  - If a person merged another commit, Autopilot keeps the worktree and records no green gate for it. It also keeps the worktree while a paid attempt is unrecorded or another PR is open on the branch.
+  - Hidden characters such as soft hyphens, tag characters and variation selectors are removed from structured and hosted reviews before they are stored. A collab abandon `reason` with one is refused.
+  - Autopilot compares the full PR snapshot once more just before it merges. Require up-to-date branches on GitHub to rule out a base change after that.
+  - `advance` leaves a PR alone if its issue is closed or loses `agent:ready`, or if the repository's gate loses its approval, while a review runs.
+  - A success records the gate it passed. After you approve another gate, `advance` waits until `autopilot regate`, or the attempt at an armed fix, has passed that one. A Claude session that was told to pass the old gate is replaced, not resumed.
+  - A success is recorded for the commit its run ended at. Commits made after that are not taken as green.
+  - Pull requests from forks are ignored. If GitHub lists 100 or more for an issue branch, Autopilot stops for that issue.
+  - Credentials with a quoted key, as in JSON, are redacted, also in findings stored earlier.
+  - Reports name the selected reviewer that Opus replaces at Thorough. `advance` prints one `review reason (<reviewer>):` line for each reviewer that asks for changes.
+  - **Upgrading existing PRs.** Refresh the base and head in your trusted checkout, then run `autopilot review` again for PRs with only legacy verdicts, or whose review finished under an earlier version. For ready issues with an approved gate and a successful attempt, `advance` can review again. Budget for new reviews. Thorough and Deep require Claude Opus, `ANTHROPIC_API_KEY` and focused checks. Deep also requires a human merge on GitHub.
+  - For standalone `autopilot merge`, repeat the original checkout, database, reviewer and evidence settings. Rehearse with `--dry-run` first. See the [upgrade steps](docs/AUTOPILOT.md#upgrading-an-existing-review).
 
 - **Mining state is kept per store (#418).** Stores other than
   `~/.ironrace-memory/memory.sqlite3` used to share its mining manifests, so

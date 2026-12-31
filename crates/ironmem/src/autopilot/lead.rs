@@ -353,7 +353,7 @@ pub fn lead_tick(
             Err(e) => {
                 problems.push(TickProblem {
                     what: "release settled dispatch states".into(),
-                    detail: e.to_string(),
+                    detail: super::coordinator::without_record_contents(e).to_string(),
                 });
                 Vec::new()
             }
@@ -421,7 +421,7 @@ pub fn lead_tick(
                     attempted += 1;
                     problems.push(TickProblem {
                         what: format!("dispatch {}", queued.issue.canonical()),
-                        detail: e.to_string(),
+                        detail: super::coordinator::without_record_contents(e).to_string(),
                     });
                 }
             }
@@ -507,7 +507,7 @@ fn close_out_exhausted(
             Ok(None) => {}
             Err(e) => problems.push(TickProblem {
                 what: format!("close out exhausted {}", issue.canonical()),
-                detail: e.to_string(),
+                detail: super::coordinator::without_record_contents(e).to_string(),
             }),
         }
     }
@@ -582,7 +582,7 @@ fn poll_blocked_issues(
             Err(e) => {
                 problems.push(TickProblem {
                     what: format!("list {} blocked issues", target.repo),
-                    detail: e.to_string(),
+                    detail: super::coordinator::without_record_contents(e).to_string(),
                 });
                 continue;
             }
@@ -593,7 +593,7 @@ fn poll_blocked_issues(
                 Ok(poll) => outcomes.push(BlockedOutcome { issue, poll }),
                 Err(e) => problems.push(TickProblem {
                     what: format!("poll {}", issue.canonical()),
-                    detail: e.to_string(),
+                    detail: super::coordinator::without_record_contents(e).to_string(),
                 }),
             }
         }
@@ -645,7 +645,7 @@ fn supervise_in_flight(
             Ok(report) => reports.push(report),
             Err(e) => problems.push(TickProblem {
                 what: format!("supervise {}", state.issue.canonical()),
-                detail: e.to_string(),
+                detail: super::coordinator::without_record_contents(e).to_string(),
             }),
         }
     }
@@ -697,7 +697,7 @@ fn act_on_supervision(
                     Ok(None) => {}
                     Err(e) => problems.push(TickProblem {
                         what: format!("propose a redirect for {}", report.issue.canonical()),
-                        detail: e.to_string(),
+                        detail: super::coordinator::without_record_contents(e).to_string(),
                     }),
                 }
             }
@@ -707,7 +707,7 @@ fn act_on_supervision(
                     Ok(None) => {}
                     Err(e) => problems.push(TickProblem {
                         what: format!("notify escalation on {}", report.issue.canonical()),
-                        detail: e.to_string(),
+                        detail: super::coordinator::without_record_contents(e).to_string(),
                     }),
                 }
             }
@@ -962,7 +962,7 @@ fn fetch_backlogs(
             }),
             Err(e) => problems.push(TickProblem {
                 what: format!("list {} ready issues", target.repo),
-                detail: e.to_string(),
+                detail: super::coordinator::without_record_contents(e).to_string(),
             }),
         }
     }
@@ -1067,7 +1067,13 @@ fn dispatch_one(
     run::preflight_worktree_provisioning(db, &queued.issue, config.run.implementer, dispatcher)?;
 
     let mut run_config = config.run.clone();
-    let (class, classification) = resolve_class(db, advisor, queued, &target.path, config)?;
+    // Do not pay for advice on a run that dispatches nothing.
+    let (class, classification) = if super::remediate::dispatches_nothing(db, &queued.issue)? {
+        let label = queued.risk_label.as_deref();
+        (class_for(label, &config.run.dispatch_class), None)
+    } else {
+        resolve_class(db, advisor, queued, &target.path, config)?
+    };
     if let Some(classification) = classification {
         advice.push(classification);
     }

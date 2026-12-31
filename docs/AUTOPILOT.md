@@ -678,8 +678,9 @@ model can quietly pass `-c commit.gpgsign=false`.
   it is pushed, and after the local branch is reset, until a re-signed branch is
   force-pushed over it. If the issue branch no longer exists, the `met` fails:
   nothing that ships can be checked. For the same reason, the commit a success
-  records (and the PR body names as green) is the issue branch's tip, not
-  `HEAD`.
+  records (and the PR body names as green) is the issue branch's tip when the
+  run ended, not `HEAD`. If that commit is unknown or no longer on the branch,
+  the success is recorded without one, and `regate` can verify the current tip.
 - **The cut is fixed once.** `--base` is resolved to a commit sha (SHA-1 or
   SHA-256) in your checkout and stored as `branch.<branch>.ironmemCut` before
   the issue branch is created, so a branch never exists without one. A base that
@@ -1263,6 +1264,7 @@ A model override is not supported.
 
 The first review of a PR reads the whole diff, `git diff <base>...<head>`.
 For prompt context and follow-up delivery, a held assessment with structured votes counts as a judged round. Its objections and nonblocking findings carry forward, even when the reviewers disagree. It provides no aggregate verdict for merge or remediation.
+A round set aside for a retry is not a judged round.
 
 A review is a **later round** when the most recent judged review
 of the same PR has structured votes or a recorded risk class, it used the same base branch as the one now under review,
@@ -1312,8 +1314,9 @@ that only touches docs cannot reclassify a logic PR as `documentation`. The
 merge decision, the attempt cap and the reviewer's read-only argv are the
 same in every round.
 
-The review falls back to the first-round prompt, byte for byte, when any of
-these holds:
+The review falls back to the whole PR in the cases below. Any review can
+also quote unanswered objections from a round that was set aside, with or
+without new commits.
 
 - no earlier review of the PR judged it;
 - the head under review could not be resolved;
@@ -1340,8 +1343,8 @@ fallback other than "no earlier judged review" is also logged.
 
 `follow_up` is part of the verdict schema in every round: Codex's strict
 schema requires it, typed string or `null`; a Muse reply may omit it. Only
-the later-round prompt asks for it, because the first-round prompt is
-unchanged, but it is accepted and posted from any round. An empty or blank
+the later-round prompt asks for it, but it is accepted and posted from any
+judged round. An empty or blank
 `follow_up` is read as none. A `follow_up` of any other type makes the reply
 no verdict. When a judged review's `follow_up` is non-empty, `advance` posts
 it as a PR comment, scrubbed and cut to 4,000 characters, and opens no issue.
@@ -1363,6 +1366,12 @@ under `--json`. The error is Autopilot's own error text, which names the
 command and ends with `gh`'s stderr, scrubbed. The line quotes at most 300
 characters of it, on one line; `--json` carries up to 4,000. A successful
 post prints `follow-up: posted as a PR comment`.
+
+The text output also prints one `review reason (<reviewer>):` line for each
+reviewer that asked for changes. If there is none, a hosted Codex objection or
+a review with no verdict prints a single `review reason:` line. Each quotes at
+most 300 characters. A review that must run again prints a `review incomplete`
+line instead of a verdict.
 
 #### When a follow-up is retried (#408)
 
@@ -1410,7 +1419,12 @@ window, and only there, a follow-up can appear twice.
 
 The standalone `ironmem autopilot review` command posts nothing itself; the
 next `advance` pass that finds the PR at the reviewed head posts its
-follow-up, as above. It prints
+follow-up, as above. The exception is a review that must be retried because
+it has a `retry` reason (see [the review-round limit](#the-review-round-limit-404)). Its follow-up is not saved for
+posting yet, so only the report shows it. Running the review again on the same
+snapshot reuses the votes that were saved and settles them. If the PR or its
+base changed, that follow-up is never posted. A vote reported as
+`vote_not_saved` is only in that report. The command prints
 the follow-up as a `follow-up (non-blocking):` entry, or as
 `outcome.follow_up` under `--json`, and under it a `follow-up was cut to
 4000 characters` line when the reviewer wrote more than that. In that text
@@ -1434,6 +1448,64 @@ stops arming fixes and holds the PR for a person instead.
   it was recorded without the commit it read. Each judged review counts
   separately, even at the same head: a manual re-review or a review after
   retargeting the base adds a round without requiring another fix dispatch.
+  The exception is a review repeated only because the base moved, below.
+  After review and focused checks, the coordinator checks for a base-only
+  change on an open PR. The head, base branch name and issue requirements
+  must still match. After a push, retarget or requirements change the round is
+  held, as described next. A merged or closed PR reaches
+  terminal reconciliation in `advance`.
+- **Base-only retry.** Autopilot stores the paid evidence and reports the
+  votes without counting a stale verdict or posting its follow-up. It checks
+  the PR before each reviewer starts and again before the verdict counts. If
+  a commit, the base branch or the issue text changed after the last vote, the
+  round is held and its verdict does not count. If a vote or a check
+  result could not be saved, or a reviewer or check was cut off, every review of
+  that commit is held for a human until the next push.
+  Until a round is fully judged, each reviewer’s latest unanswered objection or
+  unverified finding goes to the next local review as context. That
+  survives a new base or head, but not changed requirements, base branch or
+  policy.
+- **Review tier.** At one head the tier never drops, however often the base
+  moves or the issue is edited. Risk that a reviewer reported counts for the
+  rest of the PR, including after a push, a retarget or a change of review
+  settings.
+- **Unverified findings.** If a passing vote reported a correctness or
+  security finding that no check confirmed or ruled out, Autopilot holds the
+  PR for a human instead of retrying. The hold covers every later review of
+  the PR, including after a push, until a check named in the finding settles
+  it. Autopilot runs
+  those checks again when there is room in the five-check limit. A finding
+  that names several checks needs all of them to pass in one review, or one to
+  reproduce it. A finding that names no check holds until a person merges the PR.
+  A finding from a vote that asked for changes holds a later pass only at the
+  same commit, since a push is the answer to it. A finding in
+  the `other` category does not hold. A check is matched to a finding by name
+  only (#491).
+- **A PR that keeps changing.** When three reviews in a row of one head are
+  set aside because the base moved or the issue was edited, the third is held
+  for a human. Any change under the third counts, a push included. The hold
+  reads as missing evidence, and the report says the PR or its base changed
+  too often. Requeuing the issue starts a new review and a new count. Without
+  `--merge` the hold is only rehearsed, like any other.
+- **One round, not two.** If a review that asked for changes is repeated for
+  the same head only because the base moved, and asks for changes again, the
+  two count as one round toward the limit.
+- **`retry`.** A review that could not be settled has a `retry` object with a
+  `detail` and one of these reasons: `base_moved`, `pr_changed`, `pr_not_open`,
+  `snapshot_unread` (the last GitHub read failed), `interrupted` (a check, a
+  read or a write failed after a reviewer had started) or `vote_not_saved`
+  (the report has the only copy of that vote). A retry on the same snapshot
+  reuses saved votes.
+  Standalone `review` then prints the report and exits nonzero, including
+  with `--json`.
+  `advance` stops the issue there and records the retry in `problems`, except
+  `pr_not_open`, which the
+  merge step reports as the PR's final state, and can exit successfully. Hosted
+  Codex feedback is keyed to the head and may be reused. Fetch the new base
+  before retrying. Each new snapshot can incur new charges under the existing
+  daily and per-pass limits, even at the same head. The remediation round
+  limit does not cap these retries. The final merge and remediation guards
+  still recheck the snapshot because the base can move again after this read.
 - **The limit.** `--max-review-rounds <N>` on `ironmem autopilot advance`.
   The default is 3 and the minimum is 1; `0` is refused. Only `advance` takes
   it, because only `advance` arms fixes; without `--remediate` it has no
@@ -1501,7 +1573,7 @@ There is no "rethink" dispatch: the hold hands the approach to a person.
 | Tier | Required reviews | Verification and merge |
 | --- | --- | --- |
 | Standard | One selected reviewer | Verify correctness and security findings even on a pass. The normal merge guards still apply. |
-| Thorough | Claude Opus replaces the selected reviewer. A completed review that raised the tier is retained. | Run focused checks. A missing check blocks approval. |
+| Thorough | Claude Opus replaces the selected reviewer, and the report names the reviewer it replaced. A completed review that raised the tier is retained. | Run focused checks. A missing check blocks approval. |
 | Deep | Opus plus the selected reviewer, with two independent sessions for `--reviewer claude` | Run focused checks. A human must merge on GitHub even after unanimous passes and approval. |
 
 For example, review a PR and rehearse its merge with the same policy.
@@ -1512,7 +1584,7 @@ ironmem autopilot merge owner/repo 17 --pr 42 --path . --reviewer claude --gate-
 ironmem autopilot advance --repo owner/repo=. --reviewer muse --focused-check checks::rollover --toolchain-bin /opt/rust/bin --remediate --merge
 ```
 
-Assert `--gate-green` only for a verified green head. Standalone merge needs the checkout and the same reviewer, model and policy settings as review. It never starts reviewers. Review and advance charge for new sessions. Use `--daily-budget-usd`, `--max-unpriced-reviews-per-day` and `--max-review-budget-usd` to limit admissions and Claude spend. Budget deferral leaves the issue ready. A missing required role cannot silently fall back to a different model.
+Assert `--gate-green` only for a verified green head. Standalone merge needs the checkout and the same reviewer, model and policy settings as review. It never starts reviewers. If the last review is unfinished, it stops with an error and leaves labels alone. Review and advance charge for new sessions. Use `--daily-budget-usd`, `--max-unpriced-reviews-per-day` and `--max-review-budget-usd` to limit admissions and Claude spend. Budget deferral leaves the issue ready. A missing required role cannot silently fall back to a different model.
 
 - `--minimum-tier standard|thorough|deep` and repeated `--sensitive-path` options raise the floor. Use repository-relative paths. `--model` selects the primary reviewer model. `--opus-model` requires the supported deployment.
 - `--review-timeout-secs` and `--verification-timeout-secs` default to 1200. The verification deadline covers the whole batch. Reviewers may propose up to five additional checks. Supply an absolute trusted `--toolchain-bin` with Cargo, rustc and rustdoc. [Focused checks](focused-checks.md) need an approved `cargo test` or `cargo test --workspace` gate. Repeat `--focused-check` to request more checks. They apply to every PR in that pass.
@@ -1520,17 +1592,49 @@ Assert `--gate-green` only for a verified green head. Standalone merge needs the
 - `--remediate` prioritizes reproduced defects in the 1,200-character brief, including location, expected and observed results, check command and outcome. For oversized findings, use the brief’s `get_drawer({"id":"..."})` reference with the IronMem MCP server to read the scrubbed report. The ID is also available as `evidence.drawer_id` in JSON. The report omits temporary test source. Review reasons are capped at 4,000 characters and mark any truncation. Later reviewers see a quoted excerpt even without MCP. Hosted comments are included whole or omitted. When the report or brief marks hosted evidence as truncated, read the original review comments on the PR. Before arming a fix, Autopilot rechecks the open PR, branch, head and full snapshot under the issue lock. The original replayable check must pass on a later head. A missing artifact requires human review. Infrastructure failures and reviewer disagreements alone never request a fix.
 - The text report, `--json` evidence, stored assessment and merge record, and hold comment show tier reasons, actual and requested models, reviewed commits, verdicts, costs or unpriced status, findings, check results, missing work and decision. Hold comments are bounded. Use the stored assessment round for the full record. A satisfied evidence decision alone grants no merge authority.
 
+### Upgrading an existing review
+
+1. Before running `advance` or `review`, refresh the trusted checkout. For
+   scheduled runs, fetch from the operator-approved remote before each pass.
+   If an object is missing, use the two commit IDs printed in the error
+   with `git fetch --no-tags REMOTE BASE_SHA HEAD_SHA` in that checkout.
+   Replace `REMOTE` with the trusted remote. Autopilot does not choose a
+   network remote from the implementation checkout. Retry once both objects
+   are available.
+2. A legacy verdict alone cannot authorize a merge. Run a new review using
+   the same database and the intended policy. Use standalone `review` for a
+   manually prepared PR. `advance` needs a ready issue, an approved gate and
+   a recorded successful attempt. Resolve any hold before requeuing a blocked
+   issue with `agent:ready`. Allow for reviewer charges
+   and set up the required credentials and focused checks described above.
+   Read the local warnings for the issue, PR and validation error or JSON
+   location. Restore a damaged evidence history from a verified backup before
+   retrying.
+3. For standalone merge, set `--path` to the checkout mapped by `advance --repo`
+   or used by `review`. Reuse the same database, reviewer, models,
+   minimum tier, sensitive paths, focused checks, toolchain directory and
+   verification timeout. Keep repeated options in the original order. Add
+   `--gate-green` only for a verified green head.
+   Rehearse with `--dry-run` and inspect the evidence before requesting a real
+   merge. Check `--strategy` and `--delete-branch` before proceeding. A human
+   must merge Deep PRs on GitHub.
+4. A review finished under an earlier policy version is done, and paid for,
+   again. What it reported still counts. `advance` does that itself. Before a
+   standalone `merge`, run `review`, or the merge holds for a human.
+5. A review left unfinished by an earlier version may be held for a human once,
+   because its findings are now checked across every review of that head.
+
 ### Hold order and recovery
 
-Autopilot first recognizes merged or closed PRs and enforces the review-round limit. Next it compares the latest assessment to the live snapshot and recomputes the evidence decision. A failed live snapshot read reports an error and leaves labels alone. If only the base tip moves during `advance`, the issue stays queued for a fresh assessment on the next pass. Changes to the base can require another paid review even at the same PR head. A stale head, retarget, missing or broken evidence reference, disagreement, skipped or inconclusive verification, or a Deep human requirement holds the PR. A real hold comments once and sets `agent:blocked`, preserving `agent:exhausted`. Re-adding only `agent:ready` at the same settled snapshot reuses that assessment, restores the hold without duplicate billing or comment, and does not consume another advance slot. Incomplete work may retry a missing role up to three times, counting the initial attempt. Completed roles are reused.
+Autopilot first recognizes merged or closed PRs and enforces the review-round limit. Next it compares the latest assessment to the live snapshot and recomputes the evidence decision. A failed live snapshot read reports an error and leaves labels alone. If only the base tip moves during `advance`, the issue stays queued for a fresh assessment on the next pass, unless no check could verify a finding on a passing vote. If a pass arms a fix and the merge guard then finds the PR changed, or cannot read it, the pass withdraws that fix. The next pass arms it again if the review still applies. A fix from any pass is also withdrawn once its PR closes, merges or is replaced by another, or once every reviewer in a newer review of the same or a later commit passes it, unless the Lead has tried the fix and the later commit is not green yet (hosted Codex reviews do not count, and a fix for a defect that a check reproduced stays until the next push). If that review asks for something different, the fix gets the new findings and keeps its attempt count. In JSON these are `remediation.arm` values `withdrawn` and `refreshed`. If the Lead stopped before recording a paid attempt at a withdrawn fix, the fix is kept as ended. The next `run` for that issue records the attempt, deletes the fix and starts nothing new. `advance` waits for that before it reviews or merges, also after `remediate --clear`. A hold is only rehearsed while a fix for a defect that a check reproduced can still run. An error late in a pass is listed in `problems`, and `advanced` still shows the review, follow-ups or fix completed before it. Changes to the base can require another paid review even at the same PR head. A stale head, retarget, missing or broken evidence reference, disagreement, skipped or inconclusive verification, or a Deep human requirement holds the PR. A real hold comments once and sets `agent:blocked`, preserving `agent:exhausted`. Re-adding only `agent:ready` at the same settled snapshot reuses that assessment (unless the PR or its base changed during that review, which needs a new paid one), restores the hold without duplicate billing or comment, and does not consume another advance slot. Incomplete work may retry a missing role up to three times, counting the initial attempt. Completed roles are reused.
 
 If stored evidence is unreadable, a new push or label change cannot repair the missing records. Stop the affected automation and preserve the current database. Recover the complete review history from a verified backup that includes all recorded reproductions and check artifacts. Verify that history before requeuing. If no complete backup exists, keep automatic merging disabled for that PR and have a human review the full change and prior findings. Never delete the assessment to reset a failing check.
 
-A human merges Deep changes on GitHub. Autopilot tracks real Deep holds locally, including disagreement, missing evidence and inconclusive checks. The next pass checks those PRs independently of the ready and open listings. When GitHub confirms the same PR and branch merged with no open successor, `advance --merge` records the landed commit and clears the labels. It cleans up the worktree only at the tracked green head. If a human merged another commit, Autopilot preserves the checkout and records no green gate for the new head. A closed, unmerged PR leaves the watch list without changing labels. Reopening and requeuing the same PR restores its watch when the hold is applied again. If clearing labels fails, the next pass confirms the same PR is still merged before retrying cleanup. It neither repeats the landing comment nor attempts another merge. Standalone `merge` also recognizes an already merged PR, even if the assessment is unavailable. A blocked issue stays outside the ready listing until requeued.
+A human merges Deep changes on GitHub. Autopilot tracks real Deep holds locally, including disagreement, missing evidence and inconclusive checks. The next pass checks those PRs independently of the ready and open listings. When GitHub confirms the same PR and branch merged with no open successor, `advance --merge` records the landed commit and clears the labels. It cleans up the worktree only at the tracked green head, and only once every paid attempt is recorded. Otherwise it keeps the worktree and prints how to record the attempt. If another PR is open on the branch by then, the labels and worktree are left for that PR. At any tier, if a human merged another commit, Autopilot preserves the checkout and records no green gate for the new head. A closed, unmerged PR leaves the watch list without changing labels. Reopening and requeuing the same PR restores its watch when the hold is applied again. If clearing labels fails, the next pass confirms the same PR is still merged before retrying cleanup. It neither repeats the landing comment nor attempts another merge. Standalone `merge` also recognizes an already merged PR, even if the assessment is unavailable. A blocked issue stays outside the ready listing until requeued.
 
-For eligible assessments the green gate, successful passing aggregate, matching low-risk class, draft, head and base checks still apply. Autopilot reads branch protection and approval before mergeability and GitHub check status. Only a missing branch approval by itself leaves a ready issue ready. A real merge pins the reviewed commit with `--match-head-commit`.
+For eligible assessments the green gate, successful passing aggregate, matching low-risk class, draft, head and base checks still apply. Autopilot reads branch protection and approval before mergeability and GitHub check status. Only a missing branch approval by itself leaves a ready issue ready. `advance` checks before it opens a PR, before a review, after it and just before a merge that the issue is still open and `agent:ready` and that the repository's gate is still approved. Except before it opens a PR, it also checks that this is the gate the commit passed. After you approve another gate, `advance` waits until [`regate`](#resolve-a-base-conflict-on-an-open-issue-pr), or the attempt at an armed fix, has passed it. If the commit fails it, push a fix and run `regate` again. A success recorded by an older version does not name its gate. It counts only if no gate was approved since. If a check fails, `advance` leaves the PR alone and says so in `problems`. A PR that a person merged meanwhile is still recorded. A `merge` run by hand skips this check. A real merge pins the reviewed commit with `--match-head-commit`. GitHub cannot pin the base, so Autopilot compares the full snapshot once more just before merging. A base that moves after that read is not caught. To close that gap, require branches to be up to date before merging in the branch protection rules.
 
-## Review snapshot policy v1
+## Review snapshot policy v2
 
 `Snapshot::resolve` reads the live base branch tip, PR head and issue title
 and body in one GitHub GraphQL query. Resolve again before acting on
@@ -1693,6 +1797,9 @@ it without waiting for a reviewer finding or spending another IC attempt.
    The normal review rules still apply, including whole-PR review across
    a merge commit. `regate` neither reviews nor merges, and changes no labels.
 
+After you approve another gate for the repo, steps 2 and 3 also let a PR that
+passed the old gate go on.
+
 `regate` takes the issue lock and requires a prior success, no outstanding
 dispatch or active remediation, and exactly one open same-repo PR for the
 issue branch. The linked checkout must match that PR head before and after
@@ -1816,8 +1923,9 @@ That holds only for an issue `advance` tracks: its repo's gate is approved
 and Autopilot has recorded a successful attempt on it. A PR prepared by hand
 and taken through `ironmem autopilot review` and `ironmem autopilot merge`
 has no recorded success, so `advance` skips it as `NoSuccessYet` whatever its
-labels. Its hold comment says so, and names the way back: re-run `ironmem
-autopilot merge … --gate-green` once the PR is approved.
+labels. After approval, repeat the standalone merge with the original
+checkout, database and review policy. Assert `--gate-green` only after
+verifying the gate on the current head.
 
 A human who **requests changes** is not an approval pending: GitHub then
 reports `CHANGES_REQUESTED`, nothing in Autopilot will make the change asked

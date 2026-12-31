@@ -446,11 +446,23 @@ pub struct Advanced {
     /// JSON when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub follow_up_retries: Vec<review::FollowUpRetry>,
-    /// What rung 11 did about a `needs_changes` verdict. `None` when the
-    /// verdict was not `needs_changes`, or when `--remediate` is off.
+    /// What rung 11 did about a `needs_changes` verdict, or that it cleared a
+    /// fix that no longer applies, which does not need `--remediate`. `None`
+    /// when it did neither.
     pub remediation: Option<ArmOutcome>,
     pub merge: Option<MergeExecution>,
     pub cleanup: Option<Cleanup>,
+}
+
+impl Advanced {
+    /// Whether this pass has done something a later error must not hide.
+    /// That includes a limit it reached and a follow-up it could not post.
+    fn did_something(&self) -> bool {
+        self.review.is_some()
+            || self.merge.is_some()
+            || self.remediation.is_some()
+            || !self.follow_up_retries.is_empty()
+    }
 }
 
 /// Terminal bookkeeping for an issue whose PR has landed.
@@ -476,6 +488,16 @@ pub struct Cleanup {
 pub struct AdvanceProblem {
     pub what: String,
     pub detail: String,
+}
+
+impl AdvanceProblem {
+    /// The only way to report an error, so that none quotes a stored record.
+    fn new(what: impl Into<String>, error: MemoryError) -> Self {
+        Self {
+            what: what.into(),
+            detail: super::coordinator::without_record_contents(error).to_string(),
+        }
+    }
 }
 
 /// One advance pass.
@@ -553,7 +575,7 @@ pub fn dispatch_class(risk_label: Option<&str>) -> String {
 /// `advance` argument, and rung 6 does not see them.
 pub(super) fn advance_would_track(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     Ok(gate_config::is_gate_config_approved(db, &issue.repo)?
-        && lineage::get_issue_status(db, issue)?
+        && remediate::own_status(db, issue)?
             .is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success)))
 }
 
@@ -616,7 +638,8 @@ pub fn plan_advance(
                 });
                 continue;
             }
-            let status = lineage::get_issue_status(db, &issue)?;
+            // Never another repository's green commit, under a key they share.
+            let status = remediate::own_status(db, &issue)?;
             let Some(status) = status.filter(|s| s.best_verdict == Some(AttemptOutcome::Success))
             else {
                 skipped.push(Skipped {
@@ -727,10 +750,15 @@ fn next_step_for_snapshot(
         head_sha: pr.head_sha.clone(),
         gate_green,
     };
-    let assessment = if key.is_some() {
-        let Some(valid) = merge::read_evidence(assessment)? else {
+    let assessment = if let Some(key) = key {
+        let Some(valid) = merge::read_evidence(&candidate.issue, pr.number, assessment)? else {
             return Ok(merge_step());
         };
+        // Nor can a new review replace an earlier round that is gone.
+        let history = super::coordinator::check_history(db, key);
+        if merge::read_evidence(&candidate.issue, pr.number, history)?.is_none() {
+            return Ok(merge_step());
+        }
         valid
     } else {
         assessment?
@@ -740,10 +768,7 @@ fn next_step_for_snapshot(
             a.key.head.eq_ignore_ascii_case(&pr.head_sha)
                 && a.key.base_branch == pr.base_branch
                 && key.is_none_or(|k| *k == a.key)
-                && matches!(
-                    a.state,
-                    super::assessment::State::Complete | super::assessment::State::Held
-                )
+                && a.is_final()
         }) {
             return Ok(merge_step());
         }
@@ -873,7 +898,8 @@ pub fn advance_pass(
     reviewer: &mut dyn ReviewRunner,
     config: &AdvanceConfig,
 ) -> Result<AdvanceReport, MemoryError> {
-    let mut report = advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)?;
+    let mut report = advance_with(db, gh_runner, reviewer, config, UnconfiguredMerge::Hold)
+        .map_err(super::coordinator::without_record_contents)?;
     if report.merge_enabled {
         for target in &config.targets {
             if let Err(error) = clear_closed_ready(
@@ -883,10 +909,10 @@ pub fn advance_pass(
                 config.max_issues_per_repo,
                 &mut report,
             ) {
-                report.problems.push(AdvanceProblem {
-                    what: format!("list closed ready issues for {}", target.repo),
-                    detail: error.to_string(),
-                });
+                report.problems.push(AdvanceProblem::new(
+                    format!("list closed ready issues for {}", target.repo),
+                    error,
+                ));
             }
         }
     }
@@ -913,10 +939,10 @@ fn clear_closed_ready(
         match clear_if_landed(db, gh, target, &issue) {
             Ok(true) => report.cleared_ready.push(issue.canonical()),
             Ok(false) => {}
-            Err(error) => report.problems.push(AdvanceProblem {
-                what: format!("clear agent:ready on {}", issue.canonical()),
-                detail: error.to_string(),
-            }),
+            Err(error) => report.problems.push(AdvanceProblem::new(
+                format!("clear agent:ready on {}", issue.canonical()),
+                error,
+            )),
         }
     }
     Ok(())
@@ -933,27 +959,47 @@ fn clear_if_landed(
     else {
         return Ok(false);
     };
-    let Some(green) = lineage::get_issue_status(db, issue)?
+    let Some(status) = lineage::get_issue_status(db, issue)?
         // Different owner/repo pairs can share a slug and thus a status key.
         .filter(|s| s.issue == *issue && s.best_verdict == Some(AttemptOutcome::Success))
-        .and_then(|s| s.best_commit_sha)
     else {
         return Ok(false);
     };
-    if dispatch_state::get_dispatch_state(db, issue)?.is_some() {
+    // A success can name no commit. Then no landing is known to be its own.
+    let green = status.best_commit_sha;
+    // The label waits for the dispatch, but a fix for a landed PR must end now
+    // or a run could still pay for it.
+    let dispatched = dispatch_state::get_dispatch_state(db, issue)?.is_some();
+    let fix_left = match remediate::active_remediation(db, issue) {
+        Ok(fix) => fix.is_some_and(|fix| !fix.ended),
+        // It is deleted below.
+        Err(MemoryError::Json(_) | MemoryError::Validation(_)) => true,
+        Err(error) => return Err(error),
+    };
+    if (dispatched || green.is_none()) && !fix_left {
         return Ok(false);
     }
     let Some(pr) = gh::closed_ready_pr(gh, issue)? else {
         return Ok(false);
     };
     let branch = worktree::branch_name(issue);
-    if !gh::confirms_landing(gh, &issue.repo, pr, &branch, &green)?
+    let Some(landed) = gh::landed_head(gh, &issue.repo, pr, &branch)? else {
+        return Ok(false);
+    };
+    // Someone can land another commit. The label then stays, but no fix does.
+    let is_green = green.is_some_and(|green| landed.eq_ignore_ascii_case(&green));
+    if (!is_green && !fix_left)
         || !matches!(
             gh::open_pr_for_branch(gh, &issue.repo, &branch)?,
             PrLookup::None
         )
         || gh::closed_ready_pr(gh, issue)? != Some(pr)
     {
+        return Ok(false);
+    }
+    // Before the label, so a failure here is tried again on the next pass.
+    remediate::withdraw_for_ended_pr(db, issue, pr)?;
+    if dispatched || !is_green {
         return Ok(false);
     }
     labels::apply_plan(
@@ -991,21 +1037,29 @@ fn advance_with(
         let holds = match merge::deep_holds(db, &target.repo) {
             Ok(holds) => holds,
             Err(e) => {
-                problems.push(AdvanceProblem {
-                    what: format!("list Deep holds for {}", target.repo),
-                    detail: e.to_string(),
-                });
+                problems.push(AdvanceProblem::new(
+                    format!("list Deep holds for {}", target.repo),
+                    e,
+                ));
                 continue;
             }
         };
         for (issue, pr_number) in holds {
-            match reconcile_held(db, gh_runner, config, target, &issue, pr_number) {
+            match reconcile_held(
+                db,
+                gh_runner,
+                config,
+                target,
+                &issue,
+                pr_number,
+                &mut problems,
+            ) {
                 Ok(Some(step)) => advanced.push(step),
                 Ok(None) => {}
-                Err(e) => problems.push(AdvanceProblem {
-                    what: format!("reconcile {}", issue.canonical()),
-                    detail: e.to_string(),
-                }),
+                Err(e) => problems.push(AdvanceProblem::new(
+                    format!("reconcile {}", issue.canonical()),
+                    e,
+                )),
             }
         }
     }
@@ -1031,17 +1085,25 @@ fn advance_with(
             });
             continue;
         }
-        match advance_issue_with(db, gh_runner, reviewer, &candidate, config, unconfigured) {
+        match advance_issue_with(
+            db,
+            gh_runner,
+            reviewer,
+            &candidate,
+            config,
+            unconfigured,
+            &mut problems,
+        ) {
             Ok(step) => {
                 if took_a_step(&step) {
                     carried += 1;
                 }
                 advanced.push(step);
             }
-            Err(e) => problems.push(AdvanceProblem {
-                what: format!("advance {}", candidate.issue.canonical()),
-                detail: e.to_string(),
-            }),
+            Err(e) => problems.push(AdvanceProblem::new(
+                format!("advance {}", candidate.issue.canonical()),
+                e,
+            )),
         }
     }
 
@@ -1065,6 +1127,7 @@ fn reconcile_held(
     target: &super::lead::RepoTarget,
     issue: &IssueRef,
     pr_number: u64,
+    problems: &mut Vec<AdvanceProblem>,
 ) -> Result<Option<Advanced>, MemoryError> {
     let lock = if config.dry_run {
         None
@@ -1077,9 +1140,8 @@ fn reconcile_held(
     if !advance_would_track(db, issue)? {
         return Ok(None);
     }
-    let Some(green) = lineage::get_issue_status(db, issue)?.and_then(|s| s.best_commit_sha) else {
-        return Ok(None);
-    };
+    // Unknown, the landing is recorded but the worktree stays.
+    let green = remediate::own_status(db, issue)?.and_then(|s| s.best_commit_sha);
     if dispatch_state::get_dispatch_state(db, issue)?
         .is_some_and(|s| s.phase() == Some(dispatch_state::DispatchPhase::PausedCompletionUnproven))
     {
@@ -1097,21 +1159,21 @@ fn reconcile_held(
         round_limit: None,
     };
     let Some((execution, head_sha, gate_green)) =
-        merge::reconcile_deep(db, gh_runner, &request, &green)?
+        merge::reconcile_deep(db, gh_runner, &request, green.as_deref())?
     else {
         return Ok(None);
     };
-    drop(lock);
+    // This only answers for a landed PR, so nothing is left to fix.
     let candidate = Candidate {
         issue: issue.clone(),
         issue_title: String::new(),
         repo_path: target.path.clone(),
         risk_label: None,
-        green_commit_sha: Some(green),
+        green_commit_sha: green,
     };
-    let cleanup = (!request.dry_run && gate_green && execution.label_error.is_none())
-        .then(|| clean_up(db, &candidate, config));
-    Ok(Some(Advanced {
+    // Another PR on the branch by now keeps the labels and the worktree.
+    let label_cleared = execution.label_error.is_none() && !execution.branch_in_use;
+    let mut advanced = Advanced {
         issue: issue.clone(),
         dispatch_class: "unclassified".into(),
         step: AdvanceStep::Merge {
@@ -1123,8 +1185,15 @@ fn reconcile_held(
         follow_up_retries: vec![],
         remediation: None,
         merge: Some(execution),
-        cleanup,
-    }))
+        cleanup: None,
+    };
+    if !request.dry_run {
+        end_fix(db, &mut advanced, pr_number, None, problems);
+    }
+    drop(lock);
+    advanced.cleanup =
+        (!request.dry_run && gate_green && label_cleared).then(|| clean_up(db, &candidate, config));
+    Ok(Some(advanced))
 }
 
 /// Whether this pass actually carried the issue forward, as against
@@ -1179,11 +1248,27 @@ fn took_a_step(advanced: &Advanced) -> bool {
     {
         return true;
     }
+    // A pass that could only report saved votes again, because it could not
+    // finish their round, or could not afford a review, bought nothing. Charging it would let a few such
+    // issues starve every other PR.
+    if advanced.review.as_ref().is_some_and(|r| {
+        // Focused checks can take twenty minutes, so running one is charged.
+        (r.retry.is_some() || r.refusal.is_some()) && !r.dispatched() && !r.checked
+    }) && advanced.merge.is_none()
+    {
+        return false;
+    }
     if advanced.review.is_none()
         && advanced.merge.as_ref().is_some_and(|m| {
             !m.record_appended
                 && m.outcome.hold().is_some_and(|h| {
+                    // A rehearsal here waits for a fix that is not finished.
                     h.awaits_approval()
+                        || (m.rehearsed
+                            && matches!(
+                                advanced.remediation,
+                                None | Some(ArmOutcome::AlreadyArmed { .. })
+                            ))
                         || matches!(
                             h,
                             merge::MergeHold::DeepHumanRequired
@@ -1223,13 +1308,25 @@ fn fetch_backlogs(
                 repo: target.repo.clone(),
                 issues,
             }),
-            Err(e) => problems.push(AdvanceProblem {
-                what: format!("list {} ready issues", target.repo),
-                detail: e.to_string(),
-            }),
+            Err(e) => problems.push(AdvanceProblem::new(
+                format!("list {} ready issues", target.repo),
+                e,
+            )),
         }
     }
     backlogs
+}
+
+fn latest_round(
+    db: &Database,
+    issue: &IssueRef,
+    pr: u64,
+) -> Result<Option<(u64, super::snapshot::SnapshotKey)>, MemoryError> {
+    let latest = super::assessment::latest(db, &issue.repo, issue.number, pr);
+    // An unreadable one is the merge guard's to report.
+    Ok(merge::read_evidence(issue, pr, latest)?
+        .flatten()
+        .map(|a| (a.round, a.key)))
 }
 
 /// Carry one issue forward by exactly one step.
@@ -1244,18 +1341,28 @@ fn advance_issue_with(
     candidate: &Candidate,
     config: &AdvanceConfig,
     unconfigured: UnconfiguredMerge,
+    problems: &mut Vec<AdvanceProblem>,
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
+    let mut reviewed_before = None;
     let snapshot = match (reviewer.settings(), &lookup) {
         (Some(settings), PrLookup::Found(pr)) => {
+            reviewed_before = latest_round(db, &candidate.issue, pr.number)?;
             let snapshot = super::coordinator::resolve(
                 gh_runner,
                 &candidate.repo_path,
                 &candidate.issue,
                 pr.number,
                 settings,
-            )?;
+            )
+            .inspect_err(|_| {
+                // This pass ends here. Do not leave the Lead a fix to pay for
+                // whose PR this one replaced.
+                if !config.dry_run {
+                    withdraw_replaced_fix(db, gh_runner, candidate, pr.number, problems);
+                }
+            })?;
             if !snapshot.key().head.eq_ignore_ascii_case(&pr.head_sha)
                 || snapshot.key().base_branch != pr.base_branch
             {
@@ -1287,8 +1394,29 @@ fn advance_issue_with(
         // one.
         step = open_pull_request(db, gh_runner, candidate, &branch, config)?;
     }
+    let mut remediation = None;
+    if let AdvanceStep::Stalled(Stall::NoOpenPr {
+        reason: NoPrReason::PriorPr { numbers },
+        ..
+    }) = &step
+    {
+        // Each of these PRs closed or merged, perhaps between two passes.
+        // Nobody should be paid to fix one.
+        if !config.dry_run {
+            match withdraw_fix_for_closed_prs(db, gh_runner, candidate, numbers) {
+                Ok(withdrawn) => remediation = withdrawn,
+                Err(error) => problems.push(AdvanceProblem::new(
+                    format!(
+                        "withdraw the fix for {}. It is still armed",
+                        candidate.issue.canonical()
+                    ),
+                    error,
+                )),
+            }
+        }
+    }
 
-    let (pr_number, head_sha, gate_green) = match &step {
+    let (pr_number, head_sha, mut gate_green) = match &step {
         // `NeedsPr` is listed for exhaustiveness and is unreachable:
         // `open_pull_request` never returns it. Grouped with the genuine
         // terminals rather than given an `unreachable!`, because the cost of
@@ -1304,7 +1432,7 @@ fn advance_issue_with(
                 step,
                 review: None,
                 follow_up_retries: Vec::new(),
-                remediation: None,
+                remediation,
                 merge: None,
                 cleanup: None,
             })
@@ -1328,7 +1456,7 @@ fn advance_issue_with(
     // reviewed tree differ from the pinned head the review is recorded
     // against. Held means another controller owns the issue; this pass
     // leaves it for the next one.
-    let mut _issue_lock = if config.dry_run {
+    let issue_lock = if config.dry_run {
         None
     } else {
         match super::issue_lock::try_lock_issue(&candidate.repo_path, &candidate.issue) {
@@ -1349,7 +1477,64 @@ fn advance_issue_with(
         }
     };
 
-    if let Some(snapshot) = &snapshot {
+    // A person or another pass can have taken the issue out of the queue since
+    // this pass listed it. Reviewing or merging its PR now would undo that.
+    if issue_lock.is_some() && snapshot.is_some() {
+        if let Err(error) = still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number) {
+            // An armed fix of a PR that this one replaced would be paid for
+            // meanwhile, and `regate` refuses while it is there.
+            withdraw_fix_for_replaced_pr(db, gh_runner, candidate, &lookup, pr_number)?;
+            return Err(error);
+        }
+    }
+    // The Lead can have recorded a green commit while this pass was busy with
+    // another issue. Judging the PR by the old one would block it.
+    let refreshed;
+    let candidate = if issue_lock.is_some() {
+        let status = remediate::own_status(db, &candidate.issue)?;
+        let recorded = status.is_some();
+        let green = status.and_then(|status| status.best_commit_sha);
+        // It can also have pushed that commit, after this pass read the PR.
+        let is_head = |sha: &String| sha.eq_ignore_ascii_case(&head_sha);
+        let changed = recorded && green != candidate.green_commit_sha;
+        if changed && !green.as_ref().is_some_and(is_head) {
+            return Err(MemoryError::NotReady(format!(
+                "the Lead finished another commit while this pass waited. The next pass reads PR #{pr_number} again"
+            )));
+        }
+        refreshed = Candidate {
+            green_commit_sha: green,
+            ..candidate.clone()
+        };
+        &refreshed
+    } else {
+        candidate
+    };
+    // Recording the last attempt at a fix ends the fix in force. So wait for
+    // it, or it would end one that this pass arms from a new review. That is
+    // also so if its fix ended, was cleared or cannot be read, or was for a PR
+    // that this one replaced.
+    if issue_lock.is_some() && remediate::attempt_unrecorded(db, &candidate.issue)? {
+        // Or neither the Lead nor `autopilot run` could record the attempt.
+        remediate::drop_unreadable(db, &candidate.issue)?;
+        withdraw_fix_for_replaced_pr(db, gh_runner, candidate, &lookup, pr_number)?;
+        return Err(MemoryError::NotReady(format!(
+            "the last attempt at {} is not recorded yet. The Lead records it when it next runs \
+             the issue. If the Lead does not run it, `ironmem autopilot run` does. If that \
+             cannot recover it, use `ironmem autopilot clear-dispatch`",
+            candidate.issue.canonical()
+        )));
+    }
+    if let (Some(snapshot), PrLookup::Found(pr)) = (&snapshot, &lookup) {
+        // Another controller reviewed a newer version while this one waited.
+        // Reviewing the older one now would retire that paid review.
+        let reviewed = latest_round(db, &candidate.issue, pr.number)?;
+        if reviewed != reviewed_before && reviewed.is_some_and(|(_, key)| key != *snapshot.key()) {
+            return Err(MemoryError::NotReady(format!(
+                "PR #{} changed and was reviewed while this pass waited. The next pass reads it again",
+                pr.number
+            )));
+        }
         step = next_step_for_snapshot(
             db,
             candidate,
@@ -1358,6 +1543,28 @@ fn advance_issue_with(
             config.attempt_cap,
             Some(snapshot.key()),
         )?;
+        if let AdvanceStep::Review {
+            gate_green: now, ..
+        }
+        | AdvanceStep::Merge {
+            gate_green: now, ..
+        } = &step
+        {
+            gate_green = *now;
+        }
+        // Tell the human first. Another review would only start the count of
+        // a PR that keeps changing again.
+        if config.merge
+            && !config.dry_run
+            && matches!(step, AdvanceStep::Review { .. })
+            && super::coordinator::handoff_due(db, &candidate.issue, pr.number)?
+        {
+            step = AdvanceStep::Merge {
+                pr_number,
+                head_sha: head_sha.clone(),
+                gate_green,
+            };
+        }
     }
     // Re-read under the lock: a prior Claude dispatch may have released its
     // controller lock while a tool still holds the checkout/output pipe.
@@ -1370,6 +1577,263 @@ fn advance_issue_with(
         )));
     }
 
+    let mut advanced = Advanced {
+        issue: candidate.issue.clone(),
+        dispatch_class: class,
+        step,
+        review: None,
+        follow_up_retries: Vec::new(),
+        remediation: None,
+        merge: None,
+        cleanup: None,
+    };
+    let result = carry_forward(
+        db,
+        gh_runner,
+        reviewer,
+        candidate,
+        config,
+        unconfigured,
+        problems,
+        PullRequestStep {
+            branch: &branch,
+            lookup: &lookup,
+            snapshot: snapshot.as_ref(),
+            pr_number,
+            head_sha: &head_sha,
+            gate_green,
+            issue_lock,
+        },
+        &mut advanced,
+    );
+    match result {
+        Ok(()) => Ok(advanced),
+        // An error stops the issue, but never hides what the pass already
+        // did: a review it ran or reused, a follow-up it posted, a fix it
+        // armed. Those stay in the report and the burst count.
+        Err(error) if advanced.did_something() => {
+            problems.push(AdvanceProblem::new(
+                format!("advance {}", candidate.issue.canonical()),
+                error,
+            ));
+            Ok(advanced)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Withdraw a fix armed for another PR if `pr_number` is now the open PR of the
+/// branch. The other one is closed, and the Lead would go on to pay for it.
+fn withdraw_fix_for_replaced_pr(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    candidate: &Candidate,
+    lookup: &PrLookup,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    let fix = merge::read_evidence(
+        &candidate.issue,
+        pr_number,
+        remediate::active_remediation(db, &candidate.issue),
+    )?
+    .flatten()
+    .filter(|fix| fix.pr_number != pr_number);
+    // Or the Lead would go on to pay for a fix of the closed PR.
+    if let (Some(fix), PrLookup::Found(_)) = (fix, lookup) {
+        if still_the_open_pr(gh_runner, candidate, pr_number)? {
+            remediate::withdraw_remediation(db, &candidate.issue, fix.pr_number, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`merge::still_ready`], but go on if the PR has merged. That closes its
+/// issue, and only the merge guard records the landing and cleans up.
+fn still_ready_or_merged(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    let Err(error) = merge::still_ready(db, gh, issue) else {
+        return Ok(());
+    };
+    if gh::pr_snapshot(gh, &issue.repo, pr_number)?
+        .state
+        .eq_ignore_ascii_case("merged")
+    {
+        return Ok(());
+    }
+    Err(error)
+}
+
+/// Whether `pr` is still the only open one on this issue's branch. The listing
+/// was read before the issue lock was taken. Another controller can since have
+/// reviewed the PR that replaced it, and armed a fix for that one.
+fn still_the_open_pr(
+    gh: &mut dyn GhRunner,
+    candidate: &Candidate,
+    pr: u64,
+) -> Result<bool, MemoryError> {
+    let branch = worktree::branch_name(&candidate.issue);
+    let lookup = gh::open_pr_for_branch(gh, &candidate.issue.repo, &branch)?;
+    Ok(matches!(lookup, PrLookup::Found(open) if open.number == pr))
+}
+
+/// Clear a fix for a PR other than `open_pr`, the only open one on this
+/// branch. The next pass tries again if this fails or the issue is locked.
+fn withdraw_replaced_fix(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    candidate: &Candidate,
+    open_pr: u64,
+    problems: &mut Vec<AdvanceProblem>,
+) {
+    let issue = &candidate.issue;
+    let mut withdraw = || -> Result<(), MemoryError> {
+        let replaced = |db| -> Result<Option<u64>, MemoryError> {
+            Ok(remediate::active_remediation(db, issue)?
+                .map(|fix| fix.pr_number)
+                .filter(|pr| *pr != open_pr))
+        };
+        if replaced(db)?.is_none() {
+            return Ok(());
+        }
+        let super::issue_lock::IssueLockAttempt::Acquired(_lock) =
+            super::issue_lock::try_lock_issue(&candidate.repo_path, issue)?
+        else {
+            return Ok(());
+        };
+        if let Some(pr) = replaced(db)? {
+            if !still_the_open_pr(gh, candidate, open_pr)? {
+                return Ok(());
+            }
+            remediate::withdraw_remediation(db, issue, pr, None)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = withdraw() {
+        problems.push(AdvanceProblem::new(
+            format!(
+                "withdraw the fix of a replaced PR for {}",
+                issue.canonical()
+            ),
+            super::coordinator::without_record_contents(error),
+        ));
+    }
+}
+
+/// Clear a fix whose PR is no longer open. The Lead may be working on it. If
+/// so, the next pass tries again.
+fn withdraw_fix_for_closed_prs(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    candidate: &Candidate,
+    closed: &[u64],
+) -> Result<Option<ArmOutcome>, MemoryError> {
+    let armed_for_one = |db| -> Result<Option<u64>, MemoryError> {
+        Ok(remediate::active_remediation(db, &candidate.issue)?
+            .map(|fix| fix.pr_number)
+            .filter(|pr| closed.contains(pr)))
+    };
+    // Only the fix itself. An unreadable status is no reason to delete it.
+    let unreadable = |db| {
+        matches!(
+            remediate::get_remediation(db, &candidate.issue),
+            Err(MemoryError::Json(_) | MemoryError::Validation(_))
+        )
+    };
+    if !unreadable(db) && armed_for_one(db)?.is_none() {
+        return Ok(None);
+    }
+    let super::issue_lock::IssueLockAttempt::Acquired(_lock) =
+        super::issue_lock::try_lock_issue(&candidate.repo_path, &candidate.issue)?
+    else {
+        tracing::info!(issue = %candidate.issue.canonical(), "a fix for a closed PR stays armed until the issue is unlocked");
+        return Ok(None);
+    };
+    if unreadable(db) {
+        // This branch has no open PR, so there is nothing it could be for.
+        tracing::warn!(issue = %candidate.issue.canonical(), "deleting the unreadable fix of a closed PR");
+        remediate::clear_remediation(db, &candidate.issue)?;
+        return Ok(None);
+    }
+    let Some(pr) = armed_for_one(db)? else {
+        return Ok(None);
+    };
+    // The listing covers every state, and a PR can be reopened between reads.
+    let live = gh::pr_snapshot(gh, &candidate.issue.repo, pr)?;
+    if live.state.eq_ignore_ascii_case("open") {
+        return Ok(None);
+    }
+    remediate::withdraw_remediation(db, &candidate.issue, pr, None)
+}
+
+/// The open PR [`carry_forward`] acts on, as read just before the issue lock
+/// was taken. The merge guard reads it again.
+struct PullRequestStep<'a> {
+    branch: &'a str,
+    lookup: &'a PrLookup,
+    snapshot: Option<&'a super::snapshot::Snapshot>,
+    pr_number: u64,
+    head_sha: &'a str,
+    gate_green: bool,
+    issue_lock: Option<super::issue_lock::IssueLock>,
+}
+
+/// Review, arm a fix or merge, then clean up. Each result is written to
+/// `advanced` as soon as it exists, so the caller can still report it when a
+/// later stage fails.
+#[allow(clippy::too_many_arguments)]
+fn carry_forward(
+    db: &Database,
+    gh_runner: &mut dyn GhRunner,
+    reviewer: &mut dyn ReviewRunner,
+    candidate: &Candidate,
+    config: &AdvanceConfig,
+    unconfigured: UnconfiguredMerge,
+    problems: &mut Vec<AdvanceProblem>,
+    pr: PullRequestStep<'_>,
+    advanced: &mut Advanced,
+) -> Result<(), MemoryError> {
+    let PullRequestStep {
+        branch,
+        lookup,
+        snapshot,
+        pr_number,
+        head_sha,
+        gate_green,
+        mut issue_lock,
+    } = pr;
+    // This branch now has another open PR, so the one that fix was for is
+    // closed. `Found` means there is exactly one.
+    if !config.dry_run && matches!(lookup, PrLookup::Found(_)) {
+        match remediate::get_remediation(db, &candidate.issue) {
+            Ok(Some(fix)) if fix.pr_number != pr_number => {
+                if !still_the_open_pr(gh_runner, candidate, pr_number)? {
+                    return Err(MemoryError::Validation(format!(
+                        "PR #{pr_number} is no longer the open PR on this branch"
+                    )));
+                }
+                end_fix(db, advanced, fix.pr_number, None, problems);
+            }
+            Ok(_) => {}
+            // It cannot be dispatched, and left there it would stop this
+            // issue's merge and the Lead's planning. A review that still asks
+            // for the fix arms a new one.
+            Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+                remediate::clear_remediation(db, &candidate.issue)?;
+                problems.push(AdvanceProblem::new(
+                    format!(
+                        "read the fix for {}. The record is deleted",
+                        candidate.issue.canonical()
+                    ),
+                    super::coordinator::without_record_contents(error),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     // #408: post the follow-ups this PR is still owed at its current head —
     // a post that failed, one a process that died after recording its review
     // never made, and one recorded by the standalone `review` command, which
@@ -1377,28 +1841,24 @@ fn advance_issue_with(
     // follow-up is posted once, inline, below and not here as well. Under the
     // issue lock, so two controllers cannot both find one owed and post it
     // twice. `--dry-run` posts nothing.
-    let follow_up_retries = if config.dry_run {
-        Vec::new()
-    } else {
-        retry_owed_follow_ups(db, gh_runner, candidate, &branch, pr_number, &head_sha)?
-    };
+    if !config.dry_run {
+        retry_owed_follow_ups(
+            db,
+            gh_runner,
+            candidate,
+            branch,
+            pr_number,
+            head_sha,
+            &mut advanced.follow_up_retries,
+        )?;
+    }
 
-    let mut review = None;
-    if let AdvanceStep::Review { base_branch, .. } = &step {
+    if let AdvanceStep::Review { base_branch, .. } = &advanced.step {
         if config.dry_run {
             // A rehearsal does not spend money. Reviewing is the one paid
             // step here, and `--dry-run` means "change nothing" — a ledger
             // entry and a review drawer are changes.
-            return Ok(Advanced {
-                issue: candidate.issue.clone(),
-                dispatch_class: class,
-                step,
-                review: None,
-                follow_up_retries,
-                remediation: None,
-                merge: None,
-                cleanup: None,
-            });
+            return Ok(());
         }
         let gate_commands = super::run::approved_gate_commands(db, &candidate.issue.repo)?;
         let repo_dir = worktree::worktree_path(&config.worktree_root, &candidate.issue);
@@ -1406,14 +1866,14 @@ fn advance_issue_with(
             issue: &candidate.issue,
             pr_number,
             base_branch,
-            head_branch: &branch,
+            head_branch: branch,
             // Pinned to the SHA the listing reported rather than
             // re-resolved from the checkout. The checkout can be behind
             // the remote, and a review recorded against a stale SHA is
             // one rung 6 will refuse to merge — silently, and while
             // looking healthy.
-            head_sha: Some(head_sha.clone()),
-            dispatch_class: &class,
+            head_sha: Some(head_sha.to_owned()),
+            dispatch_class: &advanced.dispatch_class,
             gate_commands: &gate_commands,
             gate_green,
             repo_dir: &repo_dir,
@@ -1422,7 +1882,17 @@ fn advance_issue_with(
         };
         let mut done = match (reviewer.settings(), &snapshot) {
             (Some(settings), Some(snapshot)) => {
-                super::coordinator::run(db, snapshot, settings, &request)?
+                let review = super::coordinator::run(db, gh_runner, snapshot, settings, &request)?;
+                match &review.retry {
+                    // The merge guard below records how the PR ended.
+                    Some(retry) if retry.reason == review::RetryReason::PrNotOpen => {}
+                    Some(retry) => problems.push(AdvanceProblem::new(
+                        format!("advance {}", candidate.issue.canonical()),
+                        MemoryError::NotReady(retry.detail.clone()),
+                    )),
+                    None => {}
+                }
+                review
             }
             _ => review::review_pr(db, reviewer, &request)?,
         };
@@ -1443,67 +1913,120 @@ fn advance_issue_with(
                 .assessment
                 .as_ref()
                 .is_some_and(|a| !a.reviews.is_empty());
-        if (done.dispatched() && done.outcome.judged()) || projected_votes {
-            done.follow_up_comment = post_follow_up(
+        // A review can take long enough for a person to take the issue back.
+        // Then post nothing, arm no fix and write no hold. A PR that merged is
+        // still recorded.
+        let queued = if !config.dry_run
+            && snapshot.is_some()
+            && (done.dispatched() || done.checked)
+            && done
+                .retry
+                .as_ref()
+                .is_none_or(|retry| retry.reason == review::RetryReason::PrNotOpen)
+        {
+            still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number)
+        } else {
+            Ok(())
+        };
+        let mut receipt = Ok(());
+        if queued.is_err() {
+            // The next pass that finds this PR posts the follow-up.
+        } else if (done.dispatched() && done.outcome.judged()) || projected_votes {
+            (done.follow_up_comment, receipt) = post_follow_up(
                 db,
                 gh_runner,
                 &candidate.issue.repo,
                 pr_number,
-                &head_sha,
+                head_sha,
                 done.record_drawer_id.as_deref(),
                 done.outcome.follow_up.as_deref(),
                 done.follow_up_truncated,
-            )?;
+            );
         }
-        review = Some(done);
+        // Keep the review even if recording its follow-up failed.
+        advanced.review = Some(done);
+        queued?;
+        receipt?;
     }
 
     // Only a settled assessment can reach the merge guards. A hold
     // needs a real disposition even when it has no legacy projection.
     let mut current_evidence = None;
     let mut remediation_assessment = None;
+    let mut obsolete_fix = false;
     // An incomplete assessment cannot fall through to an older verdict.
     // For broken references, let the final merge guard record the hold.
     if let (Some(snapshot), Some(settings)) = (&snapshot, reviewer.settings()) {
-        let current = merge::read_evidence(super::assessment::latest(
-            db,
-            &candidate.issue.repo,
-            candidate.issue.number,
+        let current = merge::read_evidence(
+            &candidate.issue,
             pr_number,
-        ))?;
+            super::assessment::latest(db, &candidate.issue.repo, candidate.issue.number, pr_number),
+        )?;
         current_evidence = Some(match current {
             None => super::evidence::Decision::Hold,
-            Some(Some(a))
-                if a.key == *snapshot.key()
-                    && matches!(
-                        a.state,
-                        super::assessment::State::Complete | super::assessment::State::Held
-                    ) =>
-            {
-                let decision = merge::read_evidence(super::evidence::decide_stored(
-                    db,
-                    &a.key,
-                    settings.selected(),
-                ))?
-                .unwrap_or(super::evidence::Decision::Hold);
+            Some(Some(a)) if a.key == *snapshot.key() && a.is_settled() => {
+                let read = merge::read_evidence(
+                    &candidate.issue,
+                    pr_number,
+                    super::evidence::decide_stored(db, &a.key, settings.selected()),
+                )?;
+                let decision = read.unwrap_or(super::evidence::Decision::Hold);
+                // An earlier review of this commit asked for a fix and nobody
+                // in this one does. A hold with an objection, or without any
+                // votes, does not answer the first review. Neither do votes
+                // from only some of the reviewers, or any votes once a check
+                // has reproduced the defect.
+                obsolete_fix = !config.dry_run
+                    && read.is_some()
+                    && decision != super::evidence::Decision::Remediate
+                    && a.hosted.is_none()
+                    && a.is_judged()
+                    && !super::coordinator::unconfirmed(&a)
+                    && super::assessment::review_results(db, &a.key, a.round)?
+                        .iter()
+                        .all(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+                    && !super::evidence::reproduced_at_head(db, &a.key, a.round)?;
                 if decision == super::evidence::Decision::Remediate {
                     remediation_assessment = Some((a, settings.selected()));
                 }
                 decision
             }
-            _ => {
-                return Ok(Advanced {
-                    issue: candidate.issue.clone(),
-                    dispatch_class: class,
-                    step,
-                    review,
-                    follow_up_retries,
-                    remediation: None,
-                    merge: None,
-                    cleanup: None,
-                })
+            // Sent straight to the merge guard because an earlier round is
+            // gone. It holds for a human.
+            _ if advanced.review.is_none()
+                && matches!(advanced.step, AdvanceStep::Merge { .. }) =>
+            {
+                super::evidence::Decision::Hold
             }
+            // The PR closed or merged. The merge guard records that, whatever
+            // state the review was left in.
+            _ if advanced.review.as_ref().is_some_and(|r| {
+                r.retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.reason == review::RetryReason::PrNotOpen)
+            }) =>
+            {
+                super::evidence::Decision::Hold
+            }
+            _ => return Ok(()),
         });
+    }
+    // The review says it has to run again, so nothing may act on it now, even
+    // if its round was settled before the step that failed.
+    if advanced.review.as_ref().is_some_and(|r| {
+        r.retry
+            .as_ref()
+            .is_some_and(|retry| retry.reason != review::RetryReason::PrNotOpen)
+    }) {
+        return Ok(());
+    }
+    if obsolete_fix {
+        // One armed for an earlier head too, if this review passed what a push
+        // made of it. The Lead can still be working on it while the head is
+        // not green.
+        let earlier = gate_green || !remediate::attempted(db, &candidate.issue)?;
+        let head = (!earlier).then_some(head_sha);
+        end_fix(db, advanced, pr_number, head, problems);
     }
     // A review the day's ceilings *refused* is not a verdict, and the merge
     // must not be reached over it. `review_pr` records nothing when it
@@ -1515,17 +2038,12 @@ fn advance_issue_with(
     // over would need a human to unpick every green issue by hand. The
     // refusal's own contract is "retry when the day rolls over", so the issue
     // is left exactly where it was.
-    if review.as_ref().is_some_and(|r| r.refusal.is_some()) {
-        return Ok(Advanced {
-            issue: candidate.issue.clone(),
-            dispatch_class: class,
-            step,
-            review,
-            follow_up_retries,
-            remediation: None,
-            merge: None,
-            cleanup: None,
-        });
+    if advanced
+        .review
+        .as_ref()
+        .is_some_and(|r| r.refusal.is_some())
+    {
+        return Ok(());
     }
 
     // A review that just ran and did not judge must not fall straight
@@ -1535,28 +2053,20 @@ fn advance_issue_with(
     // stops here and leaves the issue ready; at the cap, `next_step`
     // re-derives the Merge step and the hold proceeds as designed.
     if snapshot.is_none()
-        && review
+        && advanced
+            .review
             .as_ref()
             .is_some_and(|r| !(r.outcome.process_success && r.outcome.verdict.is_some()))
     {
         let step_now = next_step(
             db,
             candidate,
-            &lookup,
+            lookup,
             &config.worktree_root,
             config.attempt_cap,
         )?;
         if matches!(step_now, AdvanceStep::Review { .. }) {
-            return Ok(Advanced {
-                issue: candidate.issue.clone(),
-                dispatch_class: class,
-                step,
-                review,
-                follow_up_retries,
-                remediation: None,
-                merge: None,
-                cleanup: None,
-            });
+            return Ok(());
         }
     }
 
@@ -1573,7 +2083,6 @@ fn advance_issue_with(
     // rung 10 makes before re-reviewing: a verdict authorizes — or objects to
     // — the commit it read, and a `needs_changes` about some earlier commit is
     // not a reason to re-open the one in front of us.
-    let mut remediation = None;
     if config.remediate
         && !config.dry_run
         && current_evidence.is_none_or(|d| d == super::evidence::Decision::Remediate)
@@ -1582,7 +2091,7 @@ fn advance_issue_with(
             r.verdict == Some(ReviewVerdict::NeedsChanges)
                 && r.head_sha
                     .as_deref()
-                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&head_sha))
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(head_sha))
         });
         // A reviewer can take minutes. Before persisting a re-dispatch,
         // re-read both the PR state and the entire snapshot under this lock.
@@ -1594,15 +2103,26 @@ fn advance_issue_with(
                     && pr.head_ref_oid == expected.key().head
                     && pr.base_ref_name == expected.key().base_branch
                     && pr.head_ref_name == branch
-                    && super::coordinator::resolve(
+                    && match super::coordinator::resolve(
                         gh_runner,
                         &candidate.repo_path,
                         &candidate.issue,
                         pr_number,
                         settings,
-                    )?
-                    .key()
-                        == expected.key()
+                    ) {
+                        // The PR can close between the two reads.
+                        Ok(live) => live.is_open() && live.key() == expected.key(),
+                        // A merge can leave nothing to resolve. Otherwise stop
+                        // here: going on without the fix would hold the PR for
+                        // a human over a failed read.
+                        Err(error) => {
+                            let now = gh::pr_snapshot(gh_runner, &candidate.issue.repo, pr_number)?;
+                            if now.state.eq_ignore_ascii_case("open") {
+                                return Err(error);
+                            }
+                            false
+                        }
+                    }
             }
             #[cfg(test)]
             (_, None, None) if matches!(unconfigured, UnconfiguredMerge::GuardChain) => true,
@@ -1615,16 +2135,24 @@ fn advance_issue_with(
                 ),
                 (_, reason) => reason,
             };
-            remediation = Some(remediate::arm_remediation(
+            let armed = remediate::arm_remediation(
                 db,
                 &ArmRequest {
                     issue: &candidate.issue,
                     pr_number,
-                    head_sha: &head_sha,
+                    head_sha,
                     findings: findings.as_deref(),
                     attempt_cap: config.attempt_cap,
                     max_review_rounds: config.max_review_rounds,
                 },
+            )?;
+            // In the report before the next write, which can fail.
+            advanced.remediation = Some(armed.clone());
+            advanced.remediation = Some(remediate::refresh_findings(
+                db,
+                &candidate.issue,
+                armed,
+                findings.as_deref(),
             )?);
         }
     }
@@ -1659,8 +2187,53 @@ fn advance_issue_with(
     // function the Lead reads keeps the rehearsal tied to a re-dispatch that
     // will actually happen, and lets the exhausted case reach rung 6's real
     // hold.
-    let remediation_in_force = remediation.as_ref().is_some_and(ArmOutcome::in_force)
-        && remediate::active_remediation(db, &candidate.issue)?.is_some();
+    let remediation_in_force = advanced
+        .remediation
+        .as_ref()
+        .is_some_and(ArmOutcome::in_force)
+        && remediate::active_remediation(db, &candidate.issue)?.is_some_and(|fix| !fix.ended);
+    // A later review can hold without asking for the fix again, while the
+    // defect its check reproduced still stands. Blocking the issue then would
+    // stop the Lead from ever running that fix.
+    let fix_still_due = match snapshot {
+        Some(snapshot) if config.remediate && advanced.remediation.is_none() => {
+            let issue = &candidate.issue;
+            let latest = super::assessment::latest(db, &issue.repo, issue.number, pr_number);
+            match merge::read_evidence(issue, pr_number, latest)?.flatten() {
+                // Someone has to look at a PR that keeps changing, or the next
+                // pass pays for another review and starts counting again.
+                Some(a) if !super::coordinator::kept_changing(&a) => {
+                    let due = remediate::dispatchable(
+                        db,
+                        issue,
+                        pr_number,
+                        Some(head_sha),
+                        config.attempt_cap,
+                    )?;
+                    // The Lead can also be partway through a fix for an
+                    // earlier commit, with a head that is not green yet.
+                    let unfinished = !due
+                        && !gate_green
+                        && remediate::attempted(db, issue)?
+                        && remediate::dispatchable(db, issue, pr_number, None, config.attempt_cap)?
+                        && remediate::get_remediation(db, issue)?
+                            .is_some_and(|fix| !fix.is_for(pr_number, Some(head_sha)));
+                    unfinished
+                        || due
+                            && merge::read_evidence(
+                                issue,
+                                pr_number,
+                                super::evidence::reproduction_at_head(db, snapshot.key(), a.round),
+                            )?
+                            .flatten()
+                            .unwrap_or(false)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    let remediation_in_force = remediation_in_force || fix_still_due;
     // #404: at the review-round limit nothing was armed, so nothing will
     // re-dispatch, and the hold is the only thing that tells a human. It
     // therefore runs for real even without `--merge` — a hold is not a
@@ -1672,7 +2245,7 @@ fn advance_issue_with(
     // `execute_merge` rehearses every outcome but that hold: a PR found
     // merged or closed in the meantime is not the hold, and gets no comment,
     // no label and no clean-up.
-    let round_limit = match &remediation {
+    let round_limit = match &advanced.remediation {
         Some(ArmOutcome::RoundLimitReached { rounds, limit }) => Some(merge::RoundLimit {
             rounds: *rounds,
             limit: *limit,
@@ -1686,7 +2259,7 @@ fn advance_issue_with(
     // worktree and so must stay behind `--merge`. `request_dry_run` is what
     // `execute_merge` is told, and differs only by letting a round-limited
     // request reach the real hold.
-    let merges_rehearsed = config.dry_run || !config.merge || remediation_in_force;
+    let mut merges_rehearsed = config.dry_run || !config.merge || remediation_in_force;
     let request_dry_run =
         config.dry_run || remediation_in_force || (!config.merge && round_limit.is_none());
     let request = MergeRequest {
@@ -1698,15 +2271,25 @@ fn advance_issue_with(
         dry_run: request_dry_run,
         round_limit,
     };
-    let execution = match reviewer.settings() {
-        Some(settings) => merge::execute_live(
+    let mut execution = match reviewer.settings() {
+        Some(settings) => match merge::execute_live(
             db,
             gh_runner,
             &request,
             &candidate.repo_path,
             settings,
             snapshot.as_ref().map(|s| s.key()),
-        )?,
+        ) {
+            Ok(execution) => execution,
+            Err(error) => {
+                // The guard could not confirm the snapshot this fix was
+                // armed for, so do not leave it for the Lead to pay for.
+                // The review is stored: if it still applies, the next pass
+                // arms the same fix again. The caller reports `error`.
+                withdraw_new_fix(db, advanced, problems);
+                return Err(error);
+            }
+        },
         None => match unconfigured {
             UnconfiguredMerge::Hold => merge::execute_merge(db, gh_runner, &request)?,
             #[cfg(test)]
@@ -1714,26 +2297,121 @@ fn advance_issue_with(
         },
     };
 
+    // The PR can also close, merge or change between arming and the guard.
+    let not_open = execution.outcome.landed()
+        || matches!(
+            execution.outcome.hold(),
+            Some(merge::MergeHold::PrNotOpen { .. })
+        );
+    if not_open
+        || matches!(
+            execution.outcome.hold(),
+            Some(
+                merge::MergeHold::ReviewIsStale { .. }
+                    | merge::MergeHold::BaseBranchMismatch { .. }
+                    | merge::MergeHold::MissingEvidence
+            )
+        )
+    {
+        // Keep the guard's answer in the report even if a later write fails.
+        advanced.merge = Some(execution.clone());
+        if not_open && !config.dry_run {
+            // Nobody should fix a PR that is no longer open, whichever pass
+            // armed the fix.
+            end_fix(db, advanced, pr_number, None, problems);
+        } else {
+            withdraw_new_fix(db, advanced, problems);
+        }
+        // Only the fix made this a rehearsal, so finish the landing now.
+        if let (true, true, Some(settings)) = (
+            remediation_in_force && execution.outcome.landed(),
+            config.merge && !config.dry_run,
+            reviewer.settings(),
+        ) {
+            merges_rehearsed = false;
+            execution = merge::execute_live(
+                db,
+                gh_runner,
+                &MergeRequest {
+                    dry_run: false,
+                    ..request
+                },
+                &candidate.repo_path,
+                settings,
+                snapshot.as_ref().map(|s| s.key()),
+            )?;
+        }
+    }
+
     // Released before cleanup, which takes the same lock itself.
-    drop(_issue_lock.take());
+    drop(issue_lock.take());
 
     // Only for a PR that has actually landed, and never during a rehearsal.
-    let cleanup = if execution.outcome.landed() && !merges_rehearsed {
+    // If a person landed another commit, the worktree may hold work that
+    // never reached it, so it stays. That is also so for a commit whose gate
+    // was never green here: the worktree is then at another one.
+    let landed_this_head = match &execution.outcome {
+        merge::MergeOutcome::Merged { head_sha: sha, .. }
+        | merge::MergeOutcome::AlreadyMerged { head_sha: sha } => {
+            sha.eq_ignore_ascii_case(head_sha)
+        }
+        _ => false,
+    };
+    // Nor if the worktree is another open PR's by now.
+    let landed_alone =
+        landed_this_head && gate_green && !merges_rehearsed && !execution.branch_in_use;
+    let cleanup = if landed_alone {
         Some(clean_up(db, candidate, config))
     } else {
         None
     };
 
-    Ok(Advanced {
-        issue: candidate.issue.clone(),
-        dispatch_class: class,
-        step,
-        review,
-        follow_up_retries,
-        remediation,
-        merge: Some(execution),
-        cleanup,
-    })
+    advanced.merge = Some(execution);
+    advanced.cleanup = cleanup;
+    Ok(())
+}
+
+/// Clear a fix this pass armed, or gave new findings that the guard could not
+/// confirm. One an earlier pass armed and this one left as it was stays: the
+/// Lead may already be working on it.
+fn withdraw_new_fix(db: &Database, advanced: &mut Advanced, problems: &mut Vec<AdvanceProblem>) {
+    if let Some(
+        ArmOutcome::Armed {
+            pr_number,
+            head_sha,
+            ..
+        }
+        | ArmOutcome::Refreshed {
+            pr_number,
+            head_sha,
+            ..
+        },
+    ) = advanced.remediation.clone()
+    {
+        end_fix(db, advanced, pr_number, Some(&head_sha), problems);
+    }
+}
+
+/// End a fix and say so in the report. A failure is reported and does not
+/// stop the pass: a landing must still be recorded and cleaned up.
+fn end_fix(
+    db: &Database,
+    advanced: &mut Advanced,
+    pr_number: u64,
+    head_sha: Option<&str>,
+    problems: &mut Vec<AdvanceProblem>,
+) {
+    match remediate::withdraw_remediation(db, &advanced.issue, pr_number, head_sha) {
+        Ok(Some(withdrawn)) => advanced.remediation = Some(withdrawn),
+        Ok(None) => {}
+        Err(error) => problems.push(AdvanceProblem::new(
+            format!(
+                "withdraw the fix for {}. It is still armed",
+                advanced.issue.canonical()
+            ),
+            error,
+        )),
+    }
 }
 
 /// Post the follow-ups PR `pr_number` is still owed at `head_sha` (#408).
@@ -1760,10 +2438,11 @@ fn retry_owed_follow_ups(
     branch: &str,
     pr_number: u64,
     head_sha: &str,
-) -> Result<Vec<review::FollowUpRetry>, MemoryError> {
+    retries: &mut Vec<review::FollowUpRetry>,
+) -> Result<(), MemoryError> {
     let owed = review::unposted_follow_ups(db, &candidate.issue, pr_number, head_sha)?;
     if owed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     match gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, branch) {
         Ok(PrLookup::Found(pr))
@@ -1774,7 +2453,7 @@ fn retry_owed_follow_ups(
                 pr = pr_number,
                 "the PR is no longer at the head its owed follow-ups are about; posting none"
             );
-            return Ok(Vec::new());
+            return Ok(());
         }
         Err(e) => {
             let error =
@@ -1784,20 +2463,17 @@ fn retry_owed_follow_ups(
                 error = %error,
                 "autopilot could not re-read the PR before posting owed follow-ups"
             );
-            return Ok(owed
-                .into_iter()
-                .map(|owed| review::FollowUpRetry {
-                    review_drawer_id: owed.review_drawer_id,
-                    comment: review::FollowUpComment::Failed {
-                        error: error.clone(),
-                    },
-                })
-                .collect());
+            retries.extend(owed.into_iter().map(|owed| review::FollowUpRetry {
+                review_drawer_id: owed.review_drawer_id,
+                comment: review::FollowUpComment::Failed {
+                    error: error.clone(),
+                },
+            }));
+            return Ok(());
         }
     }
-    let mut retries = Vec::new();
     for owed in owed {
-        if let Some(comment) = post_follow_up(
+        let (comment, receipt) = post_follow_up(
             db,
             gh_runner,
             &candidate.issue.repo,
@@ -1806,14 +2482,16 @@ fn retry_owed_follow_ups(
             Some(&owed.review_drawer_id),
             Some(&owed.text),
             owed.truncated,
-        )? {
+        );
+        if let Some(comment) = comment {
             retries.push(review::FollowUpRetry {
                 review_drawer_id: owed.review_drawer_id,
                 comment,
             });
         }
+        receipt?;
     }
-    Ok(retries)
+    Ok(())
 }
 
 /// Post one judged review's follow-up as a PR comment, and record that it
@@ -1823,7 +2501,8 @@ fn retry_owed_follow_ups(
 /// the follow-up unrecorded, and the next pass posts it again: a duplicate
 /// comment, in exactly that window, is the price of never losing one. The
 /// other order would lose the follow-up whenever the post failed after the
-/// record was written. A record that fails to write is an error, so the pass
+/// record was written. A record that fails to write is an error, returned
+/// beside the comment because the comment is already on the PR. The pass
 /// reports the issue as a problem: the next pass will post that comment
 /// again, and a warning alone would let it repeat unseen.
 ///
@@ -1840,18 +2519,18 @@ fn post_follow_up(
     review_drawer_id: Option<&str>,
     follow_up: Option<&str>,
     already_cut: bool,
-) -> Result<Option<review::FollowUpComment>, MemoryError> {
+) -> (Option<review::FollowUpComment>, Result<(), MemoryError>) {
     let Some(body) =
         review::render_follow_up_comment(pr_number, Some(head_sha), follow_up, already_cut)
     else {
-        return Ok(None);
+        return (None, Ok(()));
     };
     match gh::comment_on_pr(gh_runner, repo, pr_number, &body) {
         Ok(()) => {
-            if let Some(id) = review_drawer_id {
-                review::record_follow_up_posted(db, id)?;
-            }
-            Ok(Some(review::FollowUpComment::Posted))
+            let receipt = review_drawer_id.map_or(Ok(()), |id| {
+                review::record_follow_up_posted(db, id).map(|_| ())
+            });
+            (Some(review::FollowUpComment::Posted), receipt)
         }
         Err(e) => {
             // `gh`'s stderr can quote the body it refused.
@@ -1859,7 +2538,7 @@ fn post_follow_up(
                 super::scrub::scrub_and_bound(&e.to_string(), lineage::MAX_LINEAGE_FIELD_CHARS)
                     .text;
             tracing::warn!(error = %error, "autopilot could not post a review follow-up");
-            Ok(Some(review::FollowUpComment::Failed { error }))
+            (Some(review::FollowUpComment::Failed { error }), Ok(()))
         }
     }
 }
@@ -1957,6 +2636,9 @@ fn open_pull_request(
     if config.dry_run {
         return Ok(AdvanceStep::WouldOpenPr { base_branch: base });
     }
+    // A person can have taken the issue back since this pass listed it. A
+    // replaced gate does not matter yet: `regate` needs the PR.
+    merge::still_queued(db, gh_runner, &candidate.issue)?;
 
     match gh::create_pr(
         gh_runner,
@@ -2103,19 +2785,65 @@ fn clean_up(db: &Database, candidate: &Candidate, config: &AdvanceConfig) -> Cle
     };
     let mut error = None;
 
+    // A run that stopped before recording its attempt left its state to recover
+    // it from, as `clear-dispatch` and the Lead's release step also hold. If
+    // that cannot be read, there may be one.
+    let claim = dispatch_state::get_claim(db, &candidate.issue)
+        .and_then(|claim| Ok((claim, remediate::dispatch_unfinished(db, &candidate.issue)?)));
+    let path = worktree::worktree_path(&config.worktree_root, &candidate.issue)
+        .to_string_lossy()
+        .into_owned();
+    let (claim, kept) = match claim {
+        Ok((Some(claim), _)) if !remediate::same_issue(&claim.state.issue, &candidate.issue) => {
+            let kept = format!(
+                "cleanup skipped: {} shares this issue's worktree path and has a dispatch \
+                 there, so {path} is left in place",
+                remediate::owner_name(&claim.state.issue),
+            );
+            (None, Some(kept))
+        }
+        Ok((Some(claim), true)) => {
+            let kept = format!(
+                "cleanup skipped: a {} invocation is waiting to be recorded. Its dispatch state holds \
+                 a slot until then. Once it has ended, record it with `ironmem autopilot run {} \
+                 {} --implementer {} --model <model> --title <issue title>` and the same \
+                 database and path options, then run `git worktree remove {path}`",
+                claim.state.implementer.label(),
+                candidate.issue.repo,
+                candidate.issue.number,
+                claim.state.implementer.cli_name(),
+            );
+            (None, Some(kept))
+        }
+        Ok((claim, _)) => (claim, None),
+        Err(e) => {
+            let e = super::coordinator::without_record_contents(e);
+            let kept = format!(
+                "cleanup skipped: could not tell whether an invocation still has to be \
+                 recorded: {e}. The worktree {path} is left in place"
+            );
+            (None, Some(kept))
+        }
+    };
+    if let Some(kept) = kept {
+        return Cleanup {
+            dispatch_state_cleared: false,
+            worktree: WorktreeRemoval::Skipped { path },
+            error: Some(kept),
+        };
+    }
+
     // Only the exact drawer read, owner token included: one a run wrote
     // since is that run's.
-    let dispatch_state_cleared =
-        match dispatch_state::get_claim(db, &candidate.issue).and_then(|claim| match claim {
-            Some(claim) => dispatch_state::clear_claim_if_unchanged(db, &claim),
-            None => Ok(false),
-        }) {
-            Ok(cleared) => cleared,
-            Err(e) => {
-                error = Some(format!("could not clear the dispatch state: {e}"));
-                false
-            }
-        };
+    let dispatch_state_cleared = match claim.map_or(Ok(false), |claim| {
+        dispatch_state::clear_claim_if_unchanged(db, &claim)
+    }) {
+        Ok(cleared) => cleared,
+        Err(e) => {
+            error = Some(format!("could not clear the dispatch state: {e}"));
+            false
+        }
+    };
 
     let worktree = match worktree::remove_worktree(
         &candidate.repo_path,
@@ -2166,6 +2894,7 @@ mod tests {
             candidate,
             config,
             UnconfiguredMerge::GuardChain,
+            &mut vec![],
         )
     }
     use super::*;
@@ -2255,7 +2984,7 @@ mod tests {
     #[test]
     fn repeated_deep_hold_does_not_use_an_advance_slot() {
         let issue = IssueRef::new(REPO, 7);
-        let advanced = Advanced {
+        let mut advanced = Advanced {
             issue: issue.clone(),
             dispatch_class: "documentation".into(),
             step: AdvanceStep::Merge {
@@ -2275,6 +3004,7 @@ mod tests {
                 snapshot: None,
                 label_plan: None,
                 label_error: None,
+                branch_in_use: false,
                 commented: false,
                 record_appended: false,
                 rehearsed: true,
@@ -2282,6 +3012,63 @@ mod tests {
             }),
         };
         assert!(!took_a_step(&advanced));
+        // Nor does waiting for a fix that is not finished, but arming one does.
+        advanced.merge.as_mut().unwrap().outcome =
+            merge::MergeOutcome::Held(merge::MergeHold::Review(review::HoldReason::NeedsChanges));
+        assert!(!took_a_step(&advanced));
+        advanced.remediation = Some(ArmOutcome::Armed {
+            pr_number: 42,
+            head_sha: "head".into(),
+            has_findings: true,
+        });
+        assert!(took_a_step(&advanced));
+    }
+
+    #[test]
+    fn only_a_retry_that_ran_something_uses_an_advance_slot() {
+        let issue = IssueRef::new(REPO, 7);
+        for (dispatched, checked) in [(false, false), (false, true), (true, false)] {
+            let outcome = review::ReviewOutcome::did_not_run();
+            let mut advanced = Advanced {
+                issue: issue.clone(),
+                dispatch_class: "documentation".into(),
+                step: AdvanceStep::Review {
+                    pr_number: 42,
+                    head_sha: "head".into(),
+                    base_branch: "main".into(),
+                    gate_green: true,
+                },
+                review: Some(PrReview {
+                    dispatched: Some(dispatched),
+                    checked,
+                    evidence: None,
+                    assessment: None,
+                    issue: issue.clone(),
+                    pr_number: 42,
+                    decision: review::decide_merge(true, "documentation", outcome.judgment()),
+                    outcome,
+                    record_drawer_id: None,
+                    refusal: None,
+                    retry: Some(review::Retry::new(
+                        review::RetryReason::SnapshotUnread,
+                        "read failed",
+                    )),
+                    follow_up_comment: None,
+                    follow_up_truncated: false,
+                    round: None,
+                }),
+                follow_up_retries: vec![],
+                remediation: None,
+                cleanup: None,
+                merge: None,
+            };
+            assert_eq!(took_a_step(&advanced), dispatched || checked);
+            // The same for one that the day's budget refused.
+            let review = advanced.review.as_mut().unwrap();
+            review.retry = None;
+            review.refusal = Some(review::ReviewRefusal::ReservationExpired);
+            assert_eq!(took_a_step(&advanced), dispatched || checked);
+        }
     }
 
     /// Record the lineage success that makes an issue a candidate.
@@ -2710,6 +3497,9 @@ mod tests {
 
     // ── the pull request nothing used to open ───────────────────────────
 
+    /// `gh issue view --json labels,state`, read just before a PR is opened.
+    const STILL_READY: &str = r#"{"state":"OPEN","labels":[{"name":"agent:ready"}]}"#;
+
     /// `gh repo view --json defaultBranchRef`.
     fn default_branch_json(name: &str) -> String {
         format!(r#"{{"defaultBranchRef":{{"name":"{name}"}}}}"#)
@@ -2745,6 +3535,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341\n"),
             ],
         );
@@ -2801,6 +3592,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341"),
             ],
         );
@@ -2834,6 +3626,7 @@ mod tests {
             ok("[]"),
             ok("[]"),
             ok(&default_branch_json("main")),
+            ok(STILL_READY),
             ok("https://github.com/ironrace/ironmem/pull/341"),
         ]);
         let report = advance_pass(&db, &mut gh, &mut ForbiddenReviewer, &config).unwrap();
@@ -2899,6 +3692,7 @@ mod tests {
             &db,
             vec![
                 ok("[]"),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341\n"),
             ],
         );
@@ -3131,6 +3925,58 @@ mod tests {
             .unwrap()
             .is_some());
         drop(held);
+
+        // Nor while an attempt is still to be recorded from it.
+        let run = tempfile::tempdir().unwrap();
+        let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(run.path());
+        let artifacts = serde_json::to_string(&artifacts)
+            .unwrap()
+            .replace("owner-repo-42", &issue().slug());
+        let unrecorded = crate::autopilot::DispatchState {
+            implementer: crate::autopilot::implementer::Implementer::Codex,
+            invocation_artifacts: Some(serde_json::from_str(&artifacts).unwrap()),
+            attempt_n: 9,
+            ..state.clone()
+        };
+        dispatch_state::upsert_dispatch_state(&db, &unrecorded).unwrap();
+        let cleanup = clean_up(&db, &candidate, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let error = cleanup.error.unwrap();
+        assert!(error.contains("waiting to be recorded"), "{error}");
+
+        // Nor while another repository, which shares the key and the worktree
+        // path, has a dispatch there. Its count of attempts is not this one's.
+        let shared = |repo: &str| Candidate {
+            issue: IssueRef::new(repo, 7),
+            ..candidate.clone()
+        };
+        let (ours, theirs) = (shared("a-b/c"), shared("a/b-c"));
+        assert_eq!(ours.issue.slug(), theirs.issue.slug());
+        let other = crate::autopilot::DispatchState {
+            issue: theirs.issue.clone(),
+            ..state.clone()
+        };
+        dispatch_state::upsert_dispatch_state(&db, &other).unwrap();
+        let cleanup = clean_up(&db, &ours, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let kept = dispatch_state::get_dispatch_state(&db, &theirs.issue).unwrap();
+        assert_eq!(kept.map(|state| state.issue), Some(theirs.issue));
+
+        // Nor if nobody can tell, and its contents are not printed.
+        crate::autopilot::write_current(
+            &db,
+            &dispatch_state::dispatch_state_key(&issue()),
+            r#"{"issue":"private text"}"#,
+        )
+        .unwrap();
+        let cleanup = clean_up(&db, &candidate, &cfg);
+        assert!(!cleanup.dispatch_state_cleared);
+        assert!(matches!(cleanup.worktree, WorktreeRemoval::Skipped { .. }));
+        let error = cleanup.error.unwrap();
+        assert!(!error.contains("private text"), "{error}");
+        dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
         assert!(clean_up(&db, &candidate, &cfg).dispatch_state_cleared);
     }
 
@@ -3163,6 +4009,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ran_and_failed("GraphQL: No commits between main and autopilot/x"),
             ],
         );
@@ -3191,6 +4038,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("main")),
+                ok(STILL_READY),
                 ran_and_failed(
                     "a pull request for branch \"autopilot/x\" already exists: https://x/pull/9",
                 ),
@@ -3228,6 +4076,7 @@ mod tests {
             vec![
                 ok("[]"),
                 ok(&default_branch_json("trunk")),
+                ok(STILL_READY),
                 ok("https://github.com/ironrace/ironmem/pull/341"),
             ],
         );
@@ -3843,6 +4692,18 @@ mod tests {
             assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
             assert_eq!(gh.seen.len(), 1);
         }
+        remediate::arm_remediation(
+            &db,
+            &remediate::ArmRequest {
+                issue: &issue,
+                pr_number: 405,
+                head_sha: GREEN,
+                findings: Some("too late"),
+                attempt_cap: 5,
+                max_review_rounds: 3,
+            },
+        )
+        .unwrap();
         let landed = LANDED.replace("ironrace-ironmem", "git.example.com-ironrace-ironmem");
         let mut gh = ScriptedGh::new(vec![
             ok(CLOSED_READY),
@@ -3853,10 +4714,199 @@ mod tests {
         ]);
         assert!(clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
         assert_eq!(gh.seen[4][..2], ["issue", "edit"]);
+        assert_eq!(remediate::get_remediation(&db, &issue).unwrap(), None);
         for args in gh.seen {
             assert!(args
                 .windows(2)
                 .any(|w| w == ["--repo", issue.repo.as_str()]));
+        }
+    }
+
+    #[test]
+    fn a_pr_waits_until_the_last_attempt_at_its_fix_is_recorded() {
+        // The fix is for this PR, or for a closed one that this PR replaced.
+        for fixed_pr in [322, 321] {
+            let db = approved_db();
+            record_success(&db, &issue(), Some(GREEN));
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue(),
+                    pr_number: fixed_pr,
+                    head_sha: GREEN,
+                    findings: Some("finding"),
+                    attempt_cap: 5,
+                    max_review_rounds: 3,
+                },
+            )
+            .unwrap();
+            let run = tempfile::tempdir().unwrap();
+            let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(run.path());
+            let artifacts = serde_json::to_string(&artifacts)
+                .unwrap()
+                .replace("owner-repo-42", &issue().slug());
+            let state = crate::autopilot::DispatchState {
+                implementer: crate::autopilot::implementer::Implementer::Codex,
+                native_session_id: None,
+                invocation_artifacts: Some(serde_json::from_str(&artifacts).unwrap()),
+                issue: issue(),
+                worktree_path: "/nowhere".into(),
+                ic_session_name: "ic".into(),
+                dispatch_class: "logic".into(),
+                attempt_n: 9,
+                state: "dispatching".into(),
+                started_at: "now".into(),
+                session_uuid: String::new(),
+                turn_n: 0,
+                session_claimed: false,
+                session_model: None,
+                resume_refusals: 0,
+                signing_held: false,
+            };
+            dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+            let (repo, roots) = checkout_with_worktree();
+            let mut cfg = config(roots.path(), repo.path());
+            cfg.merge = true;
+            cfg.remediate = true;
+            // The issue list and the PR lookups, and nothing after them.
+            let mut gh = ScriptedGh::new(vec![
+                ok(&issue_list_json(
+                    283,
+                    &["agent:ready", "risk:documentation"],
+                )),
+                ok(&pr_list_json(322, GREEN)),
+                ok(&pr_list_json(322, GREEN)),
+                ok(&pr_list_json(322, GREEN)),
+            ]);
+            let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+            assert!(report.advanced.is_empty());
+            assert!(report.problems[0].detail.contains("not recorded yet"));
+            assert!(gh.seen[1..].iter().all(|args| args[..2] == ["pr", "list"]));
+            let fix = remediate::get_remediation(&db, &issue()).unwrap().unwrap();
+            assert_eq!(fix.ended, fixed_pr != 322);
+            // Still so once that fix has ended.
+            let mut gh = ScriptedGh::new(vec![
+                ok(&issue_list_json(
+                    283,
+                    &["agent:ready", "risk:documentation"],
+                )),
+                ok(&pr_list_json(322, GREEN)),
+                ok(&pr_list_json(322, GREEN)),
+            ]);
+            let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+            assert!(report.problems[0].detail.contains("not recorded yet"));
+            // And if a person cleared the fix, or it cannot be read.
+            for unreadable in [false, true] {
+                remediate::clear_remediation(&db, &issue()).unwrap();
+                if unreadable {
+                    let key = remediate::remediation_key(&issue());
+                    crate::autopilot::write_current(&db, &key, "{").unwrap();
+                }
+                let mut gh = ScriptedGh::new(vec![
+                    ok(&issue_list_json(
+                        283,
+                        &["agent:ready", "risk:documentation"],
+                    )),
+                    ok(&pr_list_json(322, GREEN)),
+                ]);
+                let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+                assert!(report.problems[0].detail.contains("not recorded yet"));
+                assert_eq!(remediate::get_remediation(&db, &issue()).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_landing_ends_its_fix_whatever_else_is_left() {
+        // A dispatch state is left, or someone landed a commit nobody gated,
+        // or the success names no commit.
+        // The fix can also be unreadable.
+        for (dispatched, green, readable) in [
+            (true, Some(GREEN), true),
+            (false, Some(GREEN), true),
+            (false, None, true),
+            (true, Some(GREEN), false),
+        ] {
+            let db = approved_db();
+            let (repo, roots) = checkout_with_worktree();
+            let cfg = config(roots.path(), repo.path());
+            let issue = IssueRef::new(REPO, 403);
+            record_success(&db, &issue, green);
+            remediate::arm_remediation(
+                &db,
+                &remediate::ArmRequest {
+                    issue: &issue,
+                    pr_number: 405,
+                    head_sha: GREEN,
+                    findings: Some("too late"),
+                    attempt_cap: 5,
+                    max_review_rounds: 3,
+                },
+            )
+            .unwrap();
+            if !readable {
+                crate::autopilot::write_current(&db, &remediate::remediation_key(&issue), "{")
+                    .unwrap();
+            }
+            let state = crate::autopilot::DispatchState {
+                implementer: Default::default(),
+                native_session_id: None,
+                invocation_artifacts: None,
+                issue: issue.clone(),
+                worktree_path: "/nowhere".into(),
+                ic_session_name: "ic".into(),
+                dispatch_class: "logic".into(),
+                attempt_n: 1,
+                state: "paused-daily-budget".into(),
+                started_at: "now".into(),
+                session_uuid: String::new(),
+                turn_n: 0,
+                session_claimed: false,
+                session_model: None,
+                resume_refusals: 0,
+                signing_held: false,
+            };
+            if dispatched {
+                dispatch_state::upsert_dispatch_state(&db, &state).unwrap();
+            }
+            let landed = if dispatched {
+                LANDED.to_string()
+            } else {
+                LANDED.replace(GREEN, &"b".repeat(40))
+            };
+            let mut gh = ScriptedGh::new(vec![
+                ok(CLOSED_READY),
+                ok(&landed),
+                ok("[]"),
+                ok(CLOSED_READY),
+            ]);
+            assert!(!clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
+            assert_eq!(remediate::get_remediation(&db, &issue).unwrap(), None);
+            // The label stays, and nothing was written to GitHub.
+            assert_eq!(gh.seen.len(), 4);
+        }
+    }
+
+    #[test]
+    fn a_green_commit_of_a_colliding_repo_slug_is_not_this_issues() {
+        let db = approved_db();
+        let ours = IssueRef::new("foo/bar-baz", 1);
+        let theirs = IssueRef::new("foo-bar/baz", 1);
+        assert_eq!(ours.slug(), theirs.slug());
+        gate_config::propose_gate_config(&db, &ours.repo, vec!["true".into()], vec![]).unwrap();
+        gate_config::approve_gate_config(&db, &ours.repo).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(root.path(), root.path());
+        cfg.targets[0].repo = ours.repo.clone();
+        let backlogs = [queue::RepoBacklog {
+            repo: ours.repo.clone(),
+            issues: vec![listing(1, &["agent:ready"])],
+        }];
+        for (owner, planned) in [(&theirs, 0), (&ours, 1)] {
+            record_success(&db, owner, Some(GREEN));
+            let (candidates, _) = plan_advance(&db, &backlogs, &cfg).unwrap();
+            assert_eq!(candidates.len(), planned, "{}", owner.canonical());
+            assert_eq!(advance_would_track(&db, &ours).unwrap(), planned == 1);
         }
     }
 
@@ -3884,11 +4934,19 @@ mod tests {
 
     #[test]
     fn closed_ready_compares_commit_ids_case_insensitively() {
-        let mut gh = ScriptedGh::new(vec![ok(LANDED)]);
-        let branch = worktree::branch_name(&IssueRef::new(REPO, 403));
-        assert!(
-            gh::confirms_landing(&mut gh, REPO, 405, &branch, &GREEN.to_ascii_uppercase()).unwrap()
-        );
+        let db = approved_db();
+        let (repo, roots) = checkout_with_worktree();
+        let cfg = config(roots.path(), repo.path());
+        let issue = IssueRef::new(REPO, 403);
+        record_success(&db, &issue, Some(&GREEN.to_ascii_uppercase()));
+        let mut gh = ScriptedGh::new(vec![
+            ok(CLOSED_READY),
+            ok(LANDED),
+            ok("[]"),
+            ok(CLOSED_READY),
+            ok(""),
+        ]);
+        assert!(clear_if_landed(&db, &mut gh, &cfg.targets[0], &issue).unwrap());
     }
 
     #[test]
@@ -4171,6 +5229,8 @@ mod tests {
             unprotected(),
             no_rules(),
             ok("merged"),
+            // no other PR is open on the branch
+            ok("[]"),
             // clearing the `agent:*` labels: read, then edit
             ok(r#"{"labels":[{"name":"agent:ready"}]}"#),
             ok(""),
@@ -5737,6 +6797,46 @@ skipped: {:?}",
     }
 
     #[test]
+    fn posted_follow_ups_are_reported_and_charged_when_a_receipt_fails() {
+        let db = approved_db();
+        record_success(&db, &issue(), Some(GREEN));
+        let (repo, roots) = checkout_with_worktree();
+        let cfg = config(roots.path(), repo.path());
+        let first = reviewed_with_follow_up(&db, GREEN, "rename x");
+        let second = reviewed_with_follow_up(&db, GREEN, "rename y");
+        // Both posts succeed. Recording the second one fails.
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_receipt BEFORE INSERT ON drawers
+                 WHEN NEW.source_file LIKE '%follow-up-posted:{second}%'
+                 BEGIN SELECT RAISE(ABORT, 'receipt failed'); END;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        let (report, gh) = pass_with(
+            &db,
+            &mut ForbiddenReviewer,
+            &cfg,
+            vec![ok(&pr_list_json(322, GREEN)), ok(""), ok("")],
+        );
+        assert_eq!(pr_comments(&gh).len(), 2, "seen: {:?}", gh.seen);
+        assert!(
+            report.problems[0].detail.contains("receipt failed"),
+            "{:?}",
+            report.problems
+        );
+        assert_eq!(
+            report.advanced[0].follow_up_retries,
+            [first, second].map(|review_drawer_id| review::FollowUpRetry {
+                review_drawer_id,
+                comment: review::FollowUpComment::Posted,
+            })
+        );
+        assert!(took_a_step(&report.advanced[0]));
+    }
+
+    #[test]
     fn a_retried_post_that_fails_again_is_reported_and_retried_again() {
         let db = approved_db();
         record_success(&db, &issue(), Some(GREEN));
@@ -7033,6 +8133,28 @@ skipped: {:?}",
     }
 
     #[test]
+    fn a_landed_commit_that_was_not_green_here_keeps_the_worktree() {
+        let db = approved_db();
+        record_success(&db, &issue(), Some(&"b".repeat(40)));
+        two_earlier_rounds(&db);
+        let (repo, roots) = checkout_with_worktree();
+        let mut cfg = config(roots.path(), repo.path());
+        cfg.merge = true;
+        cfg.remediate = true;
+        let mut gh = merged_at_the_limit_script(vec![
+            ok("[]"),
+            ok(r#"{"labels":[{"name":"agent:ready"}]}"#),
+            ok(""),
+            ok(""),
+        ]);
+        let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
+        let advanced = &report.advanced[0];
+        assert!(advanced.merge.as_ref().unwrap().outcome.landed());
+        assert!(advanced.cleanup.is_none());
+        assert!(worktree::worktree_path(roots.path(), &issue()).exists());
+    }
+
+    #[test]
     fn with_merge_a_pr_found_merged_at_the_limit_is_stood_down_and_cleaned_up() {
         // `--merge` behaviour, unchanged: what a landed PR gets everywhere
         // else (see `a_landed_merge_gives_the_worktree_and_the_slot_back`).
@@ -7044,6 +8166,8 @@ skipped: {:?}",
         cfg.merge = true;
         cfg.remediate = true;
         let mut gh = merged_at_the_limit_script(vec![
+            // no other PR is open on the branch
+            ok("[]"),
             // clearing the `agent:*` labels: read, then edit
             ok(r#"{"labels":[{"name":"agent:ready"}]}"#),
             ok(""),
@@ -7068,7 +8192,7 @@ skipped: {:?}",
             .as_ref()
             .expect("a landed PR clears the labels");
         assert_eq!(plan.remove, vec!["agent:ready".to_string()]);
-        assert_eq!(gh.seen.len(), 6, "seen: {:?}", gh.seen);
+        assert_eq!(gh.seen.len(), 7, "seen: {:?}", gh.seen);
 
         let cleanup = advanced
             .cleanup
@@ -7247,8 +8371,10 @@ skipped: {:?}",
         let report = advance_pass(&db, &mut gh, &mut needs_changes(), &cfg).unwrap();
 
         // `execute_merge` returns the label failure as an `Err`, which the
-        // pass reports as a problem for the issue rather than a step.
-        assert!(report.advanced.is_empty(), "{:?}", report.advanced);
+        // pass reports as a problem. The review it paid for stays reported.
+        assert_eq!(report.advanced.len(), 1, "{:?}", report.advanced);
+        assert!(report.advanced[0].review.is_some());
+        assert!(report.advanced[0].merge.is_none());
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
         assert_eq!(pr_comments(&gh).len(), 1, "seen: {:?}", gh.seen);
         assert_eq!(gh.seen.len(), 7, "seen: {:?}", gh.seen);

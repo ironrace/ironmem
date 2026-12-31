@@ -122,7 +122,7 @@ case "$1 $2" in
       echo "repo view wants the repo positionally, got: $*" >&2; exit 1
     fi
     cat "$AP_FIXTURES/repo_view.json"; exit 0 ;;
-  "issue view") echo '{"labels":[{"name":"agent:ready"}]}'; exit 0 ;;
+  "issue view") echo '{"state":"OPEN","labels":[{"name":"agent:ready"}]}'; exit 0 ;;
   "issue edit") exit 0 ;;
   "issue comment") exit 0 ;;
 esac
@@ -191,7 +191,7 @@ exit 0
     let head_sha = worktree::resolve_commit(&wt.path, "HEAD").expect("a real commit");
 
     let write_fixtures = |labels: &str, pr_list: &str, head: &str| {
-        let snapshot = serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"baseRefName":"main","headRefOid":head,"baseRef":{"target":{"oid":base}}}}}});
+        let snapshot = serde_json::json!({"data":{"repository":{"issue":{"title":"t","body":"b"},"pullRequest":{"state":"OPEN","baseRefName":"main","headRefOid":head,"baseRef":{"target":{"oid":base}}}}}});
         std::fs::write(fixtures.join("snapshot.json"), snapshot.to_string()).unwrap();
         std::fs::write(
             fixtures.join("issue_list.json"),

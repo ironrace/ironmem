@@ -203,7 +203,12 @@ pub fn is_branch(repo_dir: &Path, name: &str) -> bool {
 /// bare issue number for the same reason [`super::dispatch::ic_name`] does:
 /// two repos with the same short name must never collide.
 pub fn branch_name(issue: &IssueRef) -> String {
-    format!("{BRANCH_PREFIX}/{}", issue.slug())
+    branch_for_slug(&issue.slug())
+}
+
+/// [`branch_name`] for an issue known only by its slug.
+pub(super) fn branch_for_slug(slug: &str) -> String {
+    format!("{BRANCH_PREFIX}/{slug}")
 }
 
 /// Whether a remote `url` names the GitHub repository `repo` (`owner/name`),
@@ -2207,8 +2212,8 @@ pub enum WorktreeRemoval {
     /// issue takes the create path rather than the "registered but missing"
     /// repair path.
     Absent,
-    /// Removal was not attempted: a controller holds the issue, so its
-    /// worktree may be in use. Left in place: a later pass retries it
+    /// Removal was not attempted: a controller holds the issue, or an attempt
+    /// made there is still to be recorded, so its worktree may be in use. Left in place: a later pass retries it
     /// only while the issue is still listed, and otherwise it is removed
     /// by the command the cleanup report names (the `Absent` it used to
     /// report hid that a worktree remains).

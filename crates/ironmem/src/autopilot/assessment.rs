@@ -12,6 +12,9 @@ use super::tier::{Tier, Trigger};
 
 pub const VERSION: u32 = 1;
 
+/// The decision stored on a round that was retired before anyone judged it.
+pub(super) const SUPERSEDED: &str = "superseded snapshot";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -154,10 +157,50 @@ impl Assessment {
             checks: vec![],
         }
     }
+
+    /// A pending round retired because the snapshot moved. Its state is
+    /// `Held`, but it was never judged. A crash before the next round is
+    /// created can leave it as the latest one.
+    pub(super) fn is_superseded(&self) -> bool {
+        self.decision.as_deref() == Some(SUPERSEDED)
+    }
+
+    /// Whether this round reached a decision of its own.
+    pub(super) fn is_settled(&self) -> bool {
+        !mutable(self) && !self.is_superseded()
+    }
+
+    /// Whether that decision still answers for this snapshot. A round held
+    /// only because the PR changed under it does not, if the PR changes back.
+    pub(super) fn is_final(&self) -> bool {
+        self.is_settled() && !super::coordinator::outdated(self)
+    }
+
+    /// Whether it is final with a vote from every required role. A held round
+    /// can have votes from only some of them.
+    pub(super) fn is_judged(&self) -> bool {
+        self.is_final()
+            && (self.hosted.is_some() || self.reviews.len() >= self.required_roles.len())
+    }
+
+    /// Whether a review of `key` continues this round, or reports its result.
+    /// Otherwise it is history. That includes a round of the same snapshot
+    /// retired by a crash.
+    pub(super) fn resumes(&self, key: &SnapshotKey) -> bool {
+        self.key == *key && !self.is_superseded() && (!self.is_settled() || self.is_final())
+    }
+
+    pub(super) fn has_votes(&self) -> bool {
+        self.hosted.is_some() || !self.reviews.is_empty()
+    }
 }
 
-fn clean(text: &str) -> String {
-    super::scrub::scrub_and_bound(text, super::lineage::MAX_LINEAGE_FIELD_CHARS).text
+pub(super) fn clean(text: &str) -> String {
+    super::scrub::scrub_and_bound(
+        &super::scrub::strip_hidden(text).0,
+        super::lineage::MAX_LINEAGE_FIELD_CHARS,
+    )
+    .text
 }
 
 pub(super) fn hosted_notice(pr: u64) -> String {
@@ -167,7 +210,7 @@ pub(super) fn hosted_notice(pr: u64) -> String {
 // Hosted comments are flattened individually at collection. Preserve whole
 // comments that fit, even when an earlier one exceeds the entire allowance.
 pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
-    let (text, _) = super::scrub::scrub_secrets(reason);
+    let (text, _) = super::scrub::scrub_secrets(&super::scrub::strip_hidden(reason).0);
     if text.chars().count() <= limit {
         return text;
     }
@@ -187,10 +230,18 @@ pub(super) fn hosted_reason(reason: &str, pr: u64, limit: usize) -> String {
 }
 
 fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
-    let mut e = e.clone();
-    e.result.actual_model = clean(&e.result.actual_model);
+    ReviewEvidence {
+        result: scrub_result(&e.result),
+        ..e.clone()
+    }
+}
+
+/// A reviewer's raw result, made safe to store or report.
+pub(super) fn scrub_result(raw: &ReviewerResult) -> ReviewerResult {
+    let mut result = raw.clone();
+    result.actual_model = clean(&result.actual_model);
     let mut reason = super::scrub::scrub_and_bound(
-        &e.result.judgment.reason,
+        &super::scrub::strip_hidden(&result.judgment.reason).0,
         super::lineage::MAX_LINEAGE_FIELD_CHARS,
     );
     if reason.truncated {
@@ -202,19 +253,22 @@ fn scrub_review(e: &ReviewEvidence) -> ReviewEvidence {
             .collect();
         reason.text.push_str(marker);
     }
-    e.result.judgment.reason = reason.text;
-    for finding in &mut e.result.judgment.findings {
-        finding.location = clean(&finding.location);
-        finding.expected = clean(&finding.expected);
-        finding.observed = clean(&finding.observed);
-        finding.reproduction_steps = finding
-            .reproduction_steps
-            .iter()
-            .map(|s| clean(s))
-            .collect();
-        finding.proposed_checks = finding.proposed_checks.iter().map(|s| clean(s)).collect();
+    result.judgment.reason = reason.text;
+    result.judgment.findings.iter_mut().for_each(scrub_finding);
+    result
+}
+
+pub(super) fn scrub_finding(finding: &mut super::review::structured::Finding) {
+    finding.location = clean(&finding.location);
+    finding.expected = clean(&finding.expected);
+    finding.observed = clean(&finding.observed);
+    for text in finding
+        .reproduction_steps
+        .iter_mut()
+        .chain(&mut finding.proposed_checks)
+    {
+        *text = clean(text);
     }
-    e
 }
 
 fn invalid(message: &str) -> MemoryError {
@@ -262,7 +316,13 @@ fn source_claim(source: &SourceIdentity) -> Result<String, MemoryError> {
 
 fn get<T: DeserializeOwned>(db: &Database, key: &str) -> Result<Option<T>, MemoryError> {
     super::read_current(db, key)?
-        .map(|d| serde_json::from_str(&d.content).map_err(Into::into))
+        .map(|d| {
+            serde_json::from_str(&d.content).map_err(|e| {
+                // The key is a digest, so it names the record and nothing in it.
+                tracing::warn!(record = key, "unreadable Autopilot record");
+                e.into()
+            })
+        })
         .transpose()
 }
 fn put(
@@ -274,10 +334,9 @@ fn put(
     Ok(())
 }
 pub(super) fn safe_check(check: &Check) -> bool {
-    !super::scrub::scrub_secrets(&check.name).1
+    !super::scrub::looks_secret(&check.name)
         && check.file.as_ref().is_none_or(|file| {
-            !super::scrub::scrub_secrets(&file.path).1
-                && !super::scrub::scrub_secrets(&file.source).1
+            !super::scrub::looks_secret(&file.path) && !super::scrub::looks_secret(&file.source)
         })
 }
 
@@ -304,9 +363,12 @@ pub fn create(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
         || a.hosted.is_some()
         || a.active_batch.is_some()
         || !a.failures.is_empty()
-        || !a.missing_or_skipped.is_empty()
         || !a.reviews.is_empty()
         || !a.checks.is_empty()
+        // Only what an earlier round stored about lost evidence.
+        || a.missing_or_skipped
+            .iter()
+            .any(|m| !super::coordinator::lost_evidence(m) || clean(m) != *m)
         || a.key.repo.is_empty()
         || a.key.head.is_empty()
         || a.key.pr == 0
@@ -472,7 +534,7 @@ fn validate_evidence(db: &Database, a: &Assessment) -> Result<(), MemoryError> {
                     || artifact
                         .argv
                         .iter()
-                        .any(|arg| super::scrub::scrub_secrets(arg).1)
+                        .any(|arg| super::scrub::looks_secret(arg))
             })
         {
             return Err(invalid("invalid check evidence"));
@@ -544,6 +606,18 @@ pub fn record_check(
     round: u64,
     e: &CheckEvidence,
 ) -> Result<(), MemoryError> {
+    record_check_and_clear(db, key, round, e, None)
+}
+
+/// As [`record_check`], and drop `marker` from what the round is missing in
+/// the same write, so a saved result never looks lost.
+pub(super) fn record_check_and_clear(
+    db: &Database,
+    key: &SnapshotKey,
+    round: u64,
+    e: &CheckEvidence,
+    marker: Option<&str>,
+) -> Result<(), MemoryError> {
     if !safe_check(&e.check)
         || e.verification.check_digest.as_deref() != Some(e.check.fingerprint().as_str())
         || e.verification.artifact.as_ref().is_some_and(|artifact| {
@@ -551,7 +625,7 @@ pub fn record_check(
                 || artifact
                     .argv
                     .iter()
-                    .any(|arg| super::scrub::scrub_secrets(arg).1)
+                    .any(|arg| super::scrub::looks_secret(arg))
         })
         || e.verification.key != *key
         || e.verification
@@ -588,6 +662,9 @@ pub fn record_check(
         let mut stored = e.clone();
         stored.verification.reason = clean(&stored.verification.reason);
         stored.verification.command = stored.verification.command.as_deref().map(clean);
+        if let Some(marker) = marker.map(clean) {
+            a.missing_or_skipped.retain(|m| *m != marker);
+        }
         put(tx, &evidence, &stored)?;
         if previous.is_none() {
             a.checks.push(evidence);
@@ -758,7 +835,7 @@ pub(super) fn claim_batch(
         }
         a.active_batch = Some(batch.clone());
         a.state = State::Incomplete;
-        a.missing_or_skipped = vec!["review interrupted".into()];
+        a.missing_or_skipped = vec![super::coordinator::REVIEW_INTERRUPTED.into()];
         save(tx, &rk, &mut a)
     })
 }
@@ -840,7 +917,11 @@ pub fn review_results(
         let a = load(db, key, round)?;
         a.reviews
             .iter()
-            .map(|id| get(db, id)?.ok_or_else(|| invalid("missing review evidence")))
+            .map(|id| {
+                let review = get(db, id)?.ok_or_else(|| invalid("missing review evidence"))?;
+                // An earlier version may have stored it with less scrubbing.
+                Ok(scrub_review(&review))
+            })
             .collect()
     })
 }

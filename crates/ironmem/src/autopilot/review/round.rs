@@ -46,7 +46,10 @@ pub enum Failure {
 
 #[derive(Debug, Default)]
 pub struct Outcome {
+    /// Finished results, including one whose save then failed.
     pub evidence: Vec<ReviewerResult>,
+    /// Whether any reviewer process started, so may have been charged.
+    pub launched: bool,
     pub failure: Option<Failure>,
 }
 
@@ -80,19 +83,34 @@ fn run_in(
     path: &std::ffi::OsStr,
     today: impl Fn() -> String,
 ) -> Result<Outcome, MemoryError> {
-    execute(db, id, plan, requests, limits, (path, today, None), |_| {
-        Ok(())
-    })
+    let mut out = Outcome::default();
+    execute(
+        db,
+        id,
+        plan,
+        requests,
+        limits,
+        (path, today, None),
+        &mut out,
+        || true,
+        |_| Ok(()),
+    )?;
+    Ok(out)
 }
 
 // Persist each completed session before the next one can incur a charge.
+// `out` stays accurate on an error, so the caller can report what it paid for.
+// `proceed` is asked before every session after the first. On `false` the rest
+// stay pending and their reservations are released.
 pub(crate) fn run_pending(
     db: &Database,
     batch: &crate::autopilot::assessment::ReviewBatch,
     requests: &[Request<'_>],
     limits: ReviewLimits,
+    out: &mut Outcome,
+    proceed: impl FnMut() -> bool,
     save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
-) -> Result<Outcome, MemoryError> {
+) -> Result<(), MemoryError> {
     let plan = match requests {
         [first, second] if first.slot == Slot::Opus => Plan::Initial(Tier::Deep, second.slot),
         [single] if single.slot == Slot::Opus => Plan::Initial(Tier::Thorough, Slot::Claude),
@@ -110,10 +128,13 @@ pub(crate) fn run_pending(
             today_utc,
             Some(batch.date.as_str()),
         ),
+        out,
+        proceed,
         save,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     db: &Database,
     id: &str,
@@ -121,9 +142,10 @@ fn execute(
     requests: &[Request<'_>],
     limits: ReviewLimits,
     (path, today, reserved_date): (&std::ffi::OsStr, impl Fn() -> String, Option<&str>),
+    out: &mut Outcome,
+    mut proceed: impl FnMut() -> bool,
     mut save: impl FnMut(&ReviewerResult) -> Result<(), MemoryError>,
-) -> Result<Outcome, MemoryError> {
-    let mut out = Outcome::default();
+) -> Result<(), MemoryError> {
     let invalid = || MemoryError::Validation("inconsistent review plan or evidence".into());
     let first = requests.first().ok_or_else(invalid)?;
     let roles = match plan {
@@ -156,7 +178,7 @@ fn execute(
             Ok(prepared) => ready.push(prepared),
             Err(error) => {
                 out.failure = Some(Failure::Unavailable(req.slot, error));
-                return Ok(out);
+                return Ok(());
             }
         }
     }
@@ -165,11 +187,14 @@ fn execute(
         budget::reserve_reviews(db, &date, id, &roles, limits)?
     {
         out.failure = Some(Failure::Deferred(reason));
-        return Ok(out);
+        return Ok(());
     }
 
     let launches = (|| -> Result<(), MemoryError> {
         for (index, (role, prepared)) in roles.into_iter().zip(ready).enumerate() {
+            if index > 0 && !proceed() {
+                break;
+            }
             if today() != date {
                 out.failure = Some(Failure::Deferred(ReviewRefusal::ReservationExpired));
                 break;
@@ -195,25 +220,27 @@ fn execute(
                     break;
                 }
             };
-            budget::settle_review(db, &date, id, index, ReviewCharge::Launched(attempt.cost))?;
-            match attempt.result {
+            out.launched = true;
+            let failure = match attempt.result {
                 Ok(result) => {
-                    save(&result)?;
-                    out.evidence.push(result)
+                    out.evidence.push(result);
+                    None
                 }
-                Err(error) => {
-                    out.failure = Some(Failure::Launched(role, error));
-                    break;
-                }
+                Err(error) => Some(Failure::Launched(role, error)),
+            };
+            budget::settle_review(db, &date, id, index, ReviewCharge::Launched(attempt.cost))?;
+            if failure.is_some() {
+                out.failure = failure;
+                break;
             }
+            save(&out.evidence[out.evidence.len() - 1])?;
         }
         Ok(())
     })();
     // Also release remaining holds on ledger errors. A failed settlement
     // leaves the started slot fully charged for recovery.
     budget::release_unused_reviews(db, &date, id)?;
-    launches?;
-    Ok(out)
+    launches
 }
 
 #[cfg(test)]

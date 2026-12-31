@@ -76,7 +76,13 @@
 //! [`active_remediation`]'s whole test, and it is true exactly when the IC has
 //! pushed a fix that went green. A failed remediation dispatch leaves
 //! `best_commit_sha` untouched (the no-downgrade rule), so the remediation
-//! stays in force and the next tick tries again, up to the cap. This is rung
+//! stays in force and the next tick tries again, up to the cap.
+//! [`super::advance`] also ends one early, by deleting it, once its PR closes,
+//! merges or is replaced, the merge guard cannot confirm a fix it has just
+//! armed or refreshed, or every reviewer in a newer review of the same or a
+//! later commit passes it. A later commit only counts once it is green, or
+//! if the Lead has not tried the fix yet. If a paid attempt at it is still to be recorded, it is only
+//! marked `ended` until the Lead has done that. This is rung
 //! 10's lesson 46 pointed at a different question: *the claim is about a
 //! commit, not about a branch or a flag.*
 //!
@@ -86,7 +92,8 @@
 //! *reviewed commit*, which is the same dimension rung 10 keys its review
 //! trigger on and rung 6 keys its merge guard on. Re-running an advance pass
 //! over an issue whose remediation is already in force reports
-//! [`ArmOutcome::AlreadyArmed`] and writes nothing — the record would
+//! [`ArmOutcome::AlreadyArmed`] and writes nothing. Only [`refresh_findings`]
+//! changes it, and only its findings. The record would
 //! otherwise be rewritten on every pass, resetting the delivery depth and
 //! making "has this been dispatched yet?" unanswerable. Rung 9's lesson 41,
 //! whose sharper half is that the *failure* outcomes need covering too: a
@@ -137,7 +144,8 @@ use super::lineage::{self, AttemptOutcome};
 use super::merge::{self, MergeHold};
 use super::review::{self, RecordedReviewSummary, ReviewVerdict};
 use super::scrub::scrub_and_bound;
-use super::{read_current, validate_repo, write_current, IssueRef};
+use crate::autopilot::dispatch_state;
+use crate::autopilot::{read_current, validate_repo, IssueRef};
 use crate::db::schema::Database;
 use crate::error::MemoryError;
 
@@ -203,7 +211,8 @@ pub(crate) fn consecutive_needs_changes<'a>(
 }
 
 /// The rounds [`consecutive_needs_changes`] counts for this PR, read from
-/// storage, newest first.
+/// storage, newest first. A review repeated only because the base moved is
+/// counted once.
 ///
 /// `held_since` is the latest **real** round-limit hold recorded for this
 /// PR. That hold blocks the issue for a human, whose recovery is to re-label
@@ -235,12 +244,65 @@ pub fn review_rounds(
         .map(|m| m.write_seq)
         .max();
     let reviews = review::reviews_for_issue(db, issue)?;
-    Ok(
+    let mut rounds: Vec<RecordedReviewSummary> =
         consecutive_needs_changes(&reviews, &canonical, pr_number, held_since)
             .into_iter()
             .cloned()
-            .collect(),
-    )
+            .collect();
+    drop_base_only_repeats(db, issue, pr_number, &mut rounds)?;
+    Ok(rounds)
+}
+
+/// When the base moved under a review that asked for changes, or an upgrade
+/// made it run again, and the repeat asked for them again, the two are one
+/// round of the fix loop. Drop the older.
+///
+/// Every review that asked for changes settled one assessment, so the two
+/// lists are walked together from the newest. They part where the streak ends,
+/// or at reviews from before assessments existed, which are left as they are.
+fn drop_base_only_repeats(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    rounds: &mut Vec<RecordedReviewSummary>,
+) -> Result<(), MemoryError> {
+    use crate::autopilot::assessment;
+    use crate::autopilot::evidence::Decision;
+    let mut repeats = Vec::new();
+    let mut newer: Option<assessment::Assessment> = None;
+    let mut index = 0;
+    let mut next = assessment::latest(db, &issue.repo, issue.number, pr_number)?;
+    while let Some(a) = next {
+        next = match a.round {
+            0 | 1 => None,
+            n => assessment::by_round(db, &issue.repo, issue.number, pr_number, n - 1)?,
+        };
+        if !a.is_settled() {
+            continue;
+        }
+        // It judged nothing, so it neither ends the streak nor parts a repeat
+        // from the review it repeats.
+        if a.decision == Some(format!("{:?}", Decision::Hold)) {
+            continue;
+        }
+        let same_review = rounds.get(index).is_some_and(|r| {
+            r.head_sha
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&a.key.head))
+        });
+        if a.decision != Some(format!("{:?}", Decision::Remediate)) || !same_review {
+            break;
+        }
+        if newer.is_some_and(|newer| a.key.is_repeated_by(&newer.key)) {
+            repeats.push(index);
+        }
+        newer = Some(a);
+        index += 1;
+    }
+    for index in repeats.into_iter().rev() {
+        rounds.remove(index);
+    }
+    Ok(())
 }
 
 /// A reviewer's `needs_changes` verdict, armed for re-dispatch.
@@ -282,12 +344,20 @@ pub struct RemediationRecord {
     ///
     /// [`active_remediation`] compares it against the issue's current best
     /// commit, and a difference means a newer success has landed: the IC
-    /// pushed the fix and this remediation is done. `None` on either side
-    /// means the comparison cannot be made, which keeps the remediation in
-    /// force — the attempt cap still bounds it, and the alternative would
-    /// make remediation silently inoperative for any issue whose success
-    /// recorded no commit.
+    /// pushed the fix and this remediation is done. With `None` on either side,
+    /// only a success recorded for an attempt after this was armed ends it.
     pub armed_at_commit: Option<String>,
+    /// Whether it is over, and kept only so that the Lead can record a paid
+    /// attempt it stopped before recording. Nothing new is dispatched for it.
+    pub ended: bool,
+}
+
+impl RemediationRecord {
+    /// Whether the findings are about this PR, and this commit if given.
+    pub fn is_for(&self, pr_number: u64, head_sha: Option<&str>) -> bool {
+        self.pr_number == pr_number
+            && head_sha.is_none_or(|sha| self.head_sha.eq_ignore_ascii_case(sha))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -303,13 +373,48 @@ struct RemediationBody {
     armed_after_attempts: u32,
     #[serde(default)]
     armed_at_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ended: bool,
 }
 
-fn remediation_key(issue: &IssueRef) -> String {
+pub(super) fn remediation_key(issue: &IssueRef) -> String {
     format!("remediation:{}", issue.slug())
 }
 
-/// Write (overwrite) an issue's remediation record.
+/// The issue in another repository whose fix is stored under this issue's key,
+/// if there is one. `a-b/c` and `a/b-c` share a slug.
+fn other_owner(db: &Database, issue: &IssueRef) -> Result<Option<IssueRef>, MemoryError> {
+    Ok(read_current(db, &remediation_key(issue))?
+        // The rest of the record can be broken and still have an owner. One
+        // without a readable owner can be replaced.
+        .and_then(|drawer| serde_json::from_str::<serde_json::Value>(&drawer.content).ok())
+        .and_then(|body| {
+            let (repo, number) = match &body {
+                serde_json::Value::Array(fields) => (fields.first()?, fields.get(1)),
+                _ => (&body["repo"], body.get("issue")),
+            };
+            // The key they share ends in the number, so a broken one is ours.
+            let number = number.and_then(|n| n.as_u64()).unwrap_or(issue.number);
+            Some(IssueRef::new(repo.as_str()?, number))
+        })
+        .filter(|owner| !same_issue(owner, issue)))
+}
+
+/// This issue's status. Like the fix, it can be stored under a key that
+/// another repository shares, and that one's success does not end this fix.
+pub(super) fn own_status(
+    db: &Database,
+    issue: &IssueRef,
+) -> Result<Option<lineage::IssueStatus>, MemoryError> {
+    Ok(lineage::get_issue_status(db, issue)?.filter(|status| same_issue(&status.issue, issue)))
+}
+
+pub(super) fn same_issue(a: &IssueRef, b: &IssueRef) -> bool {
+    a.canonical().eq_ignore_ascii_case(&b.canonical())
+}
+
+/// Write (overwrite) an issue's remediation record. Refused if the record
+/// there belongs to another repository.
 ///
 /// `findings` is scrubbed and bounded here rather than by the caller, for the
 /// reason [`super::review::record_review`] scrubs its own reason on the write
@@ -333,31 +438,59 @@ pub fn upsert_remediation(
         armed_at: record.armed_at.clone(),
         armed_after_attempts: record.armed_after_attempts,
         armed_at_commit: record.armed_at_commit.clone(),
+        ended: record.ended,
     };
-    write_current(
-        db,
-        &remediation_key(&record.issue),
-        &serde_json::to_string(&body)?,
-    )
+    let content = serde_json::to_string(&body)?;
+    // The issue locks of two such repositories differ, so only the
+    // transaction keeps the other one from writing in between.
+    db.with_immediate_transaction(|tx| {
+        if let Some(owner) = other_owner(db, &record.issue)? {
+            // The name comes from a stored record, so print only a real one.
+            let named =
+                validate_repo(&owner.repo).is_ok() && !super::scrub::scrub_secrets(&owner.repo).1;
+            return Err(MemoryError::Validation(format!(
+                "{} has a fix stored under the same key as {}. Clear that one first",
+                if named {
+                    owner.canonical()
+                } else {
+                    "another repository".into()
+                },
+                record.issue.canonical()
+            )));
+        }
+        super::write_current_tx(tx, &remediation_key(&record.issue), &content)
+    })
 }
 
-/// Read an issue's remediation record, in force or not.
+/// Read an issue's remediation record, in force or not. Another repository's
+/// record under the same key is not this issue's.
 pub fn get_remediation(
     db: &Database,
     issue: &IssueRef,
 ) -> Result<Option<RemediationRecord>, MemoryError> {
+    if other_owner(db, issue)?.is_some() {
+        return Ok(None);
+    }
     let Some(drawer) = read_current(db, &remediation_key(issue))? else {
         return Ok(None);
     };
     let body: RemediationBody = serde_json::from_str(&drawer.content)?;
+    let owner = IssueRef::new(body.repo, body.issue);
+    if !same_issue(&owner, issue) {
+        return Ok(None);
+    }
     Ok(Some(RemediationRecord {
-        issue: IssueRef::new(body.repo, body.issue),
+        issue: owner,
         pr_number: body.pr_number,
         head_sha: body.head_sha,
-        findings: body.findings,
+        // It can be from before a rule that would have removed something.
+        findings: body
+            .findings
+            .map(|text| super::scrub::scrub_secrets(&super::scrub::strip_hidden(&text).0).0),
         armed_at: body.armed_at,
         armed_after_attempts: body.armed_after_attempts,
         armed_at_commit: body.armed_at_commit,
+        ended: body.ended,
     }))
 }
 
@@ -388,7 +521,10 @@ pub fn get_remediation(
 /// Idempotent: clearing an issue with no remediation is `Ok(false)`.
 pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     let id = super::logical_drawer_id(&remediation_key(issue));
-    db.with_transaction(|tx| {
+    db.with_immediate_transaction(|tx| {
+        if other_owner(db, issue)?.is_some() {
+            return Ok(false);
+        }
         let deleted = Database::delete_drawer_tx(tx, &id)?;
         Database::wal_log_tx(
             tx,
@@ -404,6 +540,221 @@ pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, Memory
     })
 }
 
+/// Give an armed fix the findings of a newer review of the same commit, so the
+/// Lead does not dispatch against the ones it replaced. Only the findings
+/// change, so the budget and the count of dispatches carry on.
+pub(super) fn refresh_findings(
+    db: &Database,
+    issue: &IssueRef,
+    armed: ArmOutcome,
+    findings: Option<&str>,
+) -> Result<ArmOutcome, MemoryError> {
+    let ArmOutcome::AlreadyArmed {
+        pr_number,
+        ref head_sha,
+        dispatches_since,
+    } = armed
+    else {
+        return Ok(armed);
+    };
+    let findings = findings
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| scrub_and_bound(f, MAX_FINDINGS_CHARS).text);
+    let Some(mut fix) =
+        active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, Some(head_sha)))
+    else {
+        return Ok(armed);
+    };
+    if findings.is_none() || findings == fix.findings {
+        return Ok(armed);
+    }
+    fix.findings = findings;
+    upsert_remediation(db, &fix)?;
+    Ok(ArmOutcome::Refreshed {
+        pr_number,
+        head_sha: fix.head_sha,
+        dispatches_since,
+    })
+}
+
+/// Whether the Lead ran an attempt at this issue and stopped before recording
+/// it. An unreadable dispatch counts, so that nothing is deleted because of it.
+pub(super) fn dispatch_unfinished(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    Ok(unrecorded_attempt(db, issue)?.unwrap_or(true))
+}
+
+/// The same, but an unreadable dispatch does not count: nothing can record it,
+/// so waiting for that would never end.
+pub(super) fn attempt_unrecorded(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    Ok(unrecorded_attempt(db, issue)?.unwrap_or(false))
+}
+
+/// Whether a run of this issue can only record its last attempt: it succeeded
+/// and has no fix that a new attempt could be for. One that cannot be read is
+/// none, and the run deletes it.
+pub(super) fn dispatches_nothing(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    let succeeded =
+        own_status(db, issue)?.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    if !succeeded {
+        return Ok(false);
+    }
+    match active_remediation(db, issue) {
+        Ok(fix) => Ok(fix.is_none_or(|fix| fix.ended)),
+        Err(MemoryError::Json(_) | MemoryError::Validation(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// `None` if the dispatch is unreadable.
+fn unrecorded_attempt(db: &Database, issue: &IssueRef) -> Result<Option<bool>, MemoryError> {
+    Ok(match dispatch_state::read_dispatch_state(db, issue)? {
+        dispatch_state::StateRead::Absent => Some(false),
+        // Another repository's, under the key they share.
+        dispatch_state::StateRead::Readable(state) if !same_issue(&state.issue, issue) => {
+            Some(false)
+        }
+        dispatch_state::StateRead::Readable(state) => {
+            // Another repository's count would make it look recorded.
+            let status = own_status(db, issue)?;
+            Some(state.is_unrecorded(status.map_or(0, |s| s.cumulative_attempt_n)))
+        }
+        dispatch_state::StateRead::Unreadable(_) => None,
+    })
+}
+
+/// Delete a fix, or only mark it as ended while a paid attempt at it is still
+/// to be recorded.
+fn end_remediation(db: &Database, mut fix: RemediationRecord) -> Result<(), MemoryError> {
+    if !dispatch_unfinished(db, &fix.issue)? {
+        clear_remediation(db, &fix.issue)?;
+    } else if !fix.ended {
+        fix.ended = true;
+        upsert_remediation(db, &fix)?;
+    }
+    Ok(())
+}
+
+/// End a fix that no longer applies: clear the record only if it is for this
+/// issue and PR, and this commit if given. Call it under the issue lock.
+pub(super) fn withdraw_remediation(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    head_sha: Option<&str>,
+) -> Result<Option<ArmOutcome>, MemoryError> {
+    // One that a newer success ended is inert. It stays as the audit trail.
+    let Some(fix) = active_remediation(db, issue)?.filter(|fix| fix.is_for(pr_number, head_sha))
+    else {
+        return Ok(None);
+    };
+    let ended_before = fix.ended;
+    let head_sha = fix.head_sha.clone();
+    end_remediation(db, fix)?;
+    if ended_before {
+        return Ok(None);
+    }
+    tracing::info!(issue = %issue.canonical(), pr = pr_number, "withdrew a fix that no longer applies");
+    Ok(Some(ArmOutcome::Withdrawn {
+        pr_number,
+        head_sha,
+    }))
+}
+
+/// Whether the Lead has tried this issue's fix since it was armed. It may then
+/// be working on it, so a review of what it pushed so far does not end it.
+///
+/// A timeout records no attempt, but leaves a dispatch state. A success clears
+/// that, so one that is there belongs to the fix. A run can also stop before
+/// it launches anything, for example on the daily budget, which is no attempt.
+pub(super) fn attempted(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+    let Some(fix) = active_remediation(db, issue)? else {
+        return Ok(false);
+    };
+    let attempts = own_status(db, issue)?.map_or(0, |s| s.cumulative_attempt_n);
+    Ok(fix.armed_after_attempts < attempts
+        || match dispatch_state::read_dispatch_state(db, issue)? {
+            dispatch_state::StateRead::Absent => false,
+            dispatch_state::StateRead::Readable(state) => {
+                same_issue(&state.issue, issue)
+                    && (state.phase() == Some(dispatch_state::DispatchPhase::Dispatching)
+                        || state.invocation_artifacts.is_some()
+                        || state.session_claimed
+                        || state.turn_n > 0)
+            }
+            dispatch_state::StateRead::Unreadable(_) => true,
+        })
+}
+
+/// The issue a stored record names, for a message. The record can hold
+/// anything, so a name that is no repository is left out.
+pub(super) fn owner_name(owner: &IssueRef) -> String {
+    match validate_repo(&owner.repo) {
+        Ok(()) => scrub_and_bound(&owner.canonical(), 200).text,
+        Err(_) => "another repository".into(),
+    }
+}
+
+/// Whether the Lead can still dispatch a fix for this PR, and this commit if
+/// given.
+pub(super) fn dispatchable(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    head_sha: Option<&str>,
+    attempt_cap: u32,
+) -> Result<bool, MemoryError> {
+    if !active_remediation(db, issue)?
+        .is_some_and(|fix| !fix.ended && fix.is_for(pr_number, head_sha))
+    {
+        return Ok(false);
+    }
+    // Counted as the queue counts them, since that is what decides.
+    let status = lineage::get_issue_status(db, issue)?;
+    let attempts = status.as_ref().map_or(0, |s| s.cumulative_attempt_n);
+    let succeeded = status.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    Ok(attempts_charged(db, issue, attempts, succeeded)? < attempt_cap)
+}
+
+/// Delete a fix that cannot be read. It cannot be dispatched, and it would stop
+/// the last paid attempt from being recorded. Call it under the issue lock.
+pub(super) fn drop_unreadable(db: &Database, issue: &IssueRef) -> Result<(), MemoryError> {
+    match get_remediation(db, issue) {
+        Err(error @ (MemoryError::Json(_) | MemoryError::Validation(_))) => {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "deleting an unreadable fix");
+            clear_remediation(db, issue).map(drop)
+        }
+        other => other.map(drop),
+    }
+}
+
+/// End the fix of a PR that landed or closed for good. An unreadable record
+/// cannot be dispatched, so it is deleted.
+pub(super) fn withdraw_for_ended_pr(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+) -> Result<(), MemoryError> {
+    let unreadable =
+        |error: &MemoryError| matches!(error, MemoryError::Json(_) | MemoryError::Validation(_));
+    // First by itself: the issue's status can be the unreadable one, and the
+    // fix can be for the PR that replaced this one.
+    match get_remediation(db, issue) {
+        Ok(fix) if fix.as_ref().is_none_or(|fix| fix.pr_number != pr_number) => return Ok(()),
+        Err(error) if !unreadable(&error) => return Err(error),
+        _ => {}
+    }
+    match withdraw_remediation(db, issue, pr_number, None) {
+        Err(error) if unreadable(&error) => {
+            let error = super::coordinator::without_record_contents(error);
+            tracing::warn!(issue = %issue.canonical(), %error, "deleting the fix of a PR that ended, as its record or the issue's status is unreadable");
+            // Left there, it would stop the Lead's planning.
+            clear_remediation(db, issue).map(drop)
+        }
+        result => result.map(drop),
+    }
+}
+
 /// The remediation currently in force on an issue, if any.
 ///
 /// This is the function [`super::queue::plan_queue`] and
@@ -413,12 +764,17 @@ pub fn clear_remediation(db: &Database, issue: &IssueRef) -> Result<bool, Memory
 /// success has been re-opened"*, and every caller gets the same answer.
 ///
 /// A remediation is in force from the moment it is armed until the issue
-/// records a **newer success than the one it was armed against**. Nothing
-/// else ends it — not a failed dispatch (which leaves `best_commit_sha`
+/// records a **newer success than the one it was armed against**, or
+/// [`super::advance`] ends or deletes it (see the module docs). It is not ended by a failed dispatch (which leaves `best_commit_sha`
 /// untouched by the no-downgrade rule, so the next tick tries again, against
-/// the remediation's own cap — see [`attempts_charged`]), and not the passage
+/// the remediation's own cap — see [`attempts_charged`]), nor by the passage
 /// of time. The cap is what ends an unproductive one, and the
 /// cap is checked by the callers that can act on it.
+///
+/// One that [`super::advance`] ended while a paid attempt was still to be
+/// recorded is returned too, with `ended` set, so that the queue admits the
+/// issue and [`super::run::run_issue`] records the attempt. The run deletes it
+/// then, and dispatches nothing.
 pub fn active_remediation(
     db: &Database,
     issue: &IssueRef,
@@ -426,10 +782,6 @@ pub fn active_remediation(
     let Some(record) = get_remediation(db, issue)? else {
         return Ok(None);
     };
-    let current_commit = lineage::get_issue_status(db, issue)?
-        .filter(|status| status.best_verdict == Some(AttemptOutcome::Success))
-        .and_then(|status| status.best_commit_sha);
-
     // A *newer* success than the one this was armed against means the IC
     // pushed a fix and the gate went green on it: the remediation is done,
     // and rung 10's pass will review the new head. Compared
@@ -438,13 +790,19 @@ pub fn active_remediation(
     // one commit is one commit, and reading it as two would keep a finished
     // remediation in force and re-dispatch against findings already fixed.
     //
-    // An unknown commit on either side answers "not moved". That keeps the
-    // remediation in force, which is the direction the attempt cap already
-    // bounds; the inverse would make remediation quietly inoperative for
-    // every issue whose success was recorded without a commit sha.
-    let superseded = match (record.armed_at_commit.as_deref(), current_commit.as_deref()) {
-        (Some(armed), Some(current)) => !armed.eq_ignore_ascii_case(current),
-        _ => false,
+    // If either commit is unknown, only a success recorded for an attempt
+    // after this was armed ends it. Without one it stays in force, which is the
+    // direction the attempt cap already bounds; the inverse would make
+    // remediation quietly inoperative for every issue whose success was
+    // recorded without a commit sha.
+    let status = own_status(db, issue)?.filter(|s| s.best_verdict == Some(AttemptOutcome::Success));
+    let superseded = match status {
+        None => false,
+        Some(status) => match (&record.armed_at_commit, &status.best_commit_sha) {
+            (Some(armed), Some(current)) => !armed.eq_ignore_ascii_case(current),
+            _ => successes(db, issue)?
+                .any(|n| n > record.armed_after_attempts && n <= status.cumulative_attempt_n),
+        },
     };
     Ok((!superseded).then_some(record))
 }
@@ -499,7 +857,8 @@ pub fn attempts_charged(
 ) -> Result<u32, MemoryError> {
     let forgiven = super::retry::forgiven_through(db, issue)?;
     let original_work = if succeeded {
-        first_success_attempt(db, issue)?
+        successes(db, issue)?
+            .min()
             .filter(|&n| n <= cumulative_attempt_n)
             .unwrap_or(0)
     } else {
@@ -511,17 +870,17 @@ pub fn attempts_charged(
     ))
 }
 
-/// The attempt number on which the issue first recorded a success, if any.
+/// The attempts on which the issue recorded a success.
 ///
 /// Records are filtered to this issue, as [`super::retry::read_grant`] filters
 /// its grant: two repos whose names collide on one knowledge-graph entity
 /// would otherwise charge one issue's remediation for the other's attempts.
-fn first_success_attempt(db: &Database, issue: &IssueRef) -> Result<Option<u32>, MemoryError> {
-    Ok(lineage::attempts_for_issue(db, issue)?
+fn successes(db: &Database, issue: &IssueRef) -> Result<impl Iterator<Item = u32>, MemoryError> {
+    let issue = issue.clone();
+    Ok(lineage::attempts_for_issue(db, &issue)?
         .into_iter()
-        .filter(|attempt| attempt.issue == *issue && attempt.verdict == AttemptOutcome::Success)
-        .map(|attempt| attempt.attempt_n)
-        .min())
+        .filter(move |a| a.issue == issue && a.verdict == AttemptOutcome::Success)
+        .map(|attempt| attempt.attempt_n))
 }
 
 /// What [`arm_remediation`] was asked to arm.
@@ -566,6 +925,20 @@ pub enum ArmOutcome {
         /// tell "waiting for the next tick" from "tried and did not work".
         dispatches_since: u32,
     },
+    /// This commit was already armed, and a newer review of it (on a moved
+    /// base, say) found something different. The findings were replaced. The
+    /// budget and the count of dispatches were not reset. From
+    /// [`refresh_findings`].
+    Refreshed {
+        pr_number: u64,
+        head_sha: String,
+        dispatches_since: u32,
+    },
+    /// A fix that no longer applies was cleared, so the Lead has nothing to
+    /// dispatch. The PR closed, merged or changed before the merge guard
+    /// confirmed a new fix, an earlier fix's PR closed or was replaced, or
+    /// every reviewer in the latest review of this commit passed it. From [`withdraw_remediation`].
+    Withdrawn { pr_number: u64, head_sha: String },
     /// The remediation has spent its own cap — every round of it, since the
     /// issue first succeeded. **Nothing is written, deliberately** (an
     /// existing record is left as it is, and keeps the Lead at the cap): this
@@ -593,15 +966,17 @@ pub enum ArmOutcome {
 impl ArmOutcome {
     /// Whether a remediation is in force as a result of this call.
     ///
-    /// True for both `Armed` and `AlreadyArmed`, which is the distinction the
-    /// caller acts on: in both cases the Lead will re-dispatch, so the merge
+    /// True for `Armed`, `AlreadyArmed` and `Refreshed`, which is the
+    /// distinction the caller acts on: in each case the Lead will re-dispatch, so the merge
     /// must be rehearsed rather than executed and the issue must keep its
-    /// `agent:ready` label. `CapReached` and `RoundLimitReached` are both
+    /// `agent:ready` label. The others are
     /// false — nothing will re-dispatch, so the PR belongs to a human now.
     pub fn in_force(&self) -> bool {
         matches!(
             self,
-            ArmOutcome::Armed { .. } | ArmOutcome::AlreadyArmed { .. }
+            ArmOutcome::Armed { .. }
+                | ArmOutcome::AlreadyArmed { .. }
+                | ArmOutcome::Refreshed { .. }
         )
     }
 }
@@ -678,16 +1053,16 @@ pub fn arm_remediation(db: &Database, request: &ArmRequest) -> Result<ArmOutcome
     let rounds = u32::try_from(review_rounds(db, request.issue, request.pr_number)?.len())
         .unwrap_or(u32::MAX);
     if rounds >= limit {
-        if get_remediation(db, request.issue)?.is_some() {
-            clear_remediation(db, request.issue)?;
+        if let Some(fix) = get_remediation(db, request.issue)? {
+            end_remediation(db, fix)?;
         }
         return Ok(ArmOutcome::RoundLimitReached { rounds, limit });
     }
 
     let existing = get_remediation(db, request.issue)?;
-    if let Some(existing) = existing.filter(|r| {
-        r.pr_number == request.pr_number && r.head_sha.eq_ignore_ascii_case(request.head_sha)
-    }) {
+    if let Some(existing) =
+        existing.filter(|r| !r.ended && r.is_for(request.pr_number, Some(request.head_sha)))
+    {
         return Ok(ArmOutcome::AlreadyArmed {
             pr_number: existing.pr_number,
             head_sha: existing.head_sha,
@@ -713,6 +1088,7 @@ pub fn arm_remediation(db: &Database, request: &ArmRequest) -> Result<ArmOutcome
         armed_at: chrono::Utc::now().to_rfc3339(),
         armed_after_attempts: cumulative_attempt_n,
         armed_at_commit,
+        ended: false,
     };
     upsert_remediation(db, &record)?;
     Ok(ArmOutcome::Armed {
@@ -733,6 +1109,7 @@ mod tests {
     use crate::autopilot::review::{
         record_review, HoldReason, MergeDecision, ReviewOutcome, ReviewRecord, RiskClass,
     };
+    use crate::autopilot::write_current;
 
     const REPO: &str = "ironrace/test-ironmem";
     const HEAD: &str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
@@ -802,6 +1179,167 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_stored_owner_is_named_only_if_it_is_a_repository() {
+        assert_eq!(owner_name(&IssueRef::new("a/b-c", 7)), "a/b-c#7");
+        for repo in ["PASSWORD=example", "a/b\nmerged", ""] {
+            assert_eq!(owner_name(&IssueRef::new(repo, 7)), "another repository");
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_fix_stays_only_to_record_its_unfinished_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        // The last attempt, whether it is recorded, and whether it launched a
+        // supervised invocation. Only one that ran and is not recorded counts.
+        for (attempt_n, launched, state, kept) in [
+            (1, true, "dispatching", true),
+            (1, true, "paused-infrastructure-failure", true),
+            (1, false, "paused-daily-budget", false),
+            (0, true, "dispatching", false),
+        ] {
+            let db = db();
+            succeeded(&db, 1, Some(HEAD));
+            arm(&db, HEAD, Some("finding"), 5);
+            let (artifacts, _) = crate::autopilot::process_tree::testing::invocation(dir.path());
+            // The shared fixture is for another issue, which its paths name.
+            let artifacts = serde_json::to_string(&artifacts)
+                .unwrap()
+                .replace("owner-repo-42", &issue().slug());
+            let artifacts = serde_json::from_str(&artifacts).unwrap();
+            let dispatch = dispatch_state::DispatchState {
+                implementer: crate::autopilot::implementer::Implementer::Codex,
+                native_session_id: None,
+                invocation_artifacts: if launched { Some(artifacts) } else { None },
+                issue: issue(),
+                worktree_path: "/tmp/w".into(),
+                ic_session_name: "ic".into(),
+                dispatch_class: "documentation".into(),
+                attempt_n,
+                state: state.into(),
+                started_at: "2026-12-30T00:00:00Z".into(),
+                session_uuid: String::new(),
+                turn_n: 1,
+                session_claimed: false,
+                session_model: None,
+                resume_refusals: 0,
+                signing_held: false,
+            };
+            dispatch_state::upsert_dispatch_state(&db, &dispatch).unwrap();
+            let withdrawn = withdraw_remediation(&db, &issue(), 12, None).unwrap();
+            let case = format!("{attempt_n} {launched} {state}");
+            assert!(withdrawn.is_some(), "{case}");
+            // Kept only to record the attempt from, and never dispatched.
+            let fix = active_remediation(&db, &issue()).unwrap();
+            assert_eq!(fix.map(|fix| fix.ended), kept.then_some(true), "{case}");
+            assert!(
+                !dispatchable(&db, &issue(), 12, Some(HEAD), 5).unwrap(),
+                "{case}"
+            );
+            let again = withdraw_remediation(&db, &issue(), 12, None).unwrap();
+            assert_eq!(again, None, "{case}");
+            if kept {
+                let armed = arm_remediation(
+                    &db,
+                    &ArmRequest {
+                        issue: &issue(),
+                        pr_number: 12,
+                        head_sha: HEAD,
+                        findings: Some("finding"),
+                        attempt_cap: 5,
+                        max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+                    },
+                );
+                // A new review can ask for the fix again.
+                assert!(matches!(armed.unwrap(), ArmOutcome::Armed { .. }));
+                assert!(dispatchable(&db, &issue(), 12, Some(HEAD), 5).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_that_shares_the_key_cannot_touch_a_fix() {
+        let db = db();
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        assert_eq!(remediation_key(&ours), remediation_key(&theirs));
+        for owner in [&ours, &theirs] {
+            upsert_issue_status(
+                &db,
+                &IssueStatus {
+                    issue: owner.clone(),
+                    best_verdict: Some(AttemptOutcome::Success),
+                    best_commit_sha: Some(HEAD.into()),
+                    cumulative_attempt_n: 1,
+                },
+            )
+            .unwrap();
+        }
+        arm_remediation(
+            &db,
+            &ArmRequest {
+                issue: &ours,
+                pr_number: 12,
+                head_sha: HEAD,
+                findings: Some("our finding"),
+                attempt_cap: 5,
+                max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        )
+        .unwrap();
+        let armed = ArmOutcome::AlreadyArmed {
+            pr_number: 12,
+            head_sha: HEAD.into(),
+            dispatches_since: 0,
+        };
+        let result = refresh_findings(&db, &theirs, armed.clone(), Some("their finding"));
+        assert_eq!(result.unwrap(), armed);
+        assert_eq!(withdraw_remediation(&db, &theirs, 12, None).unwrap(), None);
+        assert_eq!(active_remediation(&db, &theirs).unwrap(), None);
+        assert!(!clear_remediation(&db, &theirs).unwrap());
+        let refused = arm_remediation(
+            &db,
+            &ArmRequest {
+                issue: &theirs,
+                pr_number: 13,
+                head_sha: OTHER_HEAD,
+                findings: Some("their finding"),
+                attempt_cap: 5,
+                max_review_rounds: DEFAULT_MAX_REVIEW_ROUNDS,
+            },
+        );
+        assert!(refused.unwrap_err().to_string().contains("a-b/c#7"));
+        let fix = get_remediation(&db, &ours).unwrap().unwrap();
+        assert_eq!(fix.findings.as_deref(), Some("our finding"));
+
+        // Their newer success does not end our fix. The queue does count their
+        // attempts, so it would not dispatch it.
+        upsert_issue_status(
+            &db,
+            &IssueStatus {
+                issue: theirs.clone(),
+                best_verdict: Some(AttemptOutcome::Success),
+                best_commit_sha: Some(OTHER_HEAD.into()),
+                cumulative_attempt_n: 9,
+            },
+        )
+        .unwrap();
+        assert!(active_remediation(&db, &ours).unwrap().is_some());
+        assert!(!dispatchable(&db, &ours, 12, Some(HEAD), 5).unwrap());
+        assert!(dispatchable(&db, &ours, 12, Some(HEAD), 99).unwrap());
+
+        // A broken field does not make the record ownerless.
+        let key = remediation_key(&ours);
+        let mut body: serde_json::Value =
+            serde_json::from_str(&read_current(&db, &key).unwrap().unwrap().content).unwrap();
+        body["armed_after_attempts"] = "broken".into();
+        write_current(&db, &key, &body.to_string()).unwrap();
+        withdraw_for_ended_pr(&db, &theirs, 12).unwrap();
+        assert_eq!(get_remediation(&db, &theirs).unwrap(), None);
+        assert!(read_current(&db, &key).unwrap().is_some());
+        withdraw_for_ended_pr(&db, &ours, 12).unwrap();
+        assert!(read_current(&db, &key).unwrap().is_none());
     }
 
     #[test]
@@ -964,6 +1502,70 @@ is done and rung 10 reviews the new head"
             "one commit spelled two ways is one commit; reading it as two \
 would re-dispatch against findings that were already fixed"
         );
+    }
+
+    #[test]
+    fn a_damaged_fix_of_another_repository_is_not_deleted() {
+        let (ours, theirs) = (IssueRef::new("a-b/c", 7), IssueRef::new("a/b-c", 7));
+        let key = remediation_key(&ours);
+        let db = db();
+        for (record, kept) in [
+            (r#"{"repo":"a/b-c","issue":"7"}"#, true),
+            (r#"["a/b-c",7]"#, true),
+            (r#"{"repo":"a-b/c","issue":"7"}"#, false),
+        ] {
+            super::super::write_current(&db, &key, record).unwrap();
+            assert_eq!(key, remediation_key(&theirs));
+            assert_eq!(clear_remediation(&db, &ours).unwrap(), !kept, "{record}");
+        }
+    }
+
+    #[test]
+    fn stored_findings_are_scrubbed_again_when_they_are_read() {
+        let db = db();
+        succeeded(&db, 2, Some(HEAD));
+        arm(&db, HEAD, Some("a placeholder"), 5);
+        let key = remediation_key(&issue());
+        let stored = super::super::read_current(&db, &key).unwrap().unwrap();
+        // Put there directly, as an older version would have stored it.
+        let old = stored
+            .content
+            .replace("a placeholder", r#"logs {\"api_key\":\"abcdefgh\"}"#);
+        assert!(old.contains("abcdefgh"));
+        super::super::write_current(&db, &key, &old).unwrap();
+        let findings = active_remediation(&db, &issue())
+            .unwrap()
+            .unwrap()
+            .findings
+            .unwrap();
+        assert!(findings.starts_with("logs ") && !findings.contains("abcdefgh"));
+    }
+
+    #[test]
+    fn an_unreadable_status_does_not_delete_another_prs_fix() {
+        let db = db();
+        succeeded(&db, 2, Some(HEAD));
+        arm(&db, HEAD, Some("f"), 5);
+        super::super::write_current(&db, &lineage::issue_status_key(&issue()), "{").unwrap();
+        assert!(active_remediation(&db, &issue()).is_err());
+        withdraw_for_ended_pr(&db, &issue(), 11).unwrap();
+        assert!(get_remediation(&db, &issue()).unwrap().is_some());
+        withdraw_for_ended_pr(&db, &issue(), 12).unwrap();
+        assert!(get_remediation(&db, &issue()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_newer_success_ends_the_fix_even_if_either_commit_is_unknown() {
+        for (armed_at, newer) in [(Some(HEAD), None), (None, Some(HEAD)), (None, None)] {
+            let db = db();
+            succeeded(&db, 2, armed_at);
+            arm(&db, HEAD, Some("f"), 5);
+            // A failed attempt first.
+            spent(&db, 3, armed_at);
+            assert!(active_remediation(&db, &issue()).unwrap().is_some());
+            succeeded(&db, 4, newer);
+            assert!(active_remediation(&db, &issue()).unwrap().is_none());
+        }
     }
 
     #[test]

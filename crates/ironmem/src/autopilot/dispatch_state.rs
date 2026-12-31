@@ -93,9 +93,16 @@ impl DispatchState {
         self.phase().is_some_and(DispatchPhase::is_parked)
     }
 
+    /// Whether it names an invocation whose attempt is not in lineage yet, given
+    /// the issue's recorded attempts. Dropping it would lose a paid attempt.
+    pub(crate) fn is_unrecorded(&self, cumulative_attempt_n: u32) -> bool {
+        self.invocation_artifacts.is_some() && cumulative_attempt_n <= self.attempt_n
+    }
+
     /// Refuse a combination no harness writes: a Claude state carrying
     /// supervised-CLI invocation artifacts, whose artifacts every Claude path
-    /// would silently ignore. Checked where a state is written and where one
+    /// would silently ignore. The error quotes nothing from the record, which
+    /// can hold private text. Checked where a state is written and where one
     /// is read, so a hand-edited or corrupt drawer is refused at load
     /// rather than half-used.
     ///
@@ -104,25 +111,28 @@ impl DispatchState {
     /// then judges it on the process table alone.
     pub fn validate(&self) -> Result<(), MemoryError> {
         if self.session_claimed && self.session_uuid.trim().is_empty() {
-            return Err(MemoryError::Validation(format!(
-                "the dispatch state for {} claims a session but names no session uuid",
-                self.issue.canonical()
-            )));
+            return Err(MemoryError::Validation(
+                "a dispatch state claims a session but names no session uuid".into(),
+            ));
         }
         if self.implementer == Implementer::Claude && self.invocation_artifacts.is_some() {
-            return Err(MemoryError::Validation(format!(
-                "the dispatch state for {} is a Claude state carrying supervised-CLI invocation \
-                 artifacts, which no harness writes",
-                self.issue.canonical()
-            )));
+            return Err(MemoryError::Validation(
+                "a dispatch state is a Claude state carrying supervised-CLI invocation \
+                 artifacts, which no harness writes"
+                    .into(),
+            ));
         }
         // artifacts a state names must be the layout
         // `prepare_artifacts` makes for this issue, or recovery would
         // read and settle whatever files a forged drawer points at.
         if let Some(artifacts) = &self.invocation_artifacts {
-            artifacts
-                .check_layout(&self.issue)
-                .map_err(MemoryError::Validation)?;
+            artifacts.check_layout(&self.issue).map_err(|_| {
+                MemoryError::Validation(
+                    "a dispatch state names invocation artifacts that are not an Autopilot \
+                     invocation of its issue"
+                        .into(),
+                )
+            })?;
         }
         Ok(())
     }
@@ -165,6 +175,9 @@ struct DispatchStateBody {
     /// The worktree's git common directory ([`Claim::common_dir`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     common_dir: Option<String>,
+    /// The gate its run was given ([`Claim::gate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<String>,
 }
 
 /// A dispatch state as stored, with the token of the run that wrote it.
@@ -192,6 +205,10 @@ pub(crate) struct Claim {
     /// The git common directory of the worktree it names; `None` when
     /// unknown.
     pub common_dir: Option<String>,
+    /// [`super::gate_config::commands_sha256`] of the gate the implementer was
+    /// told to pass. Whoever recovers the run records its success for that
+    /// gate, even if a person approved another since.
+    pub gate: Option<String>,
 }
 
 /// How long a claim that is not parked keeps another run from adopting it.
@@ -358,6 +375,7 @@ fn content_of(state: &DispatchState) -> Result<String, MemoryError> {
         owner: None,
         claimed_at: None,
         common_dir: None,
+        gate: None,
     })
 }
 
@@ -394,6 +412,7 @@ fn content_of_claim(claim: &Claim) -> Result<String, MemoryError> {
         owner: claim.owner.clone(),
         claimed_at: claim.claimed_at.clone(),
         common_dir: claim.common_dir.clone(),
+        gate: claim.gate.clone(),
     };
     Ok(serde_json::to_string(&body)?)
 }
@@ -565,7 +584,8 @@ pub(crate) enum Parsed {
 pub(crate) fn parse_dispatch_state(raw: &str) -> Parsed {
     match state_from_content(raw) {
         Ok(state) => Parsed::Readable(Box::new(state)),
-        Err(e) => Parsed::Unreadable(e.to_string()),
+        // A parse error can quote the record, which can hold private text.
+        Err(e) => Parsed::Unreadable(super::coordinator::without_record_contents(e).to_string()),
     }
 }
 
@@ -601,6 +621,7 @@ fn claim_from_content(content: &str) -> Result<Claim, MemoryError> {
         owner: body.owner,
         claimed_at: body.claimed_at,
         common_dir: body.common_dir,
+        gate: body.gate,
     })
 }
 
@@ -663,16 +684,20 @@ pub(crate) fn scan_dispatch_states(
                 scan.states.push(claim.state.clone());
                 scan.claims.push((drawer.content.clone(), claim));
             }
-            // Scrubbed and bounded once, here: a parse error can quote the
-            // drawer, and every reader (the queue, reconcile, the tick's
-            // problems) reports it.
+            // Scrubbed and bounded once, here, without the drawer's own text:
+            // every reader (the queue, reconcile, the tick's problems)
+            // reports it.
             Err(why) => scan.unreadable.push((
                 drawer
                     .source_file
                     .strip_prefix(crate::mcp::tools::LOGICAL_KEY_SOURCE_PREFIX)
                     .unwrap_or(&drawer.source_file)
                     .to_string(),
-                super::scrub::scrub_and_bound(&why.to_string(), UNREADABLE_REASON_CHARS).text,
+                super::scrub::scrub_and_bound(
+                    &super::coordinator::without_record_contents(why).to_string(),
+                    UNREADABLE_REASON_CHARS,
+                )
+                .text,
             )),
         }
     }
@@ -775,6 +800,7 @@ mod tests {
             owner: owner.map(str::to_owned),
             claimed_at: None,
             common_dir: None,
+            gate: None,
         }
     }
 
@@ -1007,6 +1033,7 @@ mod tests {
             owner: None,
             claimed_at: None,
             common_dir: None,
+            gate: None,
         }
     }
 
@@ -1059,6 +1086,7 @@ mod tests {
             owner: None,
             claimed_at: None,
             common_dir: None,
+            gate: None,
         })
         .unwrap();
         for key in [
@@ -1280,6 +1308,35 @@ mod tests {
         assert!(claim_if_unchanged(&db, Some(&claim), &theirs).unwrap());
         assert!(!clear_raw_dispatch_state_if_unchanged(&db, &issue, raw).unwrap());
         assert!(get_claim(&db, &issue).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unreadable_dispatch_state_is_reported_without_its_contents() {
+        let db = Database::open_in_memory().unwrap();
+        let issue = IssueRef::new("ironrace/ironmem", 283);
+        upsert_dispatch_state(&db, &sample(&issue, 1)).unwrap();
+        let raw = raw_dispatch_state(&db, &issue).unwrap().unwrap();
+        let mut body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        body["implementer"] = "a private name".into();
+        write_current(&db, &dispatch_state_key(&issue), &body.to_string()).unwrap();
+        let scan = scan_dispatch_states(&db, 10).unwrap();
+        let StateRead::Unreadable(read) = read_dispatch_state(&db, &issue).unwrap() else {
+            panic!("an unknown harness reads as unreadable");
+        };
+        for why in [&scan.unreadable[0].1, &read] {
+            assert!(why.contains("invalid stored record"), "{why}");
+            assert!(!why.contains("private"), "{why}");
+        }
+        // Nor if it parses, but is not a state any run writes.
+        body["implementer"] = "claude".into();
+        body["repo"] = "a private name".into();
+        body["session_claimed"] = true.into();
+        body["session_uuid"] = "".into();
+        write_current(&db, &dispatch_state_key(&issue), &body.to_string()).unwrap();
+        let scan = scan_dispatch_states(&db, 10).unwrap();
+        let why = &scan.unreadable[0].1;
+        assert!(why.contains("names no session uuid"), "{why}");
+        assert!(!why.contains("private"), "{why}");
     }
 
     #[test]

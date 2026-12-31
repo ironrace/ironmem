@@ -14,8 +14,11 @@ pub enum Tier {
     Deep,
 }
 
-/// Version covers fixed thresholds, path conventions and content rules.
-pub const POLICY_VERSION: u32 = 1;
+/// Version covers fixed thresholds, path conventions and content rules, and
+/// what earlier rounds add to a new one. Version 2 made reported risk and
+/// unverified findings outlive the round they were reported in, so an
+/// assessment that finished under version 1 has to be done again.
+pub const POLICY_VERSION: u32 = 2;
 pub(super) const THOROUGH_MAX_FILES: usize = 20;
 const THOROUGH_MAX_LINES: usize = 500;
 const THOROUGH_MAX_BYTES: usize = 256 * 1024;

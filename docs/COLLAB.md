@@ -2152,7 +2152,10 @@ any other detail.
 - **`reason` is required**: non-blank after trimming, capped at 2037 bytes,
   and free of control characters, U+2028/U+2029 line/paragraph separators,
   and bidi override/isolate characters (`\u{202a}`–`\u{202e}`,
-  `\u{2066}`–`\u{2069}`). Sending `reason` **without** `abandon: true` is
+  `\u{2066}`–`\u{2069}`) and the other characters listed in
+  `sanitize::is_forgeable_invisible`, such as zero-width spaces, soft hyphens,
+  tag characters and variation selectors (so an emoji followed by U+FE0F is
+  refused). Sending `reason` **without** `abandon: true` is
   refused rather than silently ignored — a caller who meant to abandon but
   dropped the flag is told so, instead of getting a plain end that then
   fails the phase allowlist for what looks like an unrelated reason. A

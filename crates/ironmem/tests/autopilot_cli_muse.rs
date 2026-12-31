@@ -940,7 +940,7 @@ fn live_pr(path: &std::path::Path, fixtures: &std::path::Path) -> String {
     git(path, &["commit", "-qam", "edit"]);
     let head = worktree::resolve_commit(path, "HEAD").unwrap();
     std::fs::write(fixtures.join("snapshot"),serde_json::json!({"data":{"repository":{
-        "pullRequest":{"baseRefName":"main","baseRef":{"target":{"oid":base}},"headRefOid":head},
+        "pullRequest":{"state":"OPEN","baseRefName":"main","baseRef":{"target":{"oid":base}},"headRefOid":head},
         "issue":{"title":"edit","body":"text"}
     }}}).to_string()).unwrap();
     head
@@ -1053,7 +1053,7 @@ case "$1 $2" in
   "pr list")    cat "$GH_FIXTURES/pr_list.json"; exit 0 ;;
   "pr view")    cat "$GH_FIXTURES/pr_view.json"; exit 0 ;;
   "repo view")  echo '{"defaultBranchRef":{"name":"main"}}'; exit 0 ;;
-  "issue view") echo '{"labels":[{"name":"agent:ready"}]}'; exit 0 ;;
+  "issue view") echo '{"state":"OPEN","labels":[{"name":"agent:ready"}]}'; exit 0 ;;
   "pr comment")
     printf 'GraphQL: Resource not accessible by integration (addComment)\n\thttp status: 403\nsecond line of the refusal\n' >&2
     printf 'x%.0s' {1..400} >&2
