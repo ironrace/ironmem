@@ -378,7 +378,9 @@ impl History {
                 evidence::Decision::Hold,
                 &self.checks[..index],
             )?;
-            let open = evidence::open_findings(votes, &self.replays[index]).collect::<Vec<_>>();
+            let open =
+                evidence::open_findings(votes, &self.replays[index], review::ReviewVerdict::Pass)
+                    .collect::<Vec<_>>();
             report.reviewers.retain(|r| {
                 if seen.contains(&r.slot) {
                     return false;

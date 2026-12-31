@@ -559,13 +559,13 @@ pub fn plan_queue(
             // An attempt that is not recorded yet still has to be, even if its
             // fix was cleared. The run records it and dispatches nothing.
             // It also deletes a fix that cannot be read.
-            if succeeded
-                && !remediate::attempt_unrecorded(db, &issue)?
-                && remediate::active_remediation(db, &issue)?.is_none()
-            {
+            let unrecorded = succeeded && remediate::attempt_unrecorded(db, &issue)?;
+            if succeeded && !unrecorded && remediate::active_remediation(db, &issue)?.is_none() {
                 defer(DeferReason::AlreadySucceeded);
                 continue;
             }
+            // Then no cap on new attempts applies.
+            let only_records = unrecorded && remediate::dispatches_nothing(db, &issue)?;
             let cumulative_attempt_n = status.as_ref().map(|s| s.cumulative_attempt_n).unwrap_or(0);
             // Read through the same count `run_issue` applies. The cap is
             // enforced in both places on purpose ("same predicate, one place
@@ -575,16 +575,18 @@ pub fn plan_queue(
             // as `AttemptCapReached` on every tick and `run_issue` would never
             // see it.
             let charged = remediate::attempts_charged(db, &issue, cumulative_attempt_n, succeeded)?;
-            if charged >= config.attempt_cap {
+            if !only_records && charged >= config.attempt_cap {
                 defer(DeferReason::AttemptCapReached {
                     cumulative_attempt_n,
                 });
                 continue;
             }
 
-            if let Some(signature) = supervise::escalated_signature(db, &issue)? {
-                defer(DeferReason::StrategyEscalated { signature });
-                continue;
+            if !only_records {
+                if let Some(signature) = supervise::escalated_signature(db, &issue)? {
+                    defer(DeferReason::StrategyEscalated { signature });
+                    continue;
+                }
             }
 
             let key = dispatch_state::dispatch_state_key(&issue);
@@ -1100,7 +1102,20 @@ mod tests {
 
     #[test]
     fn a_succeeded_issue_is_run_to_record_its_last_attempt() {
-        use crate::autopilot::{implementer::Implementer, process_tree::testing};
+        use crate::autopilot::implementer::Implementer;
+        use crate::autopilot::process_tree::testing;
+        struct AllEnded;
+        impl LivenessSnapshot for AllEnded {
+            fn liveness(&self, _: &DispatchState) -> Liveness {
+                Liveness::NotListed
+            }
+            fn reason(&self, _: Implementer) -> String {
+                String::new()
+            }
+            fn claude_names(&self) -> Vec<&str> {
+                Vec::new()
+            }
+        }
         let db = approved(&[REPO]);
         let issue = IssueRef::new(REPO, 1);
         put_status(&db, &issue, 1, true);
@@ -1128,15 +1143,13 @@ mod tests {
             }
             put_status(&db, &issue, attempts, true);
             let backlog = [backlog(REPO, vec![ready(1)])];
-            let plan = plan_queue(&db, &backlog, &empty_registry(), &config()).unwrap();
-            let succeeded = plan
-                .deferred
-                .iter()
-                .any(|d| d.reason == DeferReason::AlreadySucceeded);
-            assert_eq!(!succeeded, admitted, "{:?}", plan.deferred);
+            let plan = plan_queue(&db, &backlog, &AllEnded, &config()).unwrap();
+            assert_eq!(plan.dispatch.len(), usize::from(admitted), "{plan:?}");
+            if !admitted {
+                assert_eq!(reason_for(&plan, 1), DeferReason::AlreadySucceeded);
+            }
             // So the Lead pays for no advice on it.
-            let only_records = remediate::only_records_attempt(&db, &issue).unwrap();
-            assert_eq!(only_records, admitted);
+            assert!(remediate::dispatches_nothing(&db, &issue).unwrap());
         }
     }
 

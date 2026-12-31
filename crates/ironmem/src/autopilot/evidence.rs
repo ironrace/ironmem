@@ -502,17 +502,20 @@ pub(super) struct Unverified {
     pub finding: super::review::structured::Finding,
     /// Whether it was reported about the commit asked about.
     at_head: bool,
+    /// Whether the vote asked for changes. A fix answers that one.
+    objection: bool,
 }
 
-/// The defects passing votes reported in one round that its own checks leave
-/// open. A check is matched to a finding by name (#491).
+/// The defects that votes with this verdict reported in one round and its own
+/// checks leave open. A check is matched to a finding by name (#491).
 pub(super) fn open_findings<'a>(
     reviews: &'a [ReviewEvidence],
     checks: &'a [CheckEvidence],
+    verdict: ReviewVerdict,
 ) -> impl Iterator<Item = &'a super::review::structured::Finding> {
     reviews
         .iter()
-        .filter(|r| r.result.judgment.verdict == ReviewVerdict::Pass)
+        .filter(move |r| r.result.judgment.verdict == verdict)
         .flat_map(|r| &r.result.judgment.findings)
         .filter(|f| f.category != super::review::structured::Category::Other)
         .filter(|f| !verified(f, checks))
@@ -544,6 +547,9 @@ fn verified(finding: &super::review::structured::Finding, checks: &[CheckEvidenc
 /// later clean vote does not clear it, since none shows that it is gone. A check
 /// that ran on another commit does not clear it either if the PR is back at the
 /// commit it was reported about.
+///
+/// One from an earlier vote that asked for changes counts too, but only at the
+/// same commit: a push is the answer to it, and the next reviewer sees it.
 pub(super) fn unverified_findings(
     db: &crate::db::schema::Database,
     key: &super::snapshot::SnapshotKey,
@@ -566,12 +572,18 @@ pub(super) fn unverified_findings(
         };
         let at_head = a.key.same_commit(key);
         open.retain(|u| (u.at_head && !at_head) || !verified(&u.finding, &checks));
-        open.extend(open_findings(&reviews, &checks).map(|f| Unverified {
-            round,
-            finding: f.clone(),
-            at_head,
-        }));
+        for verdict in [ReviewVerdict::Pass, ReviewVerdict::NeedsChanges] {
+            open.extend(
+                open_findings(&reviews, &checks, verdict).map(|f| Unverified {
+                    round,
+                    finding: f.clone(),
+                    at_head,
+                    objection: verdict == ReviewVerdict::NeedsChanges,
+                }),
+            );
+        }
     }
+    open.retain(|u| !u.objection || (u.at_head && u.round < through));
     Ok(open)
 }
 

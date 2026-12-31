@@ -1353,7 +1353,22 @@ fn finish(
     // A PR that closed says nothing about one that replaced it. If that cannot
     // be read, nothing is written and the next pass tries again.
     if !request.dry_run && matches!(outcome.hold(), Some(MergeHold::PrNotOpen { .. })) {
-        branch_in_use = gh::has_successor(gh_runner, request.issue, request.pr_number)?;
+        let branch = super::worktree::branch_name(request.issue);
+        branch_in_use = match gh::open_pr_for_branch(gh_runner, &request.issue.repo, &branch)? {
+            gh::PrLookup::None => false,
+            gh::PrLookup::Found(open) if open.number == request.pr_number => {
+                // The list can lag behind a PR that just closed.
+                let live = gh::pr_snapshot(gh_runner, &request.issue.repo, open.number)?;
+                if live.state.eq_ignore_ascii_case("open") {
+                    return Err(MemoryError::NotReady(format!(
+                        "PR #{} was reopened. Run this again",
+                        open.number
+                    )));
+                }
+                false
+            }
+            _ => true,
+        };
     }
 
     match (&outcome, request.dry_run) {
@@ -2466,6 +2481,33 @@ fn same_evidence(recorded: Option<&Report>, candidate: Option<&Report>) -> bool 
         }
         (recorded, candidate) => recorded == candidate,
     }
+}
+
+/// The last record written so far, to compare with
+/// [`RecordedMergeSummary::write_seq`].
+pub(super) fn last_record(db: &Database) -> Result<i64, MemoryError> {
+    db.with_connection(|conn| {
+        Ok(
+            conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM triples", [], |row| {
+                row.get(0)
+            })?,
+        )
+    })
+}
+
+/// Whether a hold recorded after `since` handed this PR to a human.
+pub(super) fn held_since(
+    db: &Database,
+    issue: &IssueRef,
+    pr_number: u64,
+    since: i64,
+) -> Result<bool, MemoryError> {
+    Ok(merges_for_issue(db, issue)?
+        .iter()
+        .rfind(|r| r.pr_number == pr_number && !r.dry_run)
+        .is_some_and(|r| {
+            r.write_seq > since && r.outcome.hold().is_some_and(|h| !h.awaits_approval())
+        }))
 }
 
 /// Every recorded merge attempt for an issue, oldest first: in the order

@@ -77,9 +77,9 @@ static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// A quoted value can hold escaped quotes. If its last quote is an escaped one,
 /// it is read as if a backslash were an ordinary character. In JSON that is
 /// itself in a string, three backslashes escape a quote and four are one.
-static ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+static ASSIGNMENT_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?im)(?P<prefix>\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*[:=]\s*)(?P<value>\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\{1,2}[^"\\\r\n])*\\"\S*|\\"(?:[^"\\\r\n]|\\[^"\r\n])*\\"\S*|"(?:[^"\\\r\n]|\\[^\r\n])*"|'(?:[^'\\\r\n]|\\[^\r\n])*'|"[^"\r\n]*"|'[^'\r\n]*'|\S+)"#,
+        r#"(?i)\b(?:export\s+)?[A-Za-z][A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\s*(?:=>|[:=])\s*"#,
     )
     .unwrap()
 });
@@ -98,7 +98,7 @@ static QUOTED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// prefix so an outer label cannot consume the key in `secret: KEY = value`.
 static BARE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*[:=]\s*"#,
+        r#"(?i)\b(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)(?:_[A-Za-z0-9_]+)?\s*(?:=>|[:=])\s*"#,
     )
     .unwrap()
 });
@@ -109,18 +109,19 @@ static BARE_VALUE_RE: LazyLock<Regex> = LazyLock::new(|| {
 fn redact_assignments(text: &str) -> Option<String> {
     let mut out = String::new();
     let (mut copied, mut from) = (0, 0);
-    while let Some(caps) = ASSIGNMENT_RE.captures_at(text, from) {
-        let (Some(prefix), Some(value)) = (caps.name("prefix"), caps.name("value")) else {
-            break;
-        };
-        if prefix.as_str().ends_with(':') && value.as_str().starts_with(':') {
+    while let Some(key) = ASSIGNMENT_KEY_RE.find_at(text, from) {
+        from = key.end();
+        let rest = &text[key.end()..];
+        if key.as_str().ends_with(':') && rest.starts_with(':') {
             // Rust path separator. What follows it can still be a credential.
-            from = value.start() + 1;
             continue;
         }
-        out.push_str(&text[copied..prefix.end()]);
+        let Some(value) = BARE_VALUE_RE.find(rest) else {
+            continue;
+        };
+        out.push_str(&text[copied..key.end()]);
         out.push_str(REDACTED);
-        copied = value.end();
+        copied = key.end() + value.end();
         from = copied;
     }
     if copied == 0 {
@@ -160,7 +161,7 @@ fn redact_bare_assignments(text: &str) -> Option<String> {
 ///
 /// `=` is deliberately excluded from this class entirely (earlier revisions
 /// of this pattern included it, for base64 padding). Including it let a
-/// `KEY=value` assignment whose key name doesn't match [`ASSIGNMENT_RE`]'s
+/// `KEY=value` assignment whose key name doesn't match [`ASSIGNMENT_KEY_RE`]'s
 /// known-credential vocabulary merge into one candidate spanning both the key
 /// name and the value — including a trailing `=*` after the body class has
 /// the same failure mode, since it greedily swallows the assignment's own
@@ -253,7 +254,7 @@ static UNBOUNDED_RES: LazyLock<Vec<(Regex, NextStart)>> = LazyLock::new(|| {
 /// [`BARE_KEY_RE`] without its word boundary, and with any suffix.
 static UNBOUNDED_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*[:=]\s*"#,
+        r#"(?i-u:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL)[A-Za-z0-9_]*\\?["']?\s*(?:=>|[:=])\s*"#,
     )
     .unwrap()
 });
@@ -588,6 +589,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_ruby_style_pair_is_redacted_even_with_a_hidden_character_in_its_key() {
+        for (case, key) in [
+            "'pass\u{200B}word'",
+            "'password'",
+            "password",
+            "db_password",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let text = strip_hidden(&format!("{key} => 'abc defgh' end")).0;
+            let (clean, _) = scrub_secrets(&text);
+            assert!(
+                !clean.contains("defgh") && clean.ends_with(" end"),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
     fn a_rust_path_is_no_credential_but_can_lead_to_one() {
         let path = "auth::refresh_token::rejects_expired";
         assert_eq!(scrub_secrets(path), (path.to_owned(), false));
@@ -597,9 +618,12 @@ mod tests {
 
     #[test]
     fn text_right_after_an_escaped_quote_is_redacted_too() {
-        for key in ["password", "db_password"] {
+        for (case, key) in ["password", "db_password"].into_iter().enumerate() {
             let (clean, _) = scrub_secrets(&format!(r#"{key}=\"abc\"defgh end"#));
-            assert!(!clean.contains("defgh") && clean.ends_with(" end"), "{key}");
+            assert!(
+                !clean.contains("defgh") && clean.ends_with(" end"),
+                "case {case}"
+            );
         }
     }
 

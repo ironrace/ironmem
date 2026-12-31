@@ -1477,7 +1477,8 @@ stops arming fixes and holds the PR for a person instead.
   those checks again when there is room in the five-check limit. A finding
   that names several checks needs all of them to pass in one review, or one to
   reproduce it. A finding that names no check holds until a person merges the PR.
-  A finding in
+  A finding from a vote that asked for changes holds a later pass only at the
+  same commit, since a push is the answer to it. A finding in
   the `other` category does not hold. A check is matched to a finding by name
   only (#491).
 - **A PR that keeps changing.** When three reviews in a row of one head are

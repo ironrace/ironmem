@@ -4624,6 +4624,57 @@ fn an_unreadable_fix_does_not_stop_a_review() {
 }
 
 #[test]
+fn an_unverified_objection_holds_a_later_pass_of_the_same_commit() {
+    for pushed in [false, true] {
+        let f = Fixture::new("README.md");
+        pass_with_unverified_finding(&f, "documentation", &[]);
+        let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+        let objection = muse.replace(
+            r#"\"verdict\":\"pass\""#,
+            r#"\"verdict\":\"needs_changes\""#,
+        );
+        assert_ne!(muse, objection);
+        executable(&f.bin.join("muse"), &objection);
+        let step = f.full(true, &["--merge", "--remediate"]);
+        assert_eq!(step["remediation"]["arm"], "armed", "{step}");
+        // Then the base moves or the head does, and the next reviewer passes.
+        if pushed {
+            let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+            fs::write(path.join("README.md"), "another text\n").unwrap();
+            git(&path, &["commit", "-qam", "update"]);
+            f.publish("main");
+        } else {
+            move_base_during_review(&f);
+            fs::copy(f.bin.join("new_snapshot"), f.bin.join("snapshot")).unwrap();
+        }
+        f.reviewer("muse", "documentation", "pass");
+        f.full(true, &["--merge", "--remediate"]);
+        let held = f.latest().state == assessment::State::Held;
+        assert_eq!(held, !pushed, "{:?}", f.latest());
+    }
+}
+
+#[test]
+fn a_pr_reopened_during_the_merge_guard_is_not_held_as_closed() {
+    let f = Fixture::new("README.md");
+    f.full(true, &[]);
+    let open = fs::read_to_string(f.bin.join("view")).unwrap();
+    fs::write(f.bin.join("reopened"), &open).unwrap();
+    fs::write(f.bin.join("view"), open.replace("OPEN", "CLOSED")).unwrap();
+    // The guard reads it as closed. Then a person reopens it.
+    stub_pr_view(
+        &f,
+        r#"cat "$FIX/view"; cp "$FIX/reopened" "$FIX/view"; exit 0"#,
+    );
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"].to_string().contains("was reopened"),
+        "{result}"
+    );
+    assert!(!f.bin.join("blocked").exists());
+}
+
+#[test]
 fn a_pr_reopened_during_its_review_is_reviewed_again() {
     let f = Fixture::new("billing.rs");
     let open = fs::read_to_string(f.bin.join("snapshot")).unwrap();
@@ -5626,6 +5677,65 @@ fn a_commit_that_went_green_while_the_pass_waited_is_judged_green() {
     let step = f.full(true, &["--merge"]);
     assert_eq!(step["step"]["gate_green"], true, "{step}");
     assert!(!f.bin.join("blocked").exists(), "{step}");
+}
+
+/// Run some SQL whenever the PR's snapshot is read, which is after the pass
+/// listed its issues.
+fn race(f: &Fixture, query: &str) {
+    let gh = fs::read_to_string(f.bin.join("gh")).unwrap();
+    let raced = gh.replace(
+        r#""api graphql") cat "$FIX/snapshot";;"#,
+        &format!(
+            r#""api graphql") cat "$FIX/snapshot"
+    PATH=/usr/bin:/bin sqlite3 '{}' "{query}";;"#,
+            f.db.display()
+        ),
+    );
+    assert_ne!(gh, raced);
+    executable(&f.bin.join("gh"), &raced);
+}
+
+#[test]
+fn a_pr_waits_if_the_lead_finished_another_commit_meanwhile() {
+    let f = Fixture::new("README.md");
+    let path = worktree::worktree_path(&f.trees, &IssueRef::new(REPO, 17));
+    let head = worktree::resolve_commit(&path, "HEAD").unwrap();
+    let other = "b".repeat(40);
+    race(
+        &f,
+        &format!("UPDATE drawers SET content = replace(content, '{head}', '{other}') WHERE content LIKE '%best_commit_sha%';"),
+    );
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"].to_string().contains("another commit"),
+        "{result}"
+    );
+    assert_eq!(f.log(), "");
+    assert!(!f.bin.join("blocked").exists(), "{result}");
+}
+
+#[test]
+fn a_hold_from_an_overlapping_pass_is_not_undone() {
+    let f = Fixture::new("billing.rs");
+    f.full(true, &["--merge"]);
+    assert!(f.bin.join("blocked").exists());
+    let paid = f.log();
+    fs::remove_file(f.bin.join("blocked")).unwrap();
+    // As if that hold was recorded after this pass listed the issue. The new
+    // base would otherwise start a new review.
+    snapshot_with_new_base(&f);
+    let latest =
+        "(SELECT rowid FROM triples WHERE predicate = 'has_merge' ORDER BY rowid DESC LIMIT 1)";
+    race(
+        &f,
+        &format!("UPDATE triples SET rowid = (SELECT MAX(rowid) + 1 FROM triples) WHERE rowid = {latest};"),
+    );
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"].to_string().contains("to a human"),
+        "{result}"
+    );
+    assert_eq!(f.log(), paid);
 }
 
 #[test]

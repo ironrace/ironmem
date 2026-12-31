@@ -2709,6 +2709,11 @@ async fn run(cli: Cli) -> Result<(), MemoryError> {
                         println!("  WARNING: labels were NOT updated: {err}");
                         println!("  the next run clears them once it sees the PR as merged");
                     }
+                    if exec.branch_in_use {
+                        println!(
+                            "  another PR is, or may be, open on the branch: labels were left"
+                        );
+                    }
                     if exec.commented {
                         println!("  commented on the issue");
                     }

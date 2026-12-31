@@ -1027,6 +1027,7 @@ fn advance_with(
     config.validate()?;
     let mut problems = Vec::new();
 
+    let started_after = merge::last_record(db)?;
     let backlogs = fetch_backlogs(gh_runner, config, &mut problems);
     let (candidates, mut skipped) = plan_advance(db, &backlogs, config)?;
 
@@ -1093,6 +1094,7 @@ fn advance_with(
             config,
             unconfigured,
             &mut problems,
+            started_after,
         ) {
             Ok(step) => {
                 if took_a_step(&step) {
@@ -1331,9 +1333,13 @@ fn latest_round(
 
 /// Carry one issue forward by exactly one step.
 ///
+/// `started_after` is the last record written before the pass listed the issues,
+/// from [`merge::last_record`].
+///
 /// Ordering: look up the PR, review, merge, clean up. Each stage's output is
 /// the next one's input, and the irreversible one is third of four so the
 /// bookkeeping that follows it can fail without erasing it.
+#[allow(clippy::too_many_arguments)]
 fn advance_issue_with(
     db: &Database,
     gh_runner: &mut dyn GhRunner,
@@ -1342,6 +1348,7 @@ fn advance_issue_with(
     config: &AdvanceConfig,
     unconfigured: UnconfiguredMerge,
     problems: &mut Vec<AdvanceProblem>,
+    started_after: i64,
 ) -> Result<Advanced, MemoryError> {
     let branch = worktree::branch_name(&candidate.issue);
     let lookup = gh::open_pr_for_branch(gh_runner, &candidate.issue.repo, &branch)?;
@@ -1477,15 +1484,24 @@ fn advance_issue_with(
         }
     };
 
+    // Another pass can have handed the PR to a human since this one listed it
+    // as ready. Reviewing or merging it now would undo that.
+    if issue_lock.is_some() && merge::held_since(db, &candidate.issue, pr_number, started_after)? {
+        return Err(MemoryError::NotReady(format!(
+            "another pass handed PR #{pr_number} to a human while this one waited"
+        )));
+    }
     // The Lead can have recorded a green commit while this pass was busy with
     // another issue. Judging the PR by the old one would block it.
     let refreshed;
     let candidate = if issue_lock.is_some() {
-        let green =
-            remediate::own_status(db, &candidate.issue)?.and_then(|status| status.best_commit_sha);
+        let status = remediate::own_status(db, &candidate.issue)?;
+        let recorded = status.is_some();
+        let green = status.and_then(|status| status.best_commit_sha);
         // It can also have pushed that commit, after this pass read the PR.
         let is_head = |sha: &String| sha.eq_ignore_ascii_case(&head_sha);
-        if green != candidate.green_commit_sha && green.as_ref().is_some_and(|sha| !is_head(sha)) {
+        let changed = recorded && green != candidate.green_commit_sha;
+        if changed && !green.as_ref().is_some_and(is_head) {
             return Err(MemoryError::NotReady(format!(
                 "the Lead finished another commit while this pass waited. The next pass reads PR #{pr_number} again"
             )));
@@ -2829,6 +2845,7 @@ mod tests {
             config,
             UnconfiguredMerge::GuardChain,
             &mut vec![],
+            i64::MAX,
         )
     }
     use super::*;

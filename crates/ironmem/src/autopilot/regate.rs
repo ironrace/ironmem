@@ -70,7 +70,7 @@ fn inputs(
         .filter(|s| s.issue == *issue && s.best_verdict == Some(lineage::AttemptOutcome::Success))
         .ok_or_else(|| refused("no prior successful attempt for this issue"))?;
     if dispatch_state::raw_dispatch_state(db, issue)?.is_some()
-        || remediate::active_remediation(db, issue)?.is_some()
+        || remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended)
     {
         return Err(refused(
             "resolve the outstanding dispatch or armed remediation first",
@@ -126,7 +126,7 @@ pub fn regate(
         lineage::upsert_issue_status_tx(tx, &status)?;
         // A -> B -> A can resurrect a dormant remediation armed against A.
         // Read our own write and roll it back before Lead can see that state.
-        if remediate::active_remediation(db, issue)?.is_some() {
+        if remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended) {
             return Err(refused("this head would reactivate a past remediation"));
         }
         Ok(())

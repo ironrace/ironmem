@@ -1068,7 +1068,7 @@ fn dispatch_one(
 
     let mut run_config = config.run.clone();
     // Do not pay for advice on a run that dispatches nothing.
-    let (class, classification) = if super::remediate::only_records_attempt(db, &queued.issue)? {
+    let (class, classification) = if super::remediate::dispatches_nothing(db, &queued.issue)? {
         let label = queued.risk_label.as_deref();
         (class_for(label, &config.run.dispatch_class), None)
     } else {

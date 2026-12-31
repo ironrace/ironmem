@@ -586,16 +586,20 @@ pub(super) fn attempt_unrecorded(db: &Database, issue: &IssueRef) -> Result<bool
     Ok(unrecorded_attempt(db, issue)?.unwrap_or(false))
 }
 
-/// Whether the next run of a succeeded issue only records its last attempt: it
-/// has no fix that a new attempt could be for.
-pub(super) fn only_records_attempt(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
+/// Whether a run of this issue can only record its last attempt: it succeeded
+/// and has no fix that a new attempt could be for. One that cannot be read is
+/// none, and the run deletes it.
+pub(super) fn dispatches_nothing(db: &Database, issue: &IssueRef) -> Result<bool, MemoryError> {
     let succeeded =
         own_status(db, issue)?.is_some_and(|s| s.best_verdict == Some(AttemptOutcome::Success));
-    if !succeeded || !attempt_unrecorded(db, issue)? {
+    if !succeeded {
         return Ok(false);
     }
-    drop_unreadable(db, issue)?;
-    Ok(active_remediation(db, issue)?.is_none_or(|fix| fix.ended))
+    match active_remediation(db, issue) {
+        Ok(fix) => Ok(fix.is_none_or(|fix| fix.ended)),
+        Err(MemoryError::Json(_) | MemoryError::Validation(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// `None` if the dispatch is unreadable.
