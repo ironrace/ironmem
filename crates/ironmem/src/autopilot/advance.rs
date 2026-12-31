@@ -1480,7 +1480,7 @@ fn advance_issue_with(
     // A person or another pass can have taken the issue out of the queue since
     // this pass listed it. Reviewing or merging its PR now would undo that.
     if issue_lock.is_some() && snapshot.is_some() {
-        still_queued_or_merged(db, gh_runner, &candidate.issue, pr_number)?;
+        still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number)?;
     }
     // The Lead can have recorded a green commit while this pass was busy with
     // another issue. Judging the PR by the old one would block it.
@@ -1629,15 +1629,15 @@ fn advance_issue_with(
     }
 }
 
-/// [`merge::still_queued`], but go on if the PR has merged. That closes its
+/// [`merge::still_ready`], but go on if the PR has merged. That closes its
 /// issue, and only the merge guard records the landing and cleans up.
-fn still_queued_or_merged(
+fn still_ready_or_merged(
     db: &Database,
     gh: &mut dyn GhRunner,
     issue: &IssueRef,
     pr_number: u64,
 ) -> Result<(), MemoryError> {
-    let Err(error) = merge::still_queued(db, gh, issue) else {
+    let Err(error) = merge::still_ready(db, gh, issue) else {
         return Ok(());
     };
     if gh::pr_snapshot(gh, &issue.repo, pr_number)?
@@ -1901,9 +1901,12 @@ fn carry_forward(
         let queued = if !config.dry_run
             && snapshot.is_some()
             && (done.dispatched() || done.checked)
-            && done.retry.is_none()
+            && done
+                .retry
+                .as_ref()
+                .is_none_or(|retry| retry.reason == review::RetryReason::PrNotOpen)
         {
-            still_queued_or_merged(db, gh_runner, &candidate.issue, pr_number)
+            still_ready_or_merged(db, gh_runner, &candidate.issue, pr_number)
         } else {
             Ok(())
         };
@@ -2615,7 +2618,8 @@ fn open_pull_request(
     if config.dry_run {
         return Ok(AdvanceStep::WouldOpenPr { base_branch: base });
     }
-    // A person can have taken the issue back since this pass listed it.
+    // A person can have taken the issue back since this pass listed it. A
+    // replaced gate does not matter yet: `regate` needs the PR.
     merge::still_queued(db, gh_runner, &candidate.issue)?;
 
     match gh::create_pr(

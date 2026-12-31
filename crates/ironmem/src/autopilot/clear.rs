@@ -828,6 +828,7 @@ mod tests {
             owner: Some("a-run".into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         let err = clear_dispatch(&db, &issue(), || snapshots(Vec::new()))
@@ -979,6 +980,7 @@ mod tests {
             owner: Some("a-finished-run".into()),
             claimed_at: Some("2026-10-26T00:00:00Z".into()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         record_status(&db, Some(AttemptOutcome::Failed), 3);
@@ -1016,6 +1018,7 @@ mod tests {
             owner: Some("a-finished-run".into()),
             claimed_at: Some("2026-10-26T00:00:00Z".into()),
             common_dir: Some(common.path().to_string_lossy().into_owned()),
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         record_status(&db, Some(AttemptOutcome::Failed), 3);
@@ -1756,6 +1759,7 @@ mod tests {
             owner: Some(owner.into()),
             claimed_at: None,
             common_dir: Some(common.to_string_lossy().into_owned()),
+            gate: None,
         };
         let current = dispatch_state::get_claim(db, &issue()).unwrap();
         assert!(dispatch_state::claim_if_unchanged(db, current.as_ref(), &claim).unwrap());

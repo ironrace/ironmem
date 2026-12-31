@@ -2391,15 +2391,18 @@ fn record_and_advance(
                 prior.and_then(|status| status.best_commit_sha.clone()),
             )
         };
-        lineage::upsert_issue_status_tx(
-            tx,
-            &IssueStatus {
-                issue: issue.clone(),
-                best_verdict,
-                best_commit_sha,
-                cumulative_attempt_n: record.attempt_n,
-            },
-        )?;
+        let status = IssueStatus {
+            issue: issue.clone(),
+            best_verdict,
+            best_commit_sha,
+            cumulative_attempt_n: record.attempt_n,
+        };
+        if verdict == AttemptOutcome::Success {
+            let gate = owned.as_ref().and_then(|claim| claim.gate.clone());
+            lineage::upsert_green_status_tx(tx, &status, gate)?;
+        } else {
+            lineage::upsert_issue_status_tx(tx, &status)?;
+        }
         match &then {
             Some(next) => dispatch_state::write_claim_tx(tx, next)?,
             None => {
@@ -3449,6 +3452,13 @@ pub fn run_issue(
     // at all would overwrite the state that names the other run's
     // invocation, releasing its slot while it may still run.
     let taken_over = || taken_over(issue);
+    // A recovered run was given the gate of its own claim. Every fresh dispatch
+    // below is given the one approved now.
+    let gate = gate_config::commands_sha256(&gate_commands);
+    let claim_gate = std::cell::RefCell::new(match (&recovered_outcome, &existing_claim) {
+        (Some(_), Some(claim)) => claim.gate.clone(),
+        _ => Some(gate.clone()),
+    });
     let next_claim = |attempt_n: u32,
                       turn_n: u32,
                       phase: DispatchPhase,
@@ -3485,6 +3495,7 @@ pub fn run_issue(
             owner: Some(owner.clone()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: common_dir.clone(),
+            gate: claim_gate.borrow().clone(),
         }
     };
     let write_state = |owned: &mut Option<dispatch_state::Claim>,
@@ -3614,6 +3625,8 @@ pub fn run_issue(
         }
         let recovered = recovered_outcome.is_some();
         let outcome_result = if let Some(outcome) = recovered_outcome.take() {
+            // The next claim is for a fresh dispatch.
+            claim_gate.replace(Some(gate.clone()));
             Ok(outcome)
         } else {
             let attempts = prior_attempts(db, issue)?;
@@ -5189,6 +5202,7 @@ sleep 0.5
             owner: Some("another-run".into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(&db, None, &claim).unwrap());
         struct LeasedHold(Option<InvocationRecovery>);
@@ -6012,6 +6026,52 @@ sleep 0.5
             let status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
             let known = matches!(case, "same" | "later");
             assert_eq!(status.best_commit_sha, known.then_some(gated), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_success_is_for_the_gate_that_its_dispatch_was_given() {
+        let digest = |command: &str| gate_config::commands_sha256(&[command.to_string()]);
+        for recovered in [false, true] {
+            let db = approved_db();
+            let (_dir, wt) = fixture_worktree();
+            let given = approved_gate_commands(&db, &issue().repo).unwrap();
+            let given = gate_config::commands_sha256(&given);
+            let mut d = if recovered {
+                pending_invocation(Implementer::Codex, &db, &wt, None);
+                let mut claim = dispatch_state::get_claim(&db, &issue()).unwrap().unwrap();
+                let old = claim.clone();
+                claim.gate = Some(given.clone());
+                assert!(dispatch_state::claim_if_unchanged(&db, Some(&old), &claim).unwrap());
+                // A person approves another gate before it is recovered.
+                gate_config::propose_gate_config(
+                    &db,
+                    &issue().repo,
+                    vec!["cargo test --workspace --locked".into()],
+                    vec![],
+                )
+                .unwrap();
+                gate_config::approve_gate_config(&db, &issue().repo).unwrap();
+                let mut d = cli_script(Implementer::Codex, vec![]);
+                d.recovery = Some(InvocationRecovery::Finished(met()));
+                d
+            } else {
+                cli_script(Implementer::Codex, vec![met()])
+            };
+            let run = run_issue(&db, &issue(), &brief(), &wt, &codex_config(), &mut d).unwrap();
+            assert!(matches!(run.terminal, TerminalReason::Met { .. }));
+            let stored = || lineage::green_gate(&db, &issue()).unwrap();
+            assert_eq!(stored(), Some(given.clone()), "recovered: {recovered}");
+            assert_ne!(stored(), Some(digest("cargo test --workspace --locked")));
+            // A later failure keeps the best commit and its gate.
+            let mut status = lineage::get_issue_status(&db, &issue()).unwrap().unwrap();
+            status.cumulative_attempt_n += 1;
+            lineage::upsert_issue_status(&db, &status).unwrap();
+            assert_eq!(stored(), Some(given));
+            // Nothing says which gate another commit passed.
+            status.best_commit_sha = Some("b".repeat(40));
+            lineage::upsert_issue_status(&db, &status).unwrap();
+            assert_eq!(stored(), None);
         }
     }
 
@@ -11357,6 +11417,7 @@ satisfies it on its own"
             owner: Some("run-a".into()),
             claimed_at: None,
             common_dir: None,
+            gate: None,
         };
         assert!(dispatch_state::claim_if_unchanged(
             db,
@@ -11461,6 +11522,7 @@ satisfies it on its own"
                 owner: Some("run-c".into()),
                 claimed_at: None,
                 common_dir: None,
+                gate: None,
             });
             b.outcomes.push_back(outcome.clone());
             let err = run_issue(&db, &issue(), &brief(), &wt, &config(), &mut b)
@@ -11597,6 +11659,7 @@ satisfies it on its own"
             owner: Some(owner.into()),
             claimed_at: Some(chrono::Utc::now().to_rfc3339()),
             common_dir: None,
+            gate: None,
         }
     }
 

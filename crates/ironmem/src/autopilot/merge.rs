@@ -630,6 +630,29 @@ pub(super) fn still_queued(
     gh::require_ready(gh, issue)
 }
 
+/// [`still_queued`], and the gate that the issue's green commit passed is still
+/// the approved one. A success of an older version does not say which it passed.
+pub(super) fn still_ready(
+    db: &Database,
+    gh: &mut dyn GhRunner,
+    issue: &IssueRef,
+) -> Result<(), MemoryError> {
+    still_queued(db, gh, issue)?;
+    let approved = super::run::approved_gate_commands(db, &issue.repo)?;
+    let approved = super::gate_config::commands_sha256(&approved);
+    if super::lineage::green_gate(db, issue)?.is_some_and(|passed| passed != approved) {
+        return Err(MemoryError::NotReady(format!(
+            "the gate of {} was replaced after {} passed it. `ironmem autopilot regate {} {}` \
+             runs the new gate on the PR",
+            issue.repo,
+            issue.canonical(),
+            issue.repo,
+            issue.number
+        )));
+    }
+    Ok(())
+}
+
 fn end_landed_fix(db: &Database, request: &MergeRequest) {
     if let Err(error) =
         super::remediate::withdraw_for_ended_pr(db, request.issue, request.pr_number)
@@ -839,7 +862,7 @@ fn execute_live_once(
         // One who runs `merge` by hand has already decided. This comes first,
         // so that nothing is between the last look at the base and the merge.
         let queued = match advance_snapshot {
-            Some(_) => still_queued(db, gh, request.issue),
+            Some(_) => still_ready(db, gh, request.issue),
             None => Ok(()),
         };
         match live
@@ -1457,6 +1480,11 @@ fn finish(
                     // The issue may not be listed again, so do not leave the
                     // Lead a fix to pay for.
                     end_landed_fix(db, request);
+                    // Nor lose the landing. With its labels still there, the
+                    // next pass finds the issue and tries both again.
+                    if label_error.is_none() {
+                        record_once(db, &record, repeat.as_ref())?;
+                    }
                     return Err(error);
                 }
                 commented = true;
@@ -2498,14 +2526,15 @@ impl RecordedMergeSummary {
 }
 
 /// Records written before `replaced` existed lack it, so a report that only
-/// adds it is still the same one.
+/// adds it is still the same one. The recorded one was scrubbed when it was
+/// read, so scrub the other too.
 fn same_evidence(recorded: Option<&Report>, candidate: Option<&Report>) -> bool {
     match (recorded, candidate) {
         (Some(recorded), Some(candidate)) => {
             recorded
                 == &Report {
                     replaced: recorded.replaced.and(candidate.replaced),
-                    ..candidate.clone()
+                    ..candidate.clone().scrubbed()
                 }
         }
         (recorded, candidate) => recorded == candidate,

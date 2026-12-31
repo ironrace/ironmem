@@ -252,7 +252,7 @@ pub fn standalone(
         base_branch: &snapshot.key().base_branch,
         ..request.clone()
     };
-    run(db, gh, &snapshot, settings, &request)
+    run_round(db, gh, &snapshot, settings, &request, false).map_err(without_record_contents)
 }
 
 fn latest(db: &Database, key: &SnapshotKey) -> Result<Assessment, MemoryError> {
@@ -534,6 +534,7 @@ fn dispatch(
     progress: &mut Progress,
 ) -> Result<Option<round::Failure>, MemoryError> {
     let a = progress.a.clone();
+    let from_queue = progress.from_queue;
     let key = &a.key;
     let mut dirs = vec![];
     let mut keys = vec![];
@@ -566,7 +567,10 @@ fn dispatch(
     // Stop before paying for another reviewer if the PR has moved on or
     // cannot be read. The caller reads it again and reports which.
     let proceed = || match snapshot.live(gh, issue) {
-        Ok(live) => live == Live::Unchanged,
+        Ok(live) => {
+            live == Live::Unchanged
+                && (!from_queue || super::merge::still_ready(db, gh, issue).is_ok())
+        }
         Err(error) => {
             tracing::warn!(pr = key.pr, %error, "cannot recheck the PR before the next reviewer");
             false
@@ -714,11 +718,16 @@ fn verify(
             missing.push("verification deadline exhausted".into());
             break;
         };
-        // The gate can lose its approval while the reviewers run. A skipped
-        // check would settle the round, and its votes would be lost.
-        if !gate_config::is_gate_config_approved(db, repo)? {
+        // The gate can be replaced or lose its approval while the reviewers
+        // run. A skipped check would settle the round, and its votes would be
+        // lost.
+        let approved = gate_config::get_gate_config(db, repo)?.is_some_and(|now| {
+            now.state == gate_config::GateConfigState::Approved
+                && now.gate_commands() == gate.gate_commands()
+        });
+        if !approved {
             return Err(MemoryError::NotReady(format!(
-                "the gate of {repo} is not approved, so {} did not run. The votes are saved",
+                "the gate of {repo} is not approved or changed, so {} did not run. The votes are saved",
                 check.name
             )));
         }
@@ -909,6 +918,9 @@ fn escalate(
 struct Progress {
     a: Assessment,
     refusal: Option<review::ReviewRefusal>,
+    /// Whether `advance` took the issue from the queue. A person who runs
+    /// `review` by hand can review any issue.
+    from_queue: bool,
     /// Whether this call started a reviewer, which may have been charged.
     launched: bool,
     /// Whether this call ran a focused check.
@@ -942,7 +954,7 @@ impl Progress {
     }
 }
 
-/// Run or resume the review of one snapshot. A review with
+/// Run or resume the review of one snapshot for `advance`. A review with
 /// [`PrReview::retry`] is reported but not settled.
 pub(super) fn run(
     db: &Database,
@@ -951,7 +963,7 @@ pub(super) fn run(
     settings: &Settings,
     request: &ReviewRequest,
 ) -> Result<PrReview, MemoryError> {
-    run_round(db, gh, snapshot, settings, request).map_err(without_record_contents)
+    run_round(db, gh, snapshot, settings, request, true).map_err(without_record_contents)
 }
 
 /// Deserializer messages may quote untrusted record contents. Keep only
@@ -1049,6 +1061,10 @@ fn collect(
         };
         if p.stopped.is_some() {
             break;
+        }
+        // Nor for an issue that a person took back while the last one ran.
+        if p.from_queue && p.launched {
+            super::merge::still_ready(db, gh, request.issue)?;
         }
         let failure = if settings.reviewer == ReviewerKind::CodexGithub
             && pending.iter().any(|r| r.slot == Slot::Codex)
@@ -1251,6 +1267,7 @@ fn run_round(
     snapshot: &Snapshot,
     settings: &Settings,
     request: &ReviewRequest,
+    from_queue: bool,
 ) -> Result<PrReview, MemoryError> {
     let key = snapshot.key();
     // First, because it can add or clear what the history says is lost.
@@ -1265,6 +1282,7 @@ fn run_round(
         settle: !a.is_settled(),
         a,
         refusal: None,
+        from_queue,
         launched: false,
         checked: false,
         stopped: None,

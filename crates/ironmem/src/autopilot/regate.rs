@@ -123,7 +123,8 @@ pub fn regate(
     status.best_commit_sha = Some(head.head_ref_oid.clone());
     db.with_immediate_transaction(|tx| {
         unchanged()?;
-        lineage::upsert_issue_status_tx(tx, &status)?;
+        let gate = gate_config::commands_sha256(config.gate_commands());
+        lineage::upsert_green_status_tx(tx, &status, Some(gate))?;
         // A -> B -> A can resurrect a dormant remediation armed against A.
         // Read our own write and roll it back before Lead can see that state.
         if remediate::active_remediation(db, issue)?.is_some_and(|fix| !fix.ended) {

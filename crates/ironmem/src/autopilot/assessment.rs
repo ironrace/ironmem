@@ -195,7 +195,7 @@ impl Assessment {
     }
 }
 
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     super::scrub::scrub_and_bound(
         &super::scrub::strip_hidden(text).0,
         super::lineage::MAX_LINEAGE_FIELD_CHARS,

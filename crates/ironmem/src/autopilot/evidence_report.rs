@@ -103,7 +103,8 @@ impl Report {
             hosted.reason = clean(&hosted.reason);
         }
         for reviewer in &mut self.reviewers {
-            reviewer.reason = clean(&reviewer.reason);
+            // Line breaks stay, as in a report that was not stored.
+            reviewer.reason = assessment::clean(&reviewer.reason);
             reviewer
                 .findings
                 .iter_mut()

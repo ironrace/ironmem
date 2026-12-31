@@ -7,6 +7,7 @@
 //! (rung 3's Onboarder); nothing here inspects a repo at all.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::db::read_only::ReadOnlyDb;
 use crate::db::schema::Database;
@@ -700,6 +701,18 @@ pub fn is_gate_config_approved(db: &Database, repo: &str) -> Result<bool, Memory
         get_gate_config(db, repo)?,
         Some(config) if config.state == GateConfigState::Approved
     ))
+}
+
+/// Identifies a list of gate commands, so that a success can say which gate it
+/// passed after a person approves another.
+pub fn commands_sha256(commands: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for command in commands {
+        // The length keeps ["a b"] and ["a", "b"] apart.
+        hash.update((command.len() as u64).to_be_bytes());
+        hash.update(command);
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// Fixtures for the unit tests of this module's siblings.

@@ -5893,6 +5893,112 @@ fn an_issue_or_gate_withdrawn_just_before_the_merge_stops_it() {
 }
 
 #[test]
+fn no_second_reviewer_is_paid_once_the_issue_is_withdrawn() {
+    for cause in ["blocked", "closed_late", "gate"] {
+        let f = Fixture::new("billing.rs");
+        let claude = fs::read_to_string(f.bin.join("claude")).unwrap();
+        let withdraw = withdraw(&f, cause);
+        executable(&f.bin.join("claude"), &format!("{claude}{withdraw}\n"));
+        let result = advance_with_problems(&f, &["--merge"]);
+        let problems = result["problems"].to_string();
+        assert!(problems.contains("no longer"), "{cause}: {result}");
+        assert_eq!(f.log(), "claude\n", "{cause}");
+        // The vote is still there when the issue comes back.
+        executable(&f.bin.join("claude"), &claude);
+        for mark in ["blocked", "closed_late"] {
+            let _ = fs::remove_file(f.bin.join(mark));
+        }
+        f.check();
+        f.run(true, &[]);
+        assert_eq!(f.log(), "claude\nmuse\n", "{cause}");
+    }
+}
+
+#[test]
+fn a_pr_closed_with_its_issue_taken_back_writes_nothing_on_the_issue() {
+    let f = Fixture::new("README.md");
+    let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+    let close = r#"for f in snapshot view; do sed 's/"state":"OPEN"/"state":"CLOSED"/' "$dir/$f" > "$dir/$f.new"; mv "$dir/$f.new" "$dir/$f"; done; touch "$dir/blocked""#;
+    executable(&f.bin.join("muse"), &format!("{muse}{close}\n"));
+    let result = advance_with_problems(&f, &["--merge"]);
+    assert!(
+        result["problems"].to_string().contains("no longer"),
+        "{result}"
+    );
+    let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+    for write in ["issue edit", "issue comment"] {
+        assert!(!calls.contains(write), "{calls}");
+    }
+}
+
+#[test]
+fn a_hold_with_a_multiline_reason_is_recorded_once() {
+    let f = Fixture::new("billing.rs");
+    let path = f.bin.join("muse");
+    let muse = fs::read_to_string(&path).unwrap();
+    let multiline = muse.replace("muse independent", r"muse\\n  independent");
+    assert_ne!(muse, multiline);
+    executable(&path, &multiline);
+    let first = f.full(true, &[]);
+    assert_eq!(first["merge"]["record_appended"], true, "{first}");
+    assert_eq!(
+        first["merge"]["evidence"]["reviewers"][1]["reason"], "muse\n  independent",
+        "{first}"
+    );
+    let again = f.full(true, &[]);
+    assert_eq!(again["merge"]["record_appended"], false, "{again}");
+}
+
+#[test]
+fn a_pr_that_passed_a_replaced_gate_waits_for_the_new_one() {
+    use ironmem::autopilot::gate_config::{self, commands_sha256};
+    let name_gate = |f: &Fixture, command: &str| {
+        let gate = commands_sha256(&[command.to_string()]);
+        sql(
+            f,
+            &format!("UPDATE drawers SET content = json_set(content, '$.best_gate', '{gate}') WHERE json_extract(content, '$.best_verdict') IS NOT NULL;"),
+        );
+    };
+    for during_review in [false, true] {
+        let f = Fixture::new("README.md");
+        f.check();
+        name_gate(&f, "cargo test");
+        let muse = fs::read_to_string(f.bin.join("muse")).unwrap();
+        if during_review {
+            let replace = format!(
+                "PATH=/usr/bin:/bin sqlite3 '{}' \"UPDATE drawers SET content = json_replace(content, '\\$.gate_commands[0]', 'cargo test --workspace') WHERE json_extract(content, '\\$.gate_commands') IS NOT NULL;\"",
+                f.db.display()
+            );
+            executable(&f.bin.join("muse"), &format!("{muse}{replace}\n"));
+        } else {
+            gate_config::propose_gate_config(
+                &f.database(),
+                REPO,
+                vec!["cargo test --workspace".into()],
+                vec![],
+            )
+            .unwrap();
+            gate_config::approve_gate_config(&f.database(), REPO).unwrap();
+        }
+        let result = advance_with_problems(&f, &["--merge", "--remediate"]);
+        let problems = result["problems"].to_string();
+        assert!(problems.contains("autopilot regate"), "{result}");
+        assert_eq!(f.log().is_empty(), !during_review, "{result}");
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        for write in ["pr merge", "issue edit", "issue comment"] {
+            assert!(!calls.contains(write), "{calls}");
+        }
+        // As `regate` records it. The saved review is used.
+        executable(&f.bin.join("muse"), &muse);
+        name_gate(&f, "cargo test --workspace");
+        f.full(true, &["--merge"]);
+        let calls = fs::read_to_string(f.bin.join("gh.log")).unwrap();
+        assert!(calls.contains("pr merge"), "{calls}");
+        assert_eq!(f.log(), "muse\n");
+    }
+}
+
+#[test]
 fn a_gate_revoked_during_a_review_does_not_cost_the_review() {
     let f = Fixture::new("README.md");
     let args = f.check();
@@ -5954,8 +6060,10 @@ fn a_failed_landing_comment_does_not_leave_a_fix_armed() {
     );
     assert_ne!(gh, failing);
     executable(&f.bin.join("gh"), &failing);
+    assert_eq!(drawers_with(&f, "already_merged"), 0);
     assert!(!f.merge_output(&[]).status.success());
     assert!(!armed(&f));
+    assert_ne!(drawers_with(&f, "already_merged"), 0);
 }
 
 #[test]

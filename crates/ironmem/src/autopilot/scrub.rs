@@ -113,15 +113,20 @@ fn redact_assignments(text: &str) -> Option<String> {
         from = key.end();
         let rest = &text[key.end()..];
         if key.as_str().ends_with(':') && rest.starts_with(':') {
-            // Rust path separator. What follows it can still be a credential.
-            continue;
+            // Rust path separator, unless the key is written like an
+            // environment variable. What follows it can still be a credential.
+            let key = key.as_str().trim_end_matches([':', ' ', '\t']);
+            let key = key.rsplit(char::is_whitespace).next().unwrap_or(key);
+            if key.contains(|c: char| c.is_ascii_lowercase()) {
+                continue;
+            }
         }
         let Some(value) = BARE_VALUE_RE.find(rest) else {
             continue;
         };
         out.push_str(&text[copied..key.end()]);
         out.push_str(REDACTED);
-        copied = key.end() + value.end();
+        copied = nested_value_end(text, key.end(), key.end() + value.end());
         from = copied;
     }
     if copied == 0 {
@@ -129,6 +134,40 @@ fn redact_assignments(text: &str) -> Option<String> {
     }
     out.push_str(&text[copied..]);
     Some(out)
+}
+
+/// Where the value at `start..end` ends if it is itself the key of another
+/// credential, as in `API_KEY: DB_PASSWORD = value`. Redacting only that inner
+/// key would leave its value in the text.
+fn nested_value_end(text: &str, mut start: usize, mut end: usize) -> usize {
+    static SEPARATOR_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\s*(?:=>|[:=])\s*").unwrap());
+    static CREDENTIAL_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CREDENTIAL").unwrap()
+    });
+    loop {
+        // The value can include the inner separator, but not a space after it.
+        let key = text[start..end].trim_end_matches([':', '=', '>']);
+        let word = key
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .map_or(key, |i| &key[i..]);
+        let after_key = start + key.len();
+        let Some(separator) = SEPARATOR_RE.find(&text[after_key..]) else {
+            return end;
+        };
+        if !CREDENTIAL_WORD_RE.is_match(word) {
+            return end;
+        }
+        let inner = after_key + separator.end();
+        let Some(value) = BARE_VALUE_RE.find(&text[inner..]) else {
+            return end;
+        };
+        // Within the value there is nothing left to find.
+        if inner + value.end() <= end {
+            return end;
+        }
+        (start, end) = (inner, inner + value.end());
+    }
 }
 
 fn redact_bare_assignments(text: &str) -> Option<String> {
@@ -831,6 +870,31 @@ mod tests {
         ] {
             assert_eq!(scrub_secrets(path), (path.into(), false));
         }
+    }
+
+    #[test]
+    fn a_credential_key_as_the_value_of_another_does_not_hide_its_value() {
+        for (case, text) in [
+            "API_KEY: DB_PASSWORD = hunter2",
+            "API_KEY: DB_PASSWORD= hunter2",
+            "API_KEY=DB_PASSWORD: \"hunter2 x\"",
+            "API_KEY: (DB_PASSWORD = hunter2",
+            "API_KEY: PASSWORD => hunter2",
+            "API_KEY: DB_PASSWORD = AUTH_TOKEN = hunter2",
+            "a API_KEY: DB_PASSWORD = AUTH_TOKEN: hunter2 b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (out, redacted) = scrub_secrets(text);
+            assert!(redacted && !out.contains("hunter2"), "case {case}");
+        }
+        // Workflow commands separate with two colons.
+        let (out, _) = scrub_secrets("::set-output name=DB_PASSWORD::hunter2");
+        assert!(!out.contains("hunter2"), "workflow command");
+        // Ordinary text after a value stays.
+        let (out, _) = scrub_secrets("API_KEY: abc = 5, then DB_TOKEN=abc is read");
+        assert!(out.contains("= 5, then") && out.ends_with(" is read"));
     }
 
     #[test]

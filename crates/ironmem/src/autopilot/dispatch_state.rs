@@ -175,6 +175,9 @@ struct DispatchStateBody {
     /// The worktree's git common directory ([`Claim::common_dir`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     common_dir: Option<String>,
+    /// The gate its run was given ([`Claim::gate`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gate: Option<String>,
 }
 
 /// A dispatch state as stored, with the token of the run that wrote it.
@@ -202,6 +205,10 @@ pub(crate) struct Claim {
     /// The git common directory of the worktree it names; `None` when
     /// unknown.
     pub common_dir: Option<String>,
+    /// [`super::gate_config::commands_sha256`] of the gate the implementer was
+    /// told to pass. Whoever recovers the run records its success for that
+    /// gate, even if a person approved another since.
+    pub gate: Option<String>,
 }
 
 /// How long a claim that is not parked keeps another run from adopting it.
@@ -368,6 +375,7 @@ fn content_of(state: &DispatchState) -> Result<String, MemoryError> {
         owner: None,
         claimed_at: None,
         common_dir: None,
+        gate: None,
     })
 }
 
@@ -404,6 +412,7 @@ fn content_of_claim(claim: &Claim) -> Result<String, MemoryError> {
         owner: claim.owner.clone(),
         claimed_at: claim.claimed_at.clone(),
         common_dir: claim.common_dir.clone(),
+        gate: claim.gate.clone(),
     };
     Ok(serde_json::to_string(&body)?)
 }
@@ -612,6 +621,7 @@ fn claim_from_content(content: &str) -> Result<Claim, MemoryError> {
         owner: body.owner,
         claimed_at: body.claimed_at,
         common_dir: body.common_dir,
+        gate: body.gate,
     })
 }
 
@@ -790,6 +800,7 @@ mod tests {
             owner: owner.map(str::to_owned),
             claimed_at: None,
             common_dir: None,
+            gate: None,
         }
     }
 
@@ -1022,6 +1033,7 @@ mod tests {
             owner: None,
             claimed_at: None,
             common_dir: None,
+            gate: None,
         }
     }
 
@@ -1074,6 +1086,7 @@ mod tests {
             owner: None,
             claimed_at: None,
             common_dir: None,
+            gate: None,
         })
         .unwrap();
         for key in [
